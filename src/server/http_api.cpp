@@ -1935,6 +1935,14 @@ void HttpApiServer::handle_connection(int cli) {
             break;
         }
 
+        if (const char* key = std::getenv("QWEN4_SESSION_KEY"); key && *key) {
+            const auto auth = req.headers.find("authorization");
+            if (auth == req.headers.end() || auth->second != std::string("Bearer ") + key) {
+                (void)send_openai_error(cli, 401, "Unauthorized", "Session key required",
+                                        "authentication_error", "unauthorized", false);
+                break;
+            }
+        }
         const std::string& path = req.path;
         const bool is_anthropic_route = (path.rfind("/v1/messages", 0) == 0);
         const auto query = parse_query_params(req.query);

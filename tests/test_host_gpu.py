@@ -7,9 +7,12 @@ import sys
 import tempfile
 
 
-def check(binary, root):
+def check(binary, root, fd=None):
+    env = dict(os.environ, BOBLAB_GPU_DIR=str(root))
+    if fd is not None:
+        env["BOBLAB_GPU_FD"] = str(fd)
     result = subprocess.run([binary, "--load-weights", "--model-dir", str(root / "absent")],
-                            env=dict(os.environ, BOBLAB_GPU_DIR=str(root)), timeout=10,
+                            env=env, timeout=10, pass_fds=() if fd is None else (fd,),
                             capture_output=True, text=True)
     if result.returncode != 75 or "Shared GPU busy" not in result.stderr:
         raise AssertionError((result.returncode, result.stderr[-200:]))
@@ -26,4 +29,7 @@ if __name__ == "__main__":
             with (root / name).open("r+") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 check(binary, root)
-        print("GPU and music contention and missing-lock checks passed")
+        with (root / "compute.lock").open("r+") as unlocked, (root / "music.request").open() as wrong:
+            check(binary, root, unlocked.fileno())
+            check(binary, root, wrong.fileno())
+        print("GPU and music contention, bad inherited descriptor and missing-lock checks passed")

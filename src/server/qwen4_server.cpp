@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +19,7 @@
 #include <vector>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -35,8 +38,28 @@ public:
         const char* env = std::getenv("BOBLAB_GPU_DIR");
         const fs::path dir = env ? env : "/run/bob-lab-gpu";
         std::error_code ec;
-        if (!env && !fs::exists(dir, ec) && !ec) return true;
+        const char* inherited = std::getenv("BOBLAB_GPU_FD");
+        if (!env && !inherited && !fs::exists(dir, ec) && !ec) return true;
         if (dir.empty()) return false;
+        if (inherited) {
+            // The supervisor already owns the shared open file description.
+            // Never unlock it here. Closing our copy leaves the parent's lease intact.
+            const std::string value(inherited);
+            int fd = -1;
+            auto parsed = std::from_chars(value.data(), value.data() + value.size(), fd);
+            struct stat actual{}, expected{};
+            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+                fd < 3 || fstat(fd, &actual) || stat((dir / "compute.lock").c_str(), &expected) ||
+                actual.st_dev != expected.st_dev || actual.st_ino != expected.st_ino ||
+                !S_ISREG(actual.st_mode)) return false;
+            const int probe = open((dir / "compute.lock").c_str(), O_RDWR | O_CLOEXEC);
+            if (probe < 0) return false;
+            const bool held = flock(probe, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+            close(probe);
+            if (!held || flock(fd, LOCK_EX | LOCK_NB)) return false;
+            compute_ = fd;
+            return true;
+        }
         const int music = open((dir / "music.request").c_str(), O_RDWR | O_CLOEXEC);
         if (music < 0) return false;
         // Hold the priority gate only for this nonblocking acquisition.
