@@ -15,6 +15,9 @@
 #include <filesystem>
 #include <string>
 #include <vector>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 using namespace qwen4;
@@ -22,6 +25,35 @@ using namespace qwen4;
 namespace {
 
 std::atomic<HttpApiServer*> g_active_server{nullptr};
+
+// Cooperate with bob-lab even for direct CLI and benchmark launches. On
+// standalone hosts without the shared directory preserve the original mode.
+class HostGpuLease {
+    int compute_ = -1;
+public:
+    bool acquire() {
+        const char* env = std::getenv("BOBLAB_GPU_DIR");
+        const fs::path dir = env ? env : "/run/bob-lab-gpu";
+        std::error_code ec;
+        if (!env && !fs::exists(dir, ec) && !ec) return true;
+        if (dir.empty()) return false;
+        const int music = open((dir / "music.request").c_str(), O_RDWR | O_CLOEXEC);
+        if (music < 0) return false;
+        // Hold the priority gate only for this nonblocking acquisition.
+        if (flock(music, LOCK_EX | LOCK_NB) == 0) {
+            compute_ = open((dir / "compute.lock").c_str(), O_RDWR | O_CLOEXEC);
+            if (compute_ >= 0 && flock(compute_, LOCK_EX | LOCK_NB) != 0) {
+                close(compute_);
+                compute_ = -1;
+            }
+        }
+        close(music);
+        return compute_ >= 0;
+    }
+    ~HostGpuLease() {
+        if (compute_ >= 0) close(compute_);
+    }
+};
 
 void handle_shutdown_signal(int /*sig*/) {
     HttpApiServer* srv = g_active_server.load(std::memory_order_acquire);
@@ -139,6 +171,11 @@ int main(int argc, char** argv) {
         else if (arg == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
     }
 
+    HostGpuLease lease;
+    if (!lease.acquire()) {
+        std::fprintf(stderr, "Shared GPU busy or locks unavailable. Retry after the current job exits.\n");
+        return 75;
+    }
     print_device_summary(0);
 
     BpeTokenizer tokenizer;

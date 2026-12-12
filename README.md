@@ -190,3 +190,14 @@ Python evaluation and integration scripts live in [scripts/](scripts/):
 
 Licensed under the [Apache License 2.0](LICENSE).
 
+
+### Shared GPU hosts
+
+On Linux, `qwen4_server` takes an exclusive nonblocking lease before HIP startup
+when `/run/bob-lab-gpu` exists or `BOBLAB_GPU_DIR` is set. Both `compute.lock`
+and `music.request` must already exist and be accessible. Exit 75 signals
+contention or missing lock files. The lease lasts for the process lifetime,
+including idle time. Stop the process before switching to a different GPU
+engine. Ordinary standalone installations without the directory are unchanged.
+
+Use `python3 tests/test_host_gpu.py build/qwen4_server` to check the refusal paths.
