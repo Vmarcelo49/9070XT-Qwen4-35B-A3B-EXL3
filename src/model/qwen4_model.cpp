@@ -1137,10 +1137,28 @@ void Qwen4DecodeEngine::load_from_checkpoint(
 
     allocate_runtime_buffers();
 
+    // All checkpoint constants live until free_all(). Pool small scales and
+    // norms so switching checkpoints does not free thousands of HIP buffers.
+    uint8_t* cursor = nullptr;
+    size_t available = 0;
+    auto constant_storage = [&](size_t bytes) {
+        constexpr size_t page = 4u << 20;
+        if (bytes > 65536) return gpu_alloc<uint8_t>(bytes);
+        const size_t aligned = (bytes + 255) & ~size_t(255);
+        if (available < aligned) {
+            cursor = gpu_alloc<uint8_t>(page);
+            available = page;
+        }
+        auto* address = cursor;
+        cursor += aligned;
+        available -= aligned;
+        return address;
+    };
+
     auto upload_fp16_tensor = [&](const std::string& name, size_t expected_elems) -> const __half* {
         const TensorMeta* m = repo.find(name);
         if (!m) throw std::runtime_error("Missing tensor: " + name);
-        __half* dst = gpu_alloc<__half>(expected_elems);
+        __half* dst = reinterpret_cast<__half*>(constant_storage(expected_elems * 2));
         if (m->dtype == DType::F16) {
             HIP_CHECK(hipMemcpy(dst, repo.data_ptr(*m), expected_elems * 2, hipMemcpyHostToDevice));
         } else if (m->dtype == DType::BF16) {
@@ -1162,7 +1180,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     auto upload_f32_tensor = [&](const std::string& name, size_t expected_elems) -> const float* {
         const TensorMeta* m = repo.find(name);
         if (!m) throw std::runtime_error("Missing tensor: " + name);
-        float* dst = gpu_alloc<float>(expected_elems);
+        float* dst = reinterpret_cast<float*>(constant_storage(expected_elems * 4));
         if (m->dtype == DType::F32) {
             HIP_CHECK(hipMemcpy(dst, repo.data_ptr(*m), expected_elems * 4, hipMemcpyHostToDevice));
         } else if (m->dtype == DType::BF16) {
@@ -1268,6 +1286,50 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     const int I = 512;
     const int E = 256;
 
+    // One device allocation per projection. A reusable pinned buffer coalesces
+    // expert fragments in their original order without changing quantization.
+    constexpr size_t chunk_words = 8u << 20;
+    uint16_t* buffer = nullptr;
+    HIP_CHECK(hipHostMalloc(&buffer, chunk_words * sizeof(uint16_t), hipHostMallocDefault));
+    auto release_buffer = [](uint16_t* ptr) { (void)hipHostFree(ptr); };
+    std::unique_ptr<uint16_t, decltype(release_buffer)> staging(buffer, release_buffer);
+    auto upload_experts = [&](const std::string& layer, MoeLayerExl3Gpu& moe) {
+        auto projection = [&](const char* suffix, int k, int n, int bits,
+                              const uint16_t*& trellis, const __half*& suh, const __half*& svh) {
+            const size_t words = static_cast<size_t>(k / 16) * (n / 16) * 16 * bits;
+            if (!words || words > chunk_words) throw std::runtime_error("Invalid EXL3 geometry");
+            auto* base = gpu_alloc<uint16_t>(E * (words + k + n));
+            trellis = base;
+            suh = reinterpret_cast<__half*>(base + E * words);
+            svh = suh + E * k;
+            std::vector<uint16_t> scales(E * (k + n));
+            size_t used = 0, sent = 0;
+            auto flush = [&] {
+                HIP_CHECK(hipMemcpy(base + sent, buffer, used * sizeof(uint16_t), hipMemcpyHostToDevice));
+                sent += used;
+                used = 0;
+            };
+            for (int e = 0; e < E; ++e) {
+                const auto name = layer + "mlp.experts." + std::to_string(e) + suffix;
+                Exl3TensorGroup g;
+                if (!repo.get_exl3_group(name, g) || g.K != k || g.N != n ||
+                    g.trellis->nbytes != words * 2 || g.suh->nbytes != size_t(k) * 2 ||
+                    g.svh->nbytes != size_t(n) * 2)
+                    throw std::runtime_error("Invalid expert: " + name);
+                if (used + words > chunk_words) flush();
+                std::memcpy(buffer + used, repo.data_ptr(*g.trellis), words * 2);
+                used += words;
+                std::memcpy(scales.data() + e * k, repo.data_ptr(*g.suh), k * 2);
+                std::memcpy(scales.data() + E * k + e * n, repo.data_ptr(*g.svh), n * 2);
+            }
+            flush();
+            HIP_CHECK(hipMemcpy(base + sent, scales.data(), scales.size() * 2, hipMemcpyHostToDevice));
+        };
+        projection(".gate_proj", D, I, moe.gate_bpw, moe.gate_trellis, moe.gate_suh, moe.gate_svh);
+        projection(".up_proj", D, I, moe.up_bpw, moe.up_trellis, moe.up_suh, moe.up_svh);
+        projection(".down_proj", I, D, moe.down_bpw, moe.down_trellis, moe.down_suh, moe.down_svh);
+    };
+
     auto upload_hc = [&](const std::string& hc_pfx) -> HyperConnWeightsGpu {
         HyperConnWeightsGpu hc;
         hc.hc_norm        = upload_fp16_tensor(hc_pfx + "hc_norm.weight", hc_dim);
@@ -1329,39 +1391,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         moe.router_weight      = upload_fp16_tensor(lp + "mlp.gate.weight", E * D);
         moe.shared_gate_weight = upload_fp16_tensor(lp + "mlp.shared_expert_gate.weight", D);
 
-        const size_t layer_gate_u16 = static_cast<size_t>(D / 16) * (I / 16) * 16 * moe.gate_bpw;
-        const size_t layer_up_u16   = static_cast<size_t>(D / 16) * (I / 16) * 16 * moe.up_bpw;
-        const size_t layer_dn_u16   = static_cast<size_t>(I / 16) * (D / 16) * 16 * moe.down_bpw;
-
-        uint16_t* gt = gpu_alloc<uint16_t>(E * layer_gate_u16);
-        uint16_t* ut = gpu_alloc<uint16_t>(E * layer_up_u16);
-        uint16_t* dt = gpu_alloc<uint16_t>(E * layer_dn_u16);
-        __half* gsuh = gpu_alloc<__half>(E * D); __half* gsvh = gpu_alloc<__half>(E * I);
-        __half* usuh = gpu_alloc<__half>(E * D); __half* usvh = gpu_alloc<__half>(E * I);
-        __half* dsuh = gpu_alloc<__half>(E * I); __half* dsvh = gpu_alloc<__half>(E * D);
-
-        auto copy_exl3_into_slab = [&](const std::string& pfx, uint16_t* t_dst, size_t max_u16,
-                                       __half* suh_dst, __half* svh_dst) {
-            Exl3TensorGroup g;
-            if (!repo.get_exl3_group(pfx, g)) throw std::runtime_error("Missing expert: " + pfx);
-            if (g.trellis->nbytes != max_u16 * 2) {
-                throw std::runtime_error("Unexpected trellis size for " + pfx);
-            }
-            HIP_CHECK(hipMemcpy(t_dst, repo.data_ptr(*g.trellis), g.trellis->nbytes, hipMemcpyHostToDevice));
-            HIP_CHECK(hipMemcpy(suh_dst, repo.data_ptr(*g.suh), g.suh->nbytes, hipMemcpyHostToDevice));
-            HIP_CHECK(hipMemcpy(svh_dst, repo.data_ptr(*g.svh), g.svh->nbytes, hipMemcpyHostToDevice));
-        };
-
-        for (int e = 0; e < E; ++e) {
-            std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
-            copy_exl3_into_slab(ep + "gate_proj", gt + e * layer_gate_u16, layer_gate_u16, gsuh + e * D, gsvh + e * I);
-            copy_exl3_into_slab(ep + "up_proj",   ut + e * layer_up_u16,   layer_up_u16,   usuh + e * D, usvh + e * I);
-            copy_exl3_into_slab(ep + "down_proj", dt + e * layer_dn_u16,   layer_dn_u16,   dsuh + e * I, dsvh + e * D);
-        }
-
-        moe.gate_trellis = gt; moe.gate_suh = gsuh; moe.gate_svh = gsvh;
-        moe.up_trellis   = ut; moe.up_suh   = usuh; moe.up_svh   = usvh;
-        moe.down_trellis = dt; moe.down_suh = dsuh; moe.down_svh = dsvh;
+        upload_experts(lp, moe);
 
         auto sg = upload_exl3(lp + "mlp.shared_expert.gate_proj");
         auto su = upload_exl3(lp + "mlp.shared_expert.up_proj");
@@ -1425,32 +1455,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         moe.router_weight      = upload_fp16_tensor(mp + "mlp.gate.weight", E * D);
         moe.shared_gate_weight = upload_fp16_tensor(mp + "mlp.shared_expert_gate.weight", D);
 
-        const size_t mtp_g_u16  = static_cast<size_t>(D / 16) * (I / 16) * 16 * moe.gate_bpw;
-        const size_t mtp_u_u16  = static_cast<size_t>(D / 16) * (I / 16) * 16 * moe.up_bpw;
-        const size_t mtp_dn_u16 = static_cast<size_t>(I / 16) * (D / 16) * 16 * moe.down_bpw;
-        uint16_t* gt = gpu_alloc<uint16_t>(E * mtp_g_u16);
-        uint16_t* ut = gpu_alloc<uint16_t>(E * mtp_u_u16);
-        uint16_t* dt = gpu_alloc<uint16_t>(E * mtp_dn_u16);
-        __half* gsuh = gpu_alloc<__half>(E * D); __half* gsvh = gpu_alloc<__half>(E * I);
-        __half* usuh = gpu_alloc<__half>(E * D); __half* usvh = gpu_alloc<__half>(E * I);
-        __half* dsuh = gpu_alloc<__half>(E * I); __half* dsvh = gpu_alloc<__half>(E * D);
-
-        auto copy_mtp_ex = [&](const std::string& pfx, uint16_t* t_dst, __half* suh_dst, __half* svh_dst) {
-            Exl3TensorGroup g;
-            if (!repo.get_exl3_group(pfx, g)) throw std::runtime_error("Missing MTP expert: " + pfx);
-            HIP_CHECK(hipMemcpy(t_dst, repo.data_ptr(*g.trellis), g.trellis->nbytes, hipMemcpyHostToDevice));
-            HIP_CHECK(hipMemcpy(suh_dst, repo.data_ptr(*g.suh), g.suh->nbytes, hipMemcpyHostToDevice));
-            HIP_CHECK(hipMemcpy(svh_dst, repo.data_ptr(*g.svh), g.svh->nbytes, hipMemcpyHostToDevice));
-        };
-        for (int e = 0; e < E; ++e) {
-            std::string ep = mp + "mlp.experts." + std::to_string(e) + ".";
-            copy_mtp_ex(ep + "gate_proj", gt + e * mtp_g_u16,  gsuh + e * D, gsvh + e * I);
-            copy_mtp_ex(ep + "up_proj",   ut + e * mtp_u_u16,  usuh + e * D, usvh + e * I);
-            copy_mtp_ex(ep + "down_proj", dt + e * mtp_dn_u16, dsuh + e * I, dsvh + e * D);
-        }
-        moe.gate_trellis = gt; moe.gate_suh = gsuh; moe.gate_svh = gsvh;
-        moe.up_trellis   = ut; moe.up_suh   = usuh; moe.up_svh   = usvh;
-        moe.down_trellis = dt; moe.down_suh = dsuh; moe.down_svh = dsvh;
+        upload_experts(mp, moe);
 
         auto sg = upload_exl3(mp + "mlp.shared_expert.gate_proj");
         auto su = upload_exl3(mp + "mlp.shared_expert.up_proj");
