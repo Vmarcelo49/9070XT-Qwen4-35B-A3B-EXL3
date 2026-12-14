@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <string>
 #include <vector>
 #include <fcntl.h>
@@ -318,8 +319,14 @@ int main(int argc, char** argv) {
             std::function<void(const SafetensorsRepo&)> prepare;
             if (want_vision) {
                 prepare = [&](const SafetensorsRepo& repo) {
-                    if (repo.find("model.visual.patch_embed.proj.weight"))
+                    if (repo.find("model.visual.patch_embed.proj.weight")) {
+                        // Neither worker touches the other's state until both complete.
+                        auto warmup = std::async(std::launch::async, [&] {
+                            vision_encoder.warmup_projection();
+                        });
                         vision_streamer.load_from_repo(repo);
+                        warmup.get();
+                    }
                 };
             }
             engine.load_from_checkpoint(spec.model_dir, cfg, prepare);

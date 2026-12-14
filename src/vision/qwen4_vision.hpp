@@ -137,6 +137,7 @@ public:
     Qwen4VisionEncoder& operator=(const Qwen4VisionEncoder&) = delete;
 
     // Bind an already-loaded OnDemandVisionStreamer (real checkpoint weights in pinned RAM)
+    void warmup_projection();
     void init_from_streamer(OnDemandVisionStreamer* streamer, const Qwen4VisionConfig& cfg = {});
 
     // Convenience: open SafetensorsRepo (or use an existing one) and load model.visual.* into owned streamer

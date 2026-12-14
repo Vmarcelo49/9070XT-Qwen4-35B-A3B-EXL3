@@ -191,6 +191,22 @@ void Qwen4VisionEncoder::ensure_runtime_resources() {
     }
 }
 
+void Qwen4VisionEncoder::warmup_projection() {
+    // Resolve rocBLAS BF16 kernels during upload, without advancing the
+    // decoder or storing an image in the prompt/embedding caches.
+    ensure_runtime_resources();
+    auto handle = static_cast<rocblas_handle>(rocblas_handle_);
+    if (rocblas_set_stream(handle, compute_stream_) != rocblas_status_success)
+        throw std::runtime_error("Cannot initialize vision projection stream");
+    constexpr size_t m = 256, k = 1536, n = 1152;
+    constexpr size_t bytes = (m * k + k * n + m * n) * sizeof(uint16_t);
+    VramArena scratch(bytes);
+    auto* x = static_cast<uint16_t*>(scratch.alloc(bytes));
+    HIP_CHECK(hipMemsetAsync(x, 0, bytes, compute_stream_));
+    gemm_bf16(handle, x, x + m * k, x + m * k + k * n, m, k, n);
+    HIP_CHECK(hipStreamSynchronize(compute_stream_));
+}
+
 void Qwen4VisionEncoder::init_from_streamer(OnDemandVisionStreamer* streamer, const Qwen4VisionConfig& cfg) {
     owned_streamer_.reset();
     owned_repo_.reset();
