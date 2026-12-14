@@ -180,7 +180,8 @@ public:
                                 TieredEngramStore* engram_store = nullptr);
 
     void load_from_checkpoint(const std::string& model_dir,
-                              const Qwen4ModelConfig& cfg = {});
+                              const Qwen4ModelConfig& cfg = {},
+                              std::function<void(const SafetensorsRepo&)> prepare = {});
 
     int32_t decode_step(int32_t tok_m2, int32_t tok_m1, int32_t tok_cur, int pos,
                         bool use_hip_graph = true,

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -1117,7 +1118,8 @@ void Qwen4DecodeEngine::stage_sampling_meta(
 
 void Qwen4DecodeEngine::load_from_checkpoint(
     const std::string& model_dir,
-    const Qwen4ModelConfig& cfg)
+    const Qwen4ModelConfig& cfg,
+    std::function<void(const SafetensorsRepo&)> prepare)
 {
     free_all();
     cfg_ = cfg;
@@ -1136,6 +1138,13 @@ void Qwen4DecodeEngine::load_from_checkpoint(
                 repo.num_shards(), repo.num_tensors(), model_dir.c_str());
 
     allocate_runtime_buffers();
+
+    // Share the immutable mapping with vision preparation. The future joins
+    // even on exceptions, before a subsequent model switch can unmap it.
+    std::future<void> prepared;
+    if (prepare) {
+        prepared = std::async(std::launch::async, [&] { prepare(repo); });
+    }
 
     // All checkpoint constants live until free_all(). Pool small scales and
     // norms so switching checkpoints does not free thousands of HIP buffers.
@@ -1485,6 +1494,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         has_mtp_layer_ = true;
     }
 
+    if (prepared.valid()) prepared.get();
     size_t free_b = 0, total_b = 0;
     HIP_CHECK(hipMemGetInfo(&free_b, &total_b));
     std::printf("[LOADER] 40 layers + lm_head%s%s loaded! VRAM free: %.2f / %.2f GiB\n",

@@ -129,12 +129,17 @@ void OnDemandVisionStreamer::load_from_repo(const SafetensorsRepo& repo) {
     }
     aligned_total = align_up_256(aligned_total);
 
-    init_pinned_host(aligned_total);
+    // Real checkpoints overwrite every tensor. Only initialize alignment gaps.
+    reset();
+    total_bytes_ = aligned_total;
+    HIP_CHECK(hipHostMalloc(&h_pinned_, total_bytes_, hipHostMallocDefault));
 
     slices_.reserve(vis_tensors.size());
     size_t offset = 0;
     for (const TensorMeta* t : vis_tensors) {
-        offset = align_up_256(offset);
+        const size_t aligned = align_up_256(offset);
+        std::memset(static_cast<uint8_t*>(h_pinned_) + offset, 0, aligned - offset);
+        offset = aligned;
         std::memcpy(static_cast<uint8_t*>(h_pinned_) + offset, repo.data_ptr(*t), t->nbytes);
 
         int idx = static_cast<int>(slices_.size());
@@ -148,6 +153,9 @@ void OnDemandVisionStreamer::load_from_repo(const SafetensorsRepo& repo) {
         name_to_idx_[t->name] = idx;
         offset += t->nbytes;
     }
+
+    if (offset < total_bytes_)
+        std::memset(static_cast<uint8_t*>(h_pinned_) + offset, 0, total_bytes_ - offset);
 
     auto find_idx = [&](const std::string& name) -> int {
         auto it = name_to_idx_.find(name);

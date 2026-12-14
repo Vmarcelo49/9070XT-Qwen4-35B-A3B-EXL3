@@ -314,15 +314,17 @@ int main(int argc, char** argv) {
             vision_encoder.init_synthetic();
             vision_streamer.reset();
 
-            engine.load_from_checkpoint(spec.model_dir, cfg);
-
             const bool want_vision = (!no_vision && spec.vision_enabled) || force_vision_for_bench;
+            std::function<void(const SafetensorsRepo&)> prepare;
             if (want_vision) {
-                SafetensorsRepo vis_repo;
-                vis_repo.open(spec.model_dir);
-                auto vis_inv = inspect_qwen4_checkpoint(vis_repo);
-                if (vis_inv.vision_tensor_count > 0) {
-                    vision_streamer.load_from_repo(vis_repo);
+                prepare = [&](const SafetensorsRepo& repo) {
+                    if (repo.find("model.visual.patch_embed.proj.weight"))
+                        vision_streamer.load_from_repo(repo);
+                };
+            }
+            engine.load_from_checkpoint(spec.model_dir, cfg, prepare);
+            if (want_vision) {
+                if (vision_streamer.is_loaded()) {
                     vision_encoder.init_from_streamer(&vision_streamer);
                     std::printf("[VISION] Loaded %.2f GiB BF16 Vision tower (%zu tensors) into pinned host RAM\n",
                                 vision_streamer.bytes() / 1073741824.0,
@@ -343,20 +345,21 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Error: --load-weights requires --model-dir <dir>\n");
             return 1;
         }
+        auto& primary = srv_cfg.models.front();
+        load_model_runtime(primary, multimodal_bench);
+        primary.vision_enabled = !no_vision && vision_streamer.is_loaded();
         for (auto& m : srv_cfg.models) {
+            if (&m == &primary) continue;
+            m.vision_enabled = false;
             if (!no_vision) {
                 SafetensorsRepo r;
                 r.open(m.model_dir);
-                auto inv = inspect_qwen4_checkpoint(r);
-                m.vision_enabled = (inv.vision_tensor_count > 0);
-            } else {
-                m.vision_enabled = false;
+                m.vision_enabled = r.find("model.visual.patch_embed.proj.weight") != nullptr;
             }
         }
         srv_cfg.vision_enabled = std::any_of(
             srv_cfg.models.begin(), srv_cfg.models.end(),
             [](const ModelSpec& m) { return m.vision_enabled; });
-        load_model_runtime(srv_cfg.models.front(), multimodal_bench);
     } else {
         const std::string& inspect_dir = srv_cfg.models.empty()
             ? model_dir
