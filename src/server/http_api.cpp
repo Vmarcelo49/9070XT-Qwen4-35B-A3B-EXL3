@@ -1,3 +1,4 @@
+#include <poll.h>
 #include "server/http_api.hpp"
 
 #include "server/json_utils.hpp"
@@ -1863,12 +1864,18 @@ void HttpApiServer::stop() {
     }
 }
 
-void HttpApiServer::serve_forever() {
+void HttpApiServer::serve_forever(int control_fd) {
     if (listen_fd_.load(std::memory_order_acquire) < 0 && start_listening() < 0) return;
 
     while (running_.load(std::memory_order_acquire)) {
         int lfd = listen_fd_.load(std::memory_order_acquire);
         if (lfd < 0) break;
+        if (control_fd >= 0) {
+            pollfd fds[] = {{control_fd, POLLIN, 0}, {lfd, POLLIN, 0}};
+            int n = ::poll(fds, 2, -1);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0 || fds[0].revents || !(fds[1].revents & POLLIN)) break;
+        }
         int cli = ::accept(lfd, nullptr, nullptr);
         if (cli < 0) {
             if (!running_.load(std::memory_order_acquire)) break;
@@ -1935,7 +1942,10 @@ void HttpApiServer::handle_connection(int cli) {
             break;
         }
 
-        if (const char* key = std::getenv("QWEN4_SESSION_KEY"); key && *key) {
+        const bool managed = !cfg_.lease_key.empty();
+        if (managed) req.keep_alive = false;
+        const char* key = managed ? cfg_.lease_key.c_str() : std::getenv("QWEN4_SESSION_KEY");
+        if (key && *key) {
             const auto auth = req.headers.find("authorization");
             if (auth == req.headers.end() || auth->second != std::string("Bearer ") + key) {
                 (void)send_openai_error(cli, 401, "Unauthorized", "Session key required",

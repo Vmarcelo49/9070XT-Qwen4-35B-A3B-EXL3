@@ -1,3 +1,4 @@
+#include <sys/socket.h>
 #include "core/hip_utils.hpp"
 #include "loader/checkpoint_loader.hpp"
 #include "loader/safetensors.hpp"
@@ -570,6 +571,37 @@ int main(int argc, char** argv) {
         std::printf("  -> Ceiling   @100%% accept (4.00 tok/step): %6.1f tok/s\n", m.eff_tok_s_max);
         std::printf("--------------------------------------------------------------------------------\n");
         return 0;
+    }
+
+    // The scheduler owns the other end of this private socketpair. No HTTP
+    // listener exists while idle. Only immutable model resources are shared.
+    if (const char* control = std::getenv("QWEN4_LEASE_FD")) {
+        const int fd = std::atoi(control);
+        if (fd < 3 || srv_cfg.models.size() != 1 || srv_cfg.host != "127.0.0.1") return 1;
+        srv_cfg.port = 0;
+        for (;;) {
+            char key[64];
+            auto n = ::recv(fd, key, sizeof(key), MSG_WAITALL);
+            if (n == 0) return 0;
+            if (n != sizeof(key)) return 1;
+            srv_cfg.lease_key.assign(key, sizeof(key));
+            {
+                HttpApiServer lease(engine, tokenizer, srv_cfg,
+                                    srv_cfg.vision_enabled ? &vision_encoder : nullptr);
+                int port = lease.start_listening();
+                if (port <= 0 || ::dprintf(fd, "%d\n", port) < 0) return 1;
+                lease.serve_forever(fd);
+                char end;
+                if (::recv(fd, &end, 1, MSG_DONTWAIT) != 1 || end != '!') return 1;
+                // Destructor closes the listener and joins all request handlers
+                // before the conversation store and visual cache are destroyed.
+            }
+            engine.clear_prefix_cache();
+            engine.reset_prefix_cache_stats();
+            engine.reset_ngram_draft_cache();
+            tokenizer.clear_cache();
+            if (::write(fd, "OK\n", 3) != 3) return 1;
+        }
     }
 
     HttpApiServer server(engine, tokenizer, srv_cfg,

@@ -25,6 +25,7 @@ struct ModelSpec {
 };
 
 struct HttpServerConfig {
+    std::string lease_key;
     std::string host = "127.0.0.1";
     int port = 8080;                     // 0 = bind ephemeral OS port (for tests)
     std::string model_name = "Qwen4-35B-A3B-EXL3-16GB";
@@ -76,7 +77,7 @@ public:
     int start_listening();
 
     // Blocking accept loop (call stop() from another thread or signal handler to exit cleanly).
-    void serve_forever();
+    void serve_forever(int control_fd = -1);
 
     // Stop accept loop and close listen socket (async-signal-safe).
     void stop();
