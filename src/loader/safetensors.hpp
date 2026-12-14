@@ -57,6 +57,9 @@ public:
     // model.safetensors.index.json / *.safetensors shards.
     void open(const std::string& path);
 
+    // Best effort. Only fault in dense language weights, never the sparse Engram table.
+    void prefetch_language() const;
+
     const TensorMeta* find(const std::string& name) const;
     const void* data_ptr(const TensorMeta& meta) const;
 

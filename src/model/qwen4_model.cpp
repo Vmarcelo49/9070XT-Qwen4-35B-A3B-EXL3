@@ -13,6 +13,7 @@
 #include <random>
 #include <stdexcept>
 #include <vector>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -1123,6 +1124,13 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     owned_repo_ = std::make_unique<SafetensorsRepo>();
     owned_repo_->open(model_dir);
     const SafetensorsRepo& repo = *owned_repo_;
+    std::jthread prefetch;
+    try {
+        prefetch = std::jthread([&repo] {
+            try { repo.prefetch_language(); }
+            catch (const std::exception&) { /* Demand paging remains available. */ }
+        });
+    } catch (const std::system_error&) { /* No worker available. */ }
 
     std::printf("[LOADER] Opened %zu shards (%zu tensors) from %s\n",
                 repo.num_shards(), repo.num_tensors(), model_dir.c_str());

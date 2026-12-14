@@ -6,6 +6,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <cctype>
 #include <cstring>
 #include <filesystem>
@@ -208,6 +210,54 @@ void SafetensorsRepo::open(const std::string& path) {
     for (const auto& f : files) {
         map_shard(f);
     }
+}
+
+void SafetensorsRepo::prefetch_language() const {
+#ifdef MADV_POPULATE_READ
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return;
+    struct Span { int shard; size_t first, end; };
+    std::vector<Span> ranges;
+    for (const auto& [name, t] : tensors_) {
+        if (name.find("ngram_embedding") != std::string::npos ||
+            name.starts_with("model.visual.") || !t.nbytes) continue;
+        const auto& shard = shards_.at(t.shard_idx);
+        if (t.data_offset > shard.file_size || t.nbytes > shard.file_size - t.data_offset)
+            continue;
+        ranges.push_back({t.shard_idx, t.data_offset / page * page, t.data_offset + t.nbytes});
+    }
+    std::sort(ranges.begin(), ranges.end(), [](const Span& a, const Span& b) {
+        return a.shard == b.shard ? a.first < b.first : a.shard < b.shard;
+    });
+    std::vector<Span> merged;
+    for (const auto& r : ranges) {
+        if (!merged.empty() && merged.back().shard == r.shard && r.first <= merged.back().end)
+            merged.back().end = std::max(merged.back().end, r.end);
+        else
+            merged.push_back(r);
+    }
+
+    // Queue several independent NVMe reads. Every range stays within its own mmap.
+    std::vector<Span> work;
+    constexpr size_t chunk = 8u << 20;
+    for (const auto& r : merged)
+        for (size_t pos = r.first; pos < r.end; pos += chunk)
+            work.push_back({r.shard, pos, std::min(pos + chunk, r.end)});
+    std::atomic<size_t> next{0};
+    std::vector<std::jthread> pool;
+    for (size_t i = 0; i < 6 && i < work.size(); ++i) {
+        pool.emplace_back([&] {
+            for (;;) {
+                const auto idx = next.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= work.size()) return;
+                const auto& r = work[idx];
+                auto* addr = static_cast<char*>(shards_[r.shard].addr) + r.first;
+                // Unsupported kernels and memory pressure fall back to ordinary faults.
+                if (madvise(addr, r.end - r.first, MADV_POPULATE_READ) != 0) return;
+            }
+        });
+    }
+#endif
 }
 
 void SafetensorsRepo::map_shard(const std::string& file_path) {
