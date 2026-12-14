@@ -241,7 +241,7 @@ void qkv_bias_rope_bf16_kernel(
     }
 }
 
-template <int MAX_HD>
+template <int MAX_HD, bool FixedWidth = false>
 __global__ __launch_bounds__(256)
 void flash_attn_bidirectional_bf16_kernel(
     const uint16_t* __restrict__ q_ptr,
@@ -250,8 +250,10 @@ void flash_attn_bidirectional_bf16_kernel(
     uint16_t* __restrict__ out_ptr,
     int N,
     int num_heads,
-    int head_dim)
+    int requested_dim)
 {
+    // Qwen4's 16 x 72 vision heads: constant strides and branch-free dot products.
+    const int head_dim = FixedWidth ? MAX_HD : requested_dim;
     constexpr int Br = 8;
     constexpr int Bc = 32;
     const int tid = threadIdx.x;
@@ -476,7 +478,10 @@ void flash_attn_bidirectional_bf16(
 {
     if (N <= 0 || num_heads <= 0 || head_dim <= 0) return;
     const int q_tiles = (N + 7) / 8;
-    if (head_dim <= 72) {
+    if (head_dim == 72) {
+        flash_attn_bidirectional_bf16_kernel<72, true><<<dim3(q_tiles, num_heads), dim3(256), 0, stream>>>(
+            d_q, d_k, d_v, d_out, N, num_heads, head_dim);
+    } else if (head_dim < 72) {
         flash_attn_bidirectional_bf16_kernel<72><<<dim3(q_tiles, num_heads), dim3(256), 0, stream>>>(
             d_q, d_k, d_v, d_out, N, num_heads, head_dim);
     } else {
