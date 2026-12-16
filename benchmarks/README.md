@@ -2,6 +2,8 @@
 
 ## 1. Qwen4 and Cyber-Frost on the RX 9070 XT
 
+See the [GuideLLM streaming benchmark](guidellm.md) for client latency, HTTP throughput at 1–8 concurrent streams, and the effect of speculative decoding on Qwen4 v3.
+
 The [individual measurements](gfx1201-shortlist.json) compare the optimized build with `4b94a5a` on the same RX 9070 XT (16 GB, gfx1201), Core Ultra 5 230F and 22 GiB RAM with ROCm 10.1. Both builds used the same local Qwen4 EXL3 v3 and Cyber-Frost EXL3 v2 checkpoints. Engram recorded 100% RAM hits and zero NVMe reads during every evaluation.
 
 ![Measured decode throughput on both checkpoints and historical Qwen4 quality scores](01_hero_speed_and_quality.png)
