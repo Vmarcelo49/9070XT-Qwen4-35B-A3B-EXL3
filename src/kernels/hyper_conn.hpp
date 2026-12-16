@@ -207,7 +207,7 @@ void hc_inject_add_dynamic_fp16(
     hipStream_t stream = nullptr);
 
 // Dense FP16 GEMV/GEMM (M in 1..4): y[m, n] = dot(x[m], W[n]), W is [N, K] row-major.
-// Used for final BF16/FP16 model.language_model.hyper_connection_mixer.{down,up}.
+// Used for final BF16/FP16 model.language_model.hyper_connection_mixer.{down,up} and EXL3 v3 FP16 HC/PLE.
 void dense_gemv_fp16(
     const __half* d_x,        // [M, K]
     const __half* d_w,        // [N, K]
@@ -215,6 +215,52 @@ void dense_gemv_fp16(
     int M,
     int K,
     int N,
+    hipStream_t stream = nullptr);
+
+// Fused FP16 Hyper-Connection Up-Projection + Scaled SiLU + Gated Stream Mix (M in [1..4]):
+//   1. mid_act = silu(d_hc_mid * inv_hc_count)
+//   2. mix_logits = mid_act @ d_w_up^T   ([M, 4, 2048], d_w_up is [8192, 256] FP16)
+//   3. d_x_norm[m, d] = (1/4) * sum_{c=0..3} sigmoid(mix_logits[m, c, d]) * d_hc_normed[m, c, d]
+void dense_hc_up_silu_gated_mix_fp16(
+    const __half* d_w_up,     // [8192, 256] FP16
+    const __half* d_hc_mid,   // [M, 256] FP16
+    const __half* d_hc_normed,// [M, 4, 2048] FP16
+    __half* d_x_norm,         // [M, 2048] FP16
+    float inv_hc_count,       // 0.25f
+    int M,
+    hipStream_t stream = nullptr);
+
+// On-GPU load-time per-row symmetric INT8 quantization (stored as uint8 q = round(w/scale) + 128):
+// Quantizes W [N, K] FP16 -> d_q [N, K] uint8_t + d_scales [N] float (K % 8 == 0).
+void quantize_fp16_to_u8_per_row(
+    const __half* d_w_fp16,   // [N, K] FP16
+    uint8_t* d_q,             // [N, K] uint8 (q - 128 in [-127, 127])
+    float* d_scales,          // [N] FP32
+    int N,
+    int K,
+    hipStream_t stream = nullptr);
+
+// Per-row INT8 (offset-128 uint8) Dense GEMV/WMMA: y[m, n] = scales[n] * dot(x[m], q[n] - 128).
+// Supports both decode (M in 1..4, 128-bit coalesced split-K=4) and prefill (M > 4, native gfx12 WMMA).
+void dense_gemv_u8(
+    const __half* d_x,        // [M, K] FP16
+    const uint8_t* d_q,       // [N, K] uint8 (offset-128)
+    const float* d_scales,    // [N] FP32
+    __half* d_y,              // [M, N] FP16
+    int M,
+    int K,
+    int N,
+    hipStream_t stream = nullptr);
+
+// Fused Per-Row INT8 Hyper-Connection Up-Projection (K=256, N=8192) + Scaled SiLU + Gated Stream Mix.
+void dense_hc_up_u8_silu_gated_mix_fp16(
+    const uint8_t* d_q_up,    // [8192, 256] uint8 (offset-128)
+    const float* d_scales_up, // [8192] FP32
+    const __half* d_hc_mid,   // [M, 256] FP16
+    const __half* d_hc_normed,// [M, 4, 2048] FP16
+    __half* d_x_norm,         // [M, 2048] FP16
+    float inv_hc_count,       // 0.25f
+    int M,
     hipStream_t stream = nullptr);
 
 // Qwen4 MTP stream add-broadcast:

@@ -135,6 +135,8 @@ void Qwen4DecodeEngine::free_all() {
     mtp_pre_fc_norm_hid_ = nullptr;
     mtp_fc_emb_ = nullptr;
     mtp_fc_hid_ = nullptr;
+    mtp_fc_emb_exl3_ = Exl3LinearGpu{};
+    mtp_fc_hid_exl3_ = Exl3LinearGpu{};
     d_mtp_k_pages_ = nullptr;
     d_mtp_v_pages_ = nullptr;
     d_mtp_idx_k_cache_ = nullptr;
@@ -1212,7 +1214,8 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         HIP_CHECK(hipMemcpy(dt, repo.data_ptr(*g.trellis), g.trellis->nbytes, hipMemcpyHostToDevice));
         const __half* dsuh = upload_fp16_tensor(prefix + ".suh", static_cast<size_t>(g.K));
         const __half* dsvh = upload_fp16_tensor(prefix + ".svh", static_cast<size_t>(g.N));
-        return {dt, dsuh, dsvh, g.K, g.N, g.bpw};
+        const Exl3Codebook cb = g.has_mul1 ? Exl3Codebook::Mul1 : Exl3Codebook::Mcg;
+        return {dt, dsuh, dsvh, g.K, g.N, g.bpw, cb};
     };
 
     // 1. Zero-copy mmap embed_tokens + optional GPU-mapped pinned copy for zero-sync chained MTP draft gather
@@ -1305,7 +1308,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     auto upload_experts = [&](const std::string& layer, MoeLayerExl3Gpu& moe) {
         auto projection = [&](const char* suffix, int k, int n, int bits,
                               const uint16_t*& trellis, const __half*& suh, const __half*& svh) {
-            const size_t words = static_cast<size_t>(k / 16) * (n / 16) * 16 * bits;
+            const size_t words = static_cast<size_t>(k / 16) * (n / 16) * exl3_tile_u16(bits);
             if (!words || words > chunk_words) throw std::runtime_error("Invalid EXL3 geometry");
             auto* base = gpu_alloc<uint16_t>(E * (words + k + n));
             trellis = base;
@@ -1339,11 +1342,67 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         projection(".down_proj", I, D, moe.down_bpw, moe.down_trellis, moe.down_suh, moe.down_svh);
     };
 
+    bool use_hc_int8 = true;
+    if (const char* env_hc = std::getenv("QWEN4_HC_INT8")) {
+        use_hc_int8 = (std::atoi(env_hc) != 0);
+    }
+    int hc_int8_blocks = 0;
+    __half* hc_fp16_stage_raw = nullptr;
+    auto release_hc_stage = [](__half* ptr) { if (ptr) (void)hipFree(ptr); };
+    std::unique_ptr<__half, decltype(release_hc_stage)> hc_fp16_stage(nullptr, release_hc_stage);
+
+    auto upload_fp16_to_dst = [&](const std::string& name, size_t expected_elems, __half* dst) {
+        const TensorMeta* m = repo.find(name);
+        if (!m) throw std::runtime_error("Missing tensor: " + name);
+        if (m->dtype == DType::F16) {
+            HIP_CHECK(hipMemcpy(dst, repo.data_ptr(*m), expected_elems * 2, hipMemcpyHostToDevice));
+        } else if (m->dtype == DType::BF16) {
+            const uint16_t* src = static_cast<const uint16_t*>(repo.data_ptr(*m));
+            std::vector<uint16_t> tmp(expected_elems);
+            for (size_t i = 0; i < expected_elems; ++i) tmp[i] = bf16_to_fp16_u16(src[i]);
+            HIP_CHECK(hipMemcpy(dst, tmp.data(), expected_elems * 2, hipMemcpyHostToDevice));
+        } else if (m->dtype == DType::F32) {
+            const float* src = static_cast<const float*>(repo.data_ptr(*m));
+            std::vector<uint16_t> tmp(expected_elems);
+            for (size_t i = 0; i < expected_elems; ++i) tmp[i] = f32_to_fp16_bits(src[i]);
+            HIP_CHECK(hipMemcpy(dst, tmp.data(), expected_elems * 2, hipMemcpyHostToDevice));
+        } else {
+            throw std::runtime_error("Unsupported dtype for FP16 upload: " + name);
+        }
+    };
+
+    auto upload_hc_matrix_u8 = [&](const std::string& name, int rows, int cols,
+                                   const uint8_t*& out_q, const float*& out_scales) {
+        const size_t elems = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+        if (!hc_fp16_stage) {
+            HIP_CHECK(hipMalloc(&hc_fp16_stage_raw, 256u * hc_dim * sizeof(__half)));
+            hc_fp16_stage.reset(hc_fp16_stage_raw);
+        }
+        upload_fp16_to_dst(name, elems, hc_fp16_stage.get());
+        uint8_t* dq = reinterpret_cast<uint8_t*>(constant_storage(elems));
+        float* ds = reinterpret_cast<float*>(constant_storage(static_cast<size_t>(rows) * sizeof(float)));
+        quantize_fp16_to_u8_per_row(hc_fp16_stage.get(), dq, ds, rows, cols, compute_stream_);
+        HIP_CHECK(hipStreamSynchronize(compute_stream_));
+        out_q = dq;
+        out_scales = ds;
+    };
+
     auto upload_hc = [&](const std::string& hc_pfx) -> HyperConnWeightsGpu {
         HyperConnWeightsGpu hc;
         hc.hc_norm        = upload_fp16_tensor(hc_pfx + "hc_norm.weight", hc_dim);
-        hc.input_mix_down = upload_exl3(hc_pfx + "input_mix_weight_down");
-        hc.input_mix_up   = upload_exl3(hc_pfx + "input_mix_weight_up");
+        if (repo.find(hc_pfx + "input_mix_weight_down.trellis") != nullptr) {
+            hc.input_mix_down = upload_exl3(hc_pfx + "input_mix_weight_down");
+            hc.input_mix_up   = upload_exl3(hc_pfx + "input_mix_weight_up");
+        } else if (use_hc_int8) {
+            upload_hc_matrix_u8(hc_pfx + "input_mix_weight_down.weight", 256, static_cast<int>(hc_dim),
+                                hc.input_mix_down_u8, hc.input_mix_down_scales);
+            upload_hc_matrix_u8(hc_pfx + "input_mix_weight_up.weight", static_cast<int>(hc_dim), 256,
+                                hc.input_mix_up_u8, hc.input_mix_up_scales);
+            ++hc_int8_blocks;
+        } else {
+            hc.input_mix_down_fp16 = upload_fp16_tensor(hc_pfx + "input_mix_weight_down.weight", 256 * hc_dim);
+            hc.input_mix_up_fp16   = upload_fp16_tensor(hc_pfx + "input_mix_weight_up.weight", hc_dim * 256);
+        }
         hc.block_inject_w = upload_fp16_tensor(hc_pfx + "block_inject_weight.weight",
                                                static_cast<size_t>(cfg_.hc_count) * hc_dim);
         return hc;
@@ -1397,6 +1456,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         moe.gate_bpw = g0_gate.bpw;
         moe.up_bpw   = g0_up.bpw;
         moe.down_bpw = g0_down.bpw;
+        moe.codebook = g0_gate.has_mul1 ? Exl3Codebook::Mul1 : Exl3Codebook::Mcg;
         moe.router_weight      = upload_fp16_tensor(lp + "mlp.gate.weight", E * D);
         moe.shared_gate_weight = upload_fp16_tensor(lp + "mlp.shared_expert_gate.weight", D);
 
@@ -1405,6 +1465,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         auto sg = upload_exl3(lp + "mlp.shared_expert.gate_proj");
         auto su = upload_exl3(lp + "mlp.shared_expert.up_proj");
         auto sd = upload_exl3(lp + "mlp.shared_expert.down_proj");
+        moe.shared_bpw = sg.bpw;
         moe.shared_gate_trellis = sg.trellis; moe.shared_gate_suh = sg.suh; moe.shared_gate_svh = sg.svh;
         moe.shared_up_trellis   = su.trellis; moe.shared_up_suh   = su.suh; moe.shared_up_svh   = su.svh;
         moe.shared_down_trellis = sd.trellis; moe.shared_down_suh = sd.suh; moe.shared_down_svh = sd.svh;
@@ -1418,10 +1479,17 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     // 3b. Load Layer-1 PLE / Engram fusion weights
     {
         const std::string ple_pfx = "model.language_model.layers." + std::to_string(cfg_.ple_layer_id) + ".ple.";
-        if (repo.find(ple_pfx + "key_proj.trellis") != nullptr) {
+        const bool has_ple_exl3 = (repo.find(ple_pfx + "key_proj.trellis") != nullptr);
+        const bool has_ple_fp16 = (repo.find(ple_pfx + "key_proj.weight") != nullptr);
+        if (has_ple_exl3 || has_ple_fp16) {
             const size_t ple_dim = static_cast<size_t>(cfg_.hc_count) * D;
-            ple_.key_proj     = upload_exl3(ple_pfx + "key_proj");
-            ple_.value_proj   = upload_exl3(ple_pfx + "value_proj");
+            if (has_ple_exl3) {
+                ple_.key_proj     = upload_exl3(ple_pfx + "key_proj");
+                ple_.value_proj   = upload_exl3(ple_pfx + "value_proj");
+            } else {
+                ple_.key_proj_fp16   = upload_fp16_tensor(ple_pfx + "key_proj.weight", ple_dim * D);
+                ple_.value_proj_fp16 = upload_fp16_tensor(ple_pfx + "value_proj.weight", static_cast<size_t>(D) * D);
+            }
             ple_.norm_query_w = upload_fp16_tensor(ple_pfx + "norm_query.weight", ple_dim);
             ple_.norm_key_w   = upload_fp16_tensor(ple_pfx + "norm_key.weight",   ple_dim);
             ple_.norm_conv_w  = upload_fp16_tensor(ple_pfx + "norm_conv.weight",  ple_dim);
@@ -1461,6 +1529,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         moe.gate_bpw = m0_gate.bpw;
         moe.up_bpw   = m0_up.bpw;
         moe.down_bpw = m0_down.bpw;
+        moe.codebook = m0_gate.has_mul1 ? Exl3Codebook::Mul1 : Exl3Codebook::Mcg;
         moe.router_weight      = upload_fp16_tensor(mp + "mlp.gate.weight", E * D);
         moe.shared_gate_weight = upload_fp16_tensor(mp + "mlp.shared_expert_gate.weight", D);
 
@@ -1469,6 +1538,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         auto sg = upload_exl3(mp + "mlp.shared_expert.gate_proj");
         auto su = upload_exl3(mp + "mlp.shared_expert.up_proj");
         auto sd = upload_exl3(mp + "mlp.shared_expert.down_proj");
+        moe.shared_bpw = sg.bpw;
         moe.shared_gate_trellis = sg.trellis; moe.shared_gate_suh = sg.suh; moe.shared_gate_svh = sg.svh;
         moe.shared_up_trellis   = su.trellis; moe.shared_up_suh   = su.suh; moe.shared_up_svh   = su.svh;
         moe.shared_down_trellis = sd.trellis; moe.shared_down_suh = sd.suh; moe.shared_down_svh = sd.svh;
@@ -1482,35 +1552,73 @@ void Qwen4DecodeEngine::load_from_checkpoint(
             has_mtp_hc_mixer_ = true;
         }
         if (repo.find("mtp.pre_fc_norm_embedding.weight") != nullptr &&
-            repo.find("mtp.pre_fc_norm_hidden.weight") != nullptr &&
-            repo.find("mtp.fc_embedding.weight") != nullptr &&
-            repo.find("mtp.fc_hidden.weight") != nullptr) {
-            mtp_pre_fc_norm_emb_ = upload_fp16_tensor("mtp.pre_fc_norm_embedding.weight", D);
-            mtp_pre_fc_norm_hid_ = upload_fp16_tensor("mtp.pre_fc_norm_hidden.weight", hc_dim);
-            mtp_fc_emb_          = upload_fp16_tensor("mtp.fc_embedding.weight", static_cast<size_t>(D) * D);
-            mtp_fc_hid_          = upload_fp16_tensor("mtp.fc_hidden.weight", static_cast<size_t>(D) * D);
-            has_mtp_fc_          = true;
+            repo.find("mtp.pre_fc_norm_hidden.weight") != nullptr) {
+            if (repo.find("mtp.fc_embedding.weight") != nullptr &&
+                repo.find("mtp.fc_hidden.weight") != nullptr) {
+                mtp_pre_fc_norm_emb_ = upload_fp16_tensor("mtp.pre_fc_norm_embedding.weight", D);
+                mtp_pre_fc_norm_hid_ = upload_fp16_tensor("mtp.pre_fc_norm_hidden.weight", hc_dim);
+                mtp_fc_emb_          = upload_fp16_tensor("mtp.fc_embedding.weight", static_cast<size_t>(D) * D);
+                mtp_fc_hid_          = upload_fp16_tensor("mtp.fc_hidden.weight", static_cast<size_t>(D) * D);
+                has_mtp_fc_          = true;
+            } else if (repo.find("mtp.fc_embedding.trellis") != nullptr &&
+                       repo.find("mtp.fc_hidden.trellis") != nullptr) {
+                mtp_pre_fc_norm_emb_ = upload_fp16_tensor("mtp.pre_fc_norm_embedding.weight", D);
+                mtp_pre_fc_norm_hid_ = upload_fp16_tensor("mtp.pre_fc_norm_hidden.weight", hc_dim);
+                mtp_fc_emb_exl3_     = upload_exl3("mtp.fc_embedding");
+                mtp_fc_hid_exl3_     = upload_exl3("mtp.fc_hidden");
+                has_mtp_fc_          = true;
+            }
         }
         has_mtp_layer_ = true;
     }
 
+    hc_fp16_stage.reset();
     if (prepared.valid()) prepared.get();
     size_t free_b = 0, total_b = 0;
     HIP_CHECK(hipMemGetInfo(&free_b, &total_b));
-    std::printf("[LOADER] 40 layers + lm_head%s%s loaded! VRAM free: %.2f / %.2f GiB\n",
+    std::printf("[LOADER] 40 layers + lm_head%s%s%s loaded! VRAM free: %.2f / %.2f GiB\n",
                 has_mtp_layer_ ? " + mtp.layers.0" : "",
                 has_mtp_fc_ ? " + mtp_fc" : "",
+                (hc_int8_blocks > 0) ? " + hc_int8" : "",
                 free_b / 1073741824.0, total_b / 1073741824.0);
 }
 
 void Qwen4DecodeEngine::run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipStream_t stream, bool fuse_prev_inject) {
     const int D = cfg_.hidden_size;
+    const int hc_dim = cfg_.hc_count * D;
     if (fuse_prev_inject) {
         hc_inject_add_norm_proj_fp16(d_streams_, d_sub_out_, hc.hc_norm, hc.block_inject_w,
                                      d_hc_normed_, d_hc_inject_w_, M, D, cfg_.rms_eps, stream);
     } else {
         hc_norm_and_inject_proj_fp16(d_streams_, hc.hc_norm, hc.block_inject_w,
                                      d_hc_normed_, d_hc_inject_w_, M, D, cfg_.rms_eps, stream);
+    }
+    if (hc.input_mix_down_u8 != nullptr) {
+        dense_gemv_u8(d_hc_normed_, hc.input_mix_down_u8, hc.input_mix_down_scales,
+                      d_hc_mid_, M, hc_dim, 256, stream);
+        if (M <= kMaxDecodeM && D == 2048 && cfg_.hc_count == 4) {
+            dense_hc_up_u8_silu_gated_mix_fp16(hc.input_mix_up_u8, hc.input_mix_up_scales,
+                                               d_hc_mid_, d_hc_normed_, d_x_norm_,
+                                               0.25f, M, stream);
+        } else {
+            silu_scale_inplace_fp16(d_hc_mid_, M * 256, 1.0f / static_cast<float>(cfg_.hc_count), stream);
+            dense_gemv_u8(d_hc_mid_, hc.input_mix_up_u8, hc.input_mix_up_scales,
+                          d_hc_mix_logits_, M, 256, hc_dim, stream);
+            hc_gated_mix_mean_fp16(d_hc_normed_, d_hc_mix_logits_, d_x_norm_, M, D, stream);
+        }
+        return;
+    }
+    if (hc.input_mix_down_fp16 != nullptr) {
+        dense_gemv_fp16(d_hc_normed_, hc.input_mix_down_fp16, d_hc_mid_, M, hc_dim, 256, stream);
+        if (M <= kMaxDecodeM && D == 2048 && cfg_.hc_count == 4) {
+            dense_hc_up_silu_gated_mix_fp16(hc.input_mix_up_fp16, d_hc_mid_, d_hc_normed_, d_x_norm_,
+                                            0.25f, M, stream);
+        } else {
+            silu_scale_inplace_fp16(d_hc_mid_, M * 256, 1.0f / static_cast<float>(cfg_.hc_count), stream);
+            dense_gemv_fp16(d_hc_mid_, hc.input_mix_up_fp16, d_hc_mix_logits_, M, 256, hc_dim, stream);
+            hc_gated_mix_mean_fp16(d_hc_normed_, d_hc_mix_logits_, d_x_norm_, M, D, stream);
+        }
+        return;
     }
     if (M <= kMaxDecodeM) {
         exl3_gemv_forward(hc.input_mix_down, d_hc_normed_, d_hc_mid_, d_x_rot_, d_partial_, M, stream);
@@ -1546,8 +1654,13 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
     const int D = cfg_.hidden_size;
 
     if (l == cfg_.ple_layer_id && engram_ != nullptr && ple_.loaded) {
-        exl3_gemv_forward(ple_.key_proj,   d_engram_vec_, d_ple_key_, d_x_rot_, d_partial_, 1, stream);
-        exl3_gemv_forward(ple_.value_proj, d_engram_vec_, d_ple_val_, d_x_rot_, d_partial_, 1, stream);
+        if (ple_.key_proj_fp16 != nullptr) {
+            dense_gemv_fp16(d_engram_vec_, ple_.key_proj_fp16,   d_ple_key_, 1, D, cfg_.hc_count * D, stream);
+            dense_gemv_fp16(d_engram_vec_, ple_.value_proj_fp16, d_ple_val_, 1, D, D, stream);
+        } else {
+            exl3_gemv_forward(ple_.key_proj,   d_engram_vec_, d_ple_key_, d_x_rot_, d_partial_, 1, stream);
+            exl3_gemv_forward(ple_.value_proj, d_engram_vec_, d_ple_val_, d_x_rot_, d_partial_, 1, stream);
+        }
         ple_qwen4_fuse_fp16(
             d_streams_, d_ple_key_, d_ple_val_,
             ple_.norm_query_w, ple_.norm_key_w, ple_.norm_conv_w,
@@ -1561,7 +1674,9 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
 
     if (!lw.is_full_attn) {
         const auto& la = lw.linear_attn;
-        if (la.in_proj_qkv.bpw == 6 && la.in_proj_z.bpw == 6 &&
+        if ((la.in_proj_qkv.bpw == 6 || la.in_proj_qkv.bpw == 5) &&
+            la.in_proj_z.bpw == la.in_proj_qkv.bpw &&
+            la.in_proj_z.codebook == la.in_proj_qkv.codebook &&
             la.in_proj_qkv.K == 2048 && la.in_proj_qkv.N == 8192 &&
             la.in_proj_z.K == 2048 && la.in_proj_z.N == 4096 &&
             cfg_.deltanet.num_v_heads == 32) {
@@ -1586,8 +1701,13 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
     } else {
         const auto& fa = lw.full_attn;
         const bool has_idx = (fa.has_indexer && d_idx_k_caches_[l] != nullptr && d_idx_k_tails_[l] != nullptr);
-        if (fa.q_proj.bpw == 6 && fa.k_proj.bpw == 6 && fa.v_proj.bpw == 6 &&
-            (!has_idx || fa.index_qk_proj.bpw == 6)) {
+        const bool qsa_fused_ok =
+            (fa.q_proj.bpw == 6 || fa.q_proj.bpw == 5) &&
+            fa.k_proj.bpw == fa.q_proj.bpw && fa.v_proj.bpw == fa.q_proj.bpw &&
+            fa.k_proj.codebook == fa.q_proj.codebook && fa.v_proj.codebook == fa.q_proj.codebook &&
+            (!has_idx || ((fa.index_qk_proj.bpw == 6 || fa.index_qk_proj.bpw == fa.q_proj.bpw) &&
+                          fa.index_qk_proj.codebook == fa.q_proj.codebook));
+        if (qsa_fused_ok) {
             exl3_qsa_qkv_idx_proj_fused_fp16(
                 fa.q_proj, fa.k_proj, fa.v_proj, has_idx ? &fa.index_qk_proj : nullptr,
                 d_x_norm_, d_q_raw_, d_k_, d_v_, d_idx_qk_, 1, stream);
@@ -1635,8 +1755,13 @@ void Qwen4DecodeEngine::run_layer_batch(
     const int D = cfg_.hidden_size;
 
     if (l == cfg_.ple_layer_id && engram_ != nullptr && ple_.loaded) {
-        exl3_gemv_forward(ple_.key_proj,   d_engram_vec_, d_ple_key_, d_x_rot_, d_partial_, M, stream);
-        exl3_gemv_forward(ple_.value_proj, d_engram_vec_, d_ple_val_, d_x_rot_, d_partial_, M, stream);
+        if (ple_.key_proj_fp16 != nullptr) {
+            dense_gemv_fp16(d_engram_vec_, ple_.key_proj_fp16,   d_ple_key_, M, D, cfg_.hc_count * D, stream);
+            dense_gemv_fp16(d_engram_vec_, ple_.value_proj_fp16, d_ple_val_, M, D, D, stream);
+        } else {
+            exl3_gemv_forward(ple_.key_proj,   d_engram_vec_, d_ple_key_, d_x_rot_, d_partial_, M, stream);
+            exl3_gemv_forward(ple_.value_proj, d_engram_vec_, d_ple_val_, d_x_rot_, d_partial_, M, stream);
+        }
         ple_qwen4_fuse_fp16(
             d_streams_, d_ple_key_, d_ple_val_,
             ple_.norm_query_w, ple_.norm_key_w, ple_.norm_conv_w,
@@ -1652,7 +1777,9 @@ void Qwen4DecodeEngine::run_layer_batch(
         const auto& la = lw.linear_attn;
         VerifyLayer* log = (d_verify_layers_ && use_devpos && l >= 0 && M > 1 && M <= kMaxDecodeM)
             ? d_verify_layers_ + l : nullptr;
-        if (M <= kMaxDecodeM && la.in_proj_qkv.bpw == 6 && la.in_proj_z.bpw == 6 &&
+        if (M <= kMaxDecodeM && (la.in_proj_qkv.bpw == 6 || la.in_proj_qkv.bpw == 5) &&
+            la.in_proj_z.bpw == la.in_proj_qkv.bpw &&
+            la.in_proj_z.codebook == la.in_proj_qkv.codebook &&
             la.in_proj_qkv.K == 2048 && la.in_proj_qkv.N == 8192 &&
             la.in_proj_z.K == 2048 && la.in_proj_z.N == 4096 &&
             cfg_.deltanet.num_v_heads == 32) {
@@ -1683,8 +1810,16 @@ void Qwen4DecodeEngine::run_layer_batch(
         const int idx_score_stride = per_tok_sel ? max_compressed_blocks_ : 0;
         const int attn_sel_stride  = per_tok_sel ? (cfg_.qsa.indexer_block_budget + 1) : 0;
 
-        if (M <= kMaxDecodeM && fa.q_proj.bpw == 6 && fa.k_proj.bpw == 6 && fa.v_proj.bpw == 6 &&
-            (!has_idx || fa.index_qk_proj.bpw == 6)) {
+        const bool qsa_fused_ok =
+            M <= kMaxDecodeM &&
+            (fa.q_proj.bpw == 6 || fa.q_proj.bpw == 5 ||
+             (fa.q_proj.bpw == 4 && fa.q_proj.codebook == Exl3Codebook::Mul1)) &&
+            fa.k_proj.bpw == fa.q_proj.bpw && fa.v_proj.bpw == fa.q_proj.bpw &&
+            fa.k_proj.codebook == fa.q_proj.codebook && fa.v_proj.codebook == fa.q_proj.codebook &&
+            (!has_idx || ((fa.index_qk_proj.bpw == fa.q_proj.bpw ||
+                           (fa.q_proj.bpw == 5 && fa.index_qk_proj.bpw == 6)) &&
+                          fa.index_qk_proj.codebook == fa.q_proj.codebook));
+        if (qsa_fused_ok) {
             exl3_qsa_qkv_idx_proj_fused_fp16(
                 fa.q_proj, fa.k_proj, fa.v_proj, has_idx ? &fa.index_qk_proj : nullptr,
                 d_x_norm_, d_q_raw_, d_k_, d_v_, d_idx_qk_, M, stream);
@@ -1742,8 +1877,13 @@ void Qwen4DecodeEngine::run_layer_prefill_wmma(int l, int start_pos, int M, hipS
     const QsaStepMeta* meta_ptr = use_devpos ? d_step_meta_ : nullptr;
 
     if (l == cfg_.ple_layer_id && engram_ != nullptr && ple_.loaded) {
-        exl3_wmma_forward(ple_.key_proj,   d_engram_vec_, d_ple_key_, d_x_rot_, d_y_rot_, M, stream);
-        exl3_wmma_forward(ple_.value_proj, d_engram_vec_, d_ple_val_, d_x_rot_, d_y_rot_, M, stream);
+        if (ple_.key_proj_fp16 != nullptr) {
+            dense_gemv_fp16(d_engram_vec_, ple_.key_proj_fp16,   d_ple_key_, M, D, cfg_.hc_count * D, stream);
+            dense_gemv_fp16(d_engram_vec_, ple_.value_proj_fp16, d_ple_val_, M, D, D, stream);
+        } else {
+            exl3_wmma_forward(ple_.key_proj,   d_engram_vec_, d_ple_key_, d_x_rot_, d_y_rot_, M, stream);
+            exl3_wmma_forward(ple_.value_proj, d_engram_vec_, d_ple_val_, d_x_rot_, d_y_rot_, M, stream);
+        }
         ple_qwen4_fuse_fp16(
             d_streams_, d_ple_key_, d_ple_val_,
             ple_.norm_query_w, ple_.norm_key_w, ple_.norm_conv_w,
@@ -1868,10 +2008,27 @@ void Qwen4DecodeEngine::mtp_combine_streams_fp16(
 {
     const int D = cfg_.hidden_size;
     rmsnorm_centered_fp16(d_embeds, mtp_pre_fc_norm_emb_, d_x_norm_, M, D, cfg_.rms_eps, stream);
-    dense_gemv_fp16(d_x_norm_, mtp_fc_emb_, d_sub_out_, M, D, D, stream);
+    if (mtp_fc_emb_exl3_.trellis != nullptr) {
+        if (M <= kMaxDecodeM) {
+            exl3_gemv_forward(mtp_fc_emb_exl3_, d_x_norm_, d_sub_out_, d_x_rot_, d_partial_, M, stream);
+        } else {
+            exl3_wmma_forward(mtp_fc_emb_exl3_, d_x_norm_, d_sub_out_, d_x_rot_, d_y_rot_, M, stream);
+        }
+    } else {
+        dense_gemv_fp16(d_x_norm_, mtp_fc_emb_, d_sub_out_, M, D, D, stream);
+    }
     rmsnorm_centered_grouped_fp16(d_hid_streams, mtp_pre_fc_norm_hid_, d_hc_normed_,
                                   M, cfg_.hc_count, D, cfg_.rms_eps, stream);
-    dense_gemv_fp16(d_hc_normed_, mtp_fc_hid_, d_out_streams, M * cfg_.hc_count, D, D, stream);
+    if (mtp_fc_hid_exl3_.trellis != nullptr) {
+        const int hid_M = M * cfg_.hc_count;
+        if (hid_M <= kMaxDecodeM) {
+            exl3_gemv_forward(mtp_fc_hid_exl3_, d_hc_normed_, d_out_streams, d_x_rot_, d_partial_, hid_M, stream);
+        } else {
+            exl3_wmma_forward(mtp_fc_hid_exl3_, d_hc_normed_, d_out_streams, d_x_rot_, d_y_rot_, hid_M, stream);
+        }
+    } else {
+        dense_gemv_fp16(d_hc_normed_, mtp_fc_hid_, d_out_streams, M * cfg_.hc_count, D, D, stream);
+    }
     mtp_add_broadcast_streams_fp16(d_out_streams, d_sub_out_, M, cfg_.hc_count, D, stream);
 }
 

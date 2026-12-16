@@ -1340,6 +1340,147 @@ bool test_qwen4_exact_ops() {
     return ok;
 }
 
+bool test_hc_int8_parity() {
+    bool ok = true;
+    std::mt19937 rng(202604);
+    std::normal_distribution<float> dist(0.0f, 0.25f);
+
+    auto rel_l2_fp16 = [](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+        double se = 0.0, sr = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            double va = fp16_bits_to_f32(a[i]);
+            double vb = fp16_bits_to_f32(b[i]);
+            double d = va - vb;
+            se += d * d;
+            sr += va * va;
+        }
+        return std::sqrt(se / std::max(sr, 1e-12));
+    };
+
+    // 1. Test dense_gemv_u8 across M=1 (sk4), M=4 (sk4), M=64 (WMMA) on HC down [256, 8192]
+    {
+        constexpr int K = 8192, N = 256;
+        std::vector<uint16_t> h_w(static_cast<size_t>(N) * K);
+        for (auto& v : h_w) v = f32_to_fp16_bits(dist(rng));
+
+        __half* d_w = nullptr;
+        uint8_t* d_q = nullptr;
+        float* d_sc = nullptr;
+        HIP_CHECK(hipMalloc(&d_w, h_w.size() * 2));
+        HIP_CHECK(hipMalloc(&d_q, h_w.size()));
+        HIP_CHECK(hipMalloc(&d_sc, N * sizeof(float)));
+        HIP_CHECK(hipMemcpy(d_w, h_w.data(), h_w.size() * 2, hipMemcpyHostToDevice));
+        quantize_fp16_to_u8_per_row(d_w, d_q, d_sc, N, K);
+
+        for (int M : {1, 4, 64}) {
+            std::vector<uint16_t> h_x(static_cast<size_t>(M) * K);
+            for (auto& v : h_x) v = f32_to_fp16_bits(dist(rng));
+            __half *d_x = nullptr, *d_y_fp16 = nullptr, *d_y_u8 = nullptr;
+            HIP_CHECK(hipMalloc(&d_x, h_x.size() * 2));
+            HIP_CHECK(hipMalloc(&d_y_fp16, static_cast<size_t>(M) * N * 2));
+            HIP_CHECK(hipMalloc(&d_y_u8,   static_cast<size_t>(M) * N * 2));
+            HIP_CHECK(hipMemcpy(d_x, h_x.data(), h_x.size() * 2, hipMemcpyHostToDevice));
+
+            dense_gemv_fp16(d_x, d_w, d_y_fp16, M, K, N);
+            dense_gemv_u8(d_x, d_q, d_sc, d_y_u8, M, K, N);
+            HIP_CHECK(hipDeviceSynchronize());
+
+            std::vector<uint16_t> h_ref(static_cast<size_t>(M) * N), h_got(static_cast<size_t>(M) * N);
+            HIP_CHECK(hipMemcpy(h_ref.data(), d_y_fp16, h_ref.size() * 2, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_got.data(), d_y_u8,   h_got.size() * 2, hipMemcpyDeviceToHost));
+            double rl2 = rel_l2_fp16(h_ref, h_got);
+            bool pass = std::isfinite(rl2) && rl2 < 0.015;
+            std::printf("[HC_INT8_DOWN] M=%2d K=%d N=%d rel_l2=%.5f %s\n", M, K, N, rl2, pass ? "PASS" : "FAIL");
+            ok &= pass;
+
+            HIP_CHECK(hipFree(d_x));
+            HIP_CHECK(hipFree(d_y_fp16));
+            HIP_CHECK(hipFree(d_y_u8));
+        }
+        HIP_CHECK(hipFree(d_w));
+        HIP_CHECK(hipFree(d_q));
+        HIP_CHECK(hipFree(d_sc));
+    }
+
+    // 2. Test fused dense_hc_up_u8_silu_gated_mix_fp16 (M=1, M=4) + prefill WMMA (M=64) on HC up [8192, 256]
+    {
+        constexpr int K = 256, N = 8192, D = 2048;
+        std::vector<uint16_t> h_w(static_cast<size_t>(N) * K);
+        for (auto& v : h_w) v = f32_to_fp16_bits(dist(rng));
+
+        __half* d_w = nullptr;
+        uint8_t* d_q = nullptr;
+        float* d_sc = nullptr;
+        HIP_CHECK(hipMalloc(&d_w, h_w.size() * 2));
+        HIP_CHECK(hipMalloc(&d_q, h_w.size()));
+        HIP_CHECK(hipMalloc(&d_sc, N * sizeof(float)));
+        HIP_CHECK(hipMemcpy(d_w, h_w.data(), h_w.size() * 2, hipMemcpyHostToDevice));
+        quantize_fp16_to_u8_per_row(d_w, d_q, d_sc, N, K);
+
+        for (int M : {1, 4}) {
+            std::vector<uint16_t> h_mid(static_cast<size_t>(M) * K);
+            std::vector<uint16_t> h_hcn(static_cast<size_t>(M) * 4 * D);
+            for (auto& v : h_mid) v = f32_to_fp16_bits(dist(rng));
+            for (auto& v : h_hcn) v = f32_to_fp16_bits(dist(rng));
+
+            __half *d_mid = nullptr, *d_hcn = nullptr, *d_out_ref = nullptr, *d_out_u8 = nullptr;
+            HIP_CHECK(hipMalloc(&d_mid, h_mid.size() * 2));
+            HIP_CHECK(hipMalloc(&d_hcn, h_hcn.size() * 2));
+            HIP_CHECK(hipMalloc(&d_out_ref, static_cast<size_t>(M) * D * 2));
+            HIP_CHECK(hipMalloc(&d_out_u8,  static_cast<size_t>(M) * D * 2));
+            HIP_CHECK(hipMemcpy(d_mid, h_mid.data(), h_mid.size() * 2, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_hcn, h_hcn.data(), h_hcn.size() * 2, hipMemcpyHostToDevice));
+
+            dense_hc_up_silu_gated_mix_fp16(d_w, d_mid, d_hcn, d_out_ref, 0.25f, M);
+            dense_hc_up_u8_silu_gated_mix_fp16(d_q, d_sc, d_mid, d_hcn, d_out_u8, 0.25f, M);
+            HIP_CHECK(hipDeviceSynchronize());
+
+            std::vector<uint16_t> h_ref(static_cast<size_t>(M) * D), h_got(static_cast<size_t>(M) * D);
+            HIP_CHECK(hipMemcpy(h_ref.data(), d_out_ref, h_ref.size() * 2, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_got.data(), d_out_u8,  h_got.size() * 2, hipMemcpyDeviceToHost));
+            double rl2 = rel_l2_fp16(h_ref, h_got);
+            bool pass = std::isfinite(rl2) && rl2 < 0.005;
+            std::printf("[HC_INT8_UP_FUSED] M=%d rel_l2=%.5f %s\n", M, rl2, pass ? "PASS" : "FAIL");
+            ok &= pass;
+
+            HIP_CHECK(hipFree(d_mid));
+            HIP_CHECK(hipFree(d_hcn));
+            HIP_CHECK(hipFree(d_out_ref));
+            HIP_CHECK(hipFree(d_out_u8));
+        }
+
+        // Also check M=64 WMMA on [8192, 256]
+        {
+            constexpr int M = 64;
+            std::vector<uint16_t> h_x(static_cast<size_t>(M) * K);
+            for (auto& v : h_x) v = f32_to_fp16_bits(dist(rng));
+            __half *d_x = nullptr, *d_y_fp16 = nullptr, *d_y_u8 = nullptr;
+            HIP_CHECK(hipMalloc(&d_x, h_x.size() * 2));
+            HIP_CHECK(hipMalloc(&d_y_fp16, static_cast<size_t>(M) * N * 2));
+            HIP_CHECK(hipMalloc(&d_y_u8,   static_cast<size_t>(M) * N * 2));
+            HIP_CHECK(hipMemcpy(d_x, h_x.data(), h_x.size() * 2, hipMemcpyHostToDevice));
+            dense_gemv_fp16(d_x, d_w, d_y_fp16, M, K, N);
+            dense_gemv_u8(d_x, d_q, d_sc, d_y_u8, M, K, N);
+            HIP_CHECK(hipDeviceSynchronize());
+            std::vector<uint16_t> h_ref(static_cast<size_t>(M) * N), h_got(static_cast<size_t>(M) * N);
+            HIP_CHECK(hipMemcpy(h_ref.data(), d_y_fp16, h_ref.size() * 2, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_got.data(), d_y_u8,   h_got.size() * 2, hipMemcpyDeviceToHost));
+            double rl2 = rel_l2_fp16(h_ref, h_got);
+            bool pass = std::isfinite(rl2) && rl2 < 0.015;
+            std::printf("[HC_INT8_UP_WMMA] M=%d rel_l2=%.5f %s\n", M, rl2, pass ? "PASS" : "FAIL");
+            ok &= pass;
+            HIP_CHECK(hipFree(d_x));
+            HIP_CHECK(hipFree(d_y_fp16));
+            HIP_CHECK(hipFree(d_y_u8));
+        }
+
+        HIP_CHECK(hipFree(d_w));
+        HIP_CHECK(hipFree(d_q));
+        HIP_CHECK(hipFree(d_sc));
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1354,6 +1495,7 @@ int main() {
     ok &= test_hyper_conn_dynamic_mix();
     ok &= test_ple_gate_conv_fuse();
     ok &= test_qwen4_exact_ops();
+    ok &= test_hc_int8_parity();
     std::printf("--------------------------------------------------------------------------------\n");
     std::printf("PHASE 2 SUITE: %s\n", ok ? "ALL PASSED" : "FAILED");
     return ok ? 0 : 1;

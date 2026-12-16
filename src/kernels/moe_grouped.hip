@@ -195,7 +195,7 @@ __device__ __forceinline__ float silu_f32(float x) {
 //     - WGs 0..31 (if ZERO_K2_BUF): zero [0 .. 8,191] (8 routed slots x 2 proj x 512)
 //     - WGs 32..63 (Shared Gate+Up SK=4): write [8,192 .. 12,287] (4,096 floats, 100% disjoint!)
 // ============================================================================
-template <int M_BATCH, bool ZERO_K2_BUF>
+template <int M_BATCH, bool ZERO_K2_BUF, int SHARED_BPW, int CB>
 __global__ __launch_bounds__(256)
 void moe_router_and_shared_gu_kernel(
     MoeLayerExl3Gpu layer,
@@ -471,7 +471,7 @@ void moe_router_and_shared_gu_kernel(
         }
         moe_lds_barrier();
 
-        constexpr int kTileU32 = 6 * 8;
+        constexpr int kTileU32 = exl3_tile_u32(SHARED_BPW);
         constexpr int tiles_n = 512 >> 4;            // 32
         const int kb_begin = k_start >> 4;
         constexpr int tiles_k_split = 512 >> 4;      // 32 tiles
@@ -484,14 +484,14 @@ void moe_router_and_shared_gu_kernel(
         #pragma unroll
         for (int m = 0; m < M_BATCH; ++m) { acc_lo[m] = 0.0f; acc_hi[m] = 0.0f; }
 
-        TrellisRaw<6> raw_cur = load_trellis_raw<6>(ptr, lane);
+        TrellisRaw<SHARED_BPW> raw_cur = load_trellis_raw<SHARED_BPW>(ptr, lane);
         ptr += k_stride_u32;
         #pragma unroll 4
         for (int kb = 0; kb < tiles_k_split - 1; ++kb) {
-            TrellisRaw<6> raw_nxt = load_trellis_raw<6>(ptr, lane);
+            TrellisRaw<SHARED_BPW> raw_nxt = load_trellis_raw<SHARED_BPW>(ptr, lane);
             ptr += k_stride_u32;
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<6>(raw_cur, lane, f00, f01, f10, f11);
+            decode_trellis_raw<SHARED_BPW, CB>(raw_cur, lane, f00, f01, f10, f11);
             raw_cur = raw_nxt;
             #pragma unroll
             for (int m = 0; m < M_BATCH; ++m) {
@@ -506,7 +506,7 @@ void moe_router_and_shared_gu_kernel(
         }
         {
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<6>(raw_cur, lane, f00, f01, f10, f11);
+            decode_trellis_raw<SHARED_BPW, CB>(raw_cur, lane, f00, f01, f10, f11);
             constexpr int k_last = (tiles_k_split - 1) << 4;
             #pragma unroll
             for (int m = 0; m < M_BATCH; ++m) {
@@ -601,7 +601,7 @@ void moe_router_and_shared_gu_kernel(
 //   - Exact 16,384 floats/token fit in down_partials -> ZERO atomicAdd, ZERO scratch zeroing!
 //   - Last WG for each (m, slot, half_n) runs 2 warps (256 cols) of WHT+svh+SiLU+d_suh+WHT inline!
 // ============================================================================
-template <int GU_BPW>
+template <int GU_BPW, int CB>
 __global__ __launch_bounds__(512)
 void moe_routed_gate_up_sk2_512t_kernel(
     MoeLayerExl3Gpu layer,
@@ -636,7 +636,7 @@ void moe_routed_gate_up_sk2_512t_kernel(
     constexpr int k_per_split = K >> 1; // 1024
     const int k_start     = sk * k_per_split;
 
-    const size_t routed_gu_u16_stride = static_cast<size_t>(K / 16) * (I / 16) * 16 * GU_BPW;
+    const size_t routed_gu_u16_stride = static_cast<size_t>(K / 16) * (I / 16) * exl3_tile_u16(GU_BPW);
     const uint32_t* t_base = reinterpret_cast<const uint32_t*>(
         is_up ? (layer.up_trellis + eid * routed_gu_u16_stride)
               : (layer.gate_trellis + eid * routed_gu_u16_stride));
@@ -661,7 +661,7 @@ void moe_routed_gate_up_sk2_512t_kernel(
     }
     moe_lds_barrier();
 
-    constexpr int kTileU32 = GU_BPW * 8;
+    constexpr int kTileU32 = exl3_tile_u32(GU_BPW);
     constexpr int tiles_n = 512 >> 4;             // 32
     constexpr int tiles_k_half = 1024 >> 5;       // 32 tiles per intra-block K-half!
     const int kb_begin = (k_start >> 4) + sub_k * tiles_k_half;
@@ -681,7 +681,8 @@ void moe_routed_gate_up_sk2_512t_kernel(
     ptr0 += k_stride_u32;
     ptr1 += k_stride_u32;
 
-    #pragma unroll 2
+    constexpr int kRoutedGuUnroll = (GU_BPW == kExl3Bpw2_5) ? 4 : 2;
+    #pragma unroll kRoutedGuUnroll
     for (int kb = 0; kb < tiles_k_half - 1; ++kb) {
         TrellisRaw<GU_BPW> raw0_nxt = load_trellis_raw<GU_BPW>(ptr0, lane_id);
         TrellisRaw<GU_BPW> raw1_nxt = load_trellis_raw<GU_BPW>(ptr1, lane_id);
@@ -689,8 +690,8 @@ void moe_routed_gate_up_sk2_512t_kernel(
         ptr1 += k_stride_u32;
 
         __half2 f00, f01, f10, f11, g00, g01, g10, g11;
-        decode_trellis_raw<GU_BPW>(raw0_cur, lane_id, f00, f01, f10, f11);
-        decode_trellis_raw<GU_BPW>(raw1_cur, lane_id, g00, g01, g10, g11);
+        decode_trellis_raw<GU_BPW, CB>(raw0_cur, lane_id, f00, f01, f10, f11);
+        decode_trellis_raw<GU_BPW, CB>(raw1_cur, lane_id, g00, g01, g10, g11);
         raw0_cur = raw0_nxt;
         raw1_cur = raw1_nxt;
 
@@ -707,8 +708,8 @@ void moe_routed_gate_up_sk2_512t_kernel(
     }
     {
         __half2 f00, f01, f10, f11, g00, g01, g10, g11;
-        decode_trellis_raw<GU_BPW>(raw0_cur, lane_id, f00, f01, f10, f11);
-        decode_trellis_raw<GU_BPW>(raw1_cur, lane_id, g00, g01, g10, g11);
+        decode_trellis_raw<GU_BPW, CB>(raw0_cur, lane_id, f00, f01, f10, f11);
+        decode_trellis_raw<GU_BPW, CB>(raw1_cur, lane_id, g00, g01, g10, g11);
         const __half2 x0 = *reinterpret_cast<const __half2*>(s_x_half + ((tiles_k_half - 1) << 4));
         const __half2 x1 = *reinterpret_cast<const __half2*>(s_x_half + ((tiles_k_half - 1) << 4) + 8);
         acc0_lo = fdot2_h2(x0, f00, acc0_lo);
@@ -813,7 +814,7 @@ void moe_routed_gate_up_sk2_512t_kernel(
 // ============================================================================
 // KERNEL 3 (FUSED): Unified Down-Proj (Shared-FIRST + Routed) + Inline float2 L2 Reduction -> d_y!
 // ============================================================================
-template <int DOWN_BPW, int M_BATCH>
+template <int DOWN_BPW, int SHARED_BPW, int CB, int M_BATCH>
 __global__ __launch_bounds__(256)
 void moe_down_reduce_fused_kernel(
     MoeLayerExl3Gpu layer,
@@ -849,7 +850,7 @@ void moe_down_reduce_fused_kernel(
         }
         moe_lds_barrier();
 
-        constexpr int kTileU32 = 6 * 8;
+        constexpr int kTileU32 = exl3_tile_u32(SHARED_BPW);
         constexpr int tiles_k = 512 >> 4;            // 32
         constexpr int tiles_n = 2048 >> 4;           // 128
         constexpr size_t k_stride_u32 = static_cast<size_t>(tiles_n) * kTileU32;
@@ -863,14 +864,14 @@ void moe_down_reduce_fused_kernel(
         #pragma unroll
         for (int m = 0; m < M_BATCH; ++m) { acc_lo[m] = 0.0f; acc_hi[m] = 0.0f; }
 
-        TrellisRaw<6> raw_cur = load_trellis_raw<6>(ptr, lane_id);
+        TrellisRaw<SHARED_BPW> raw_cur = load_trellis_raw<SHARED_BPW>(ptr, lane_id);
         ptr += k_stride_u32;
         #pragma unroll 4
         for (int kb = 0; kb < tiles_k - 1; ++kb) {
-            TrellisRaw<6> raw_nxt = load_trellis_raw<6>(ptr, lane_id);
+            TrellisRaw<SHARED_BPW> raw_nxt = load_trellis_raw<SHARED_BPW>(ptr, lane_id);
             ptr += k_stride_u32;
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<6>(raw_cur, lane_id, f00, f01, f10, f11);
+            decode_trellis_raw<SHARED_BPW, CB>(raw_cur, lane_id, f00, f01, f10, f11);
             raw_cur = raw_nxt;
             const int k_base = (kb << 4) + r_in_tile;
             #pragma unroll
@@ -885,7 +886,7 @@ void moe_down_reduce_fused_kernel(
         }
         {
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<6>(raw_cur, lane_id, f00, f01, f10, f11);
+            decode_trellis_raw<SHARED_BPW, CB>(raw_cur, lane_id, f00, f01, f10, f11);
             constexpr int k_last = (tiles_k - 1) << 4;
             #pragma unroll
             for (int m = 0; m < M_BATCH; ++m) {
@@ -973,14 +974,14 @@ void moe_down_reduce_fused_kernel(
         }
         moe_lds_barrier();
 
-        constexpr int kTileU32 = DOWN_BPW * 8;
+        constexpr int kTileU32 = exl3_tile_u32(DOWN_BPW);
         constexpr int tiles_k = 512 >> 4;            // 32
         constexpr int tiles_n = 2048 >> 4;           // 128
         constexpr size_t k_stride_u32 = static_cast<size_t>(tiles_n) * kTileU32;
         const int r_in_tile = (lane_id & 3) << 1;
         const __half* s_x_ptr = s_x + r_in_tile;
 
-        constexpr size_t routed_down_u16_stride = static_cast<size_t>(tiles_k) * tiles_n * 16 * DOWN_BPW;
+        constexpr size_t routed_down_u16_stride = static_cast<size_t>(tiles_k) * tiles_n * exl3_tile_u16(DOWN_BPW);
         const uint32_t* ptr = readfirstlane_u32_ptr(
             reinterpret_cast<const uint32_t*>(layer.down_trellis + eid * routed_down_u16_stride) +
             static_cast<size_t>(nb) * kTileU32);
@@ -993,7 +994,7 @@ void moe_down_reduce_fused_kernel(
             TrellisRaw<DOWN_BPW> raw_nxt = load_trellis_raw<DOWN_BPW>(ptr, lane_id);
             ptr += k_stride_u32;
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<DOWN_BPW>(raw_cur, lane_id, f00, f01, f10, f11);
+            decode_trellis_raw<DOWN_BPW, CB>(raw_cur, lane_id, f00, f01, f10, f11);
             raw_cur = raw_nxt;
             const __half2 x0 = *reinterpret_cast<const __half2*>(s_x_ptr + (kb << 4));
             const __half2 x1 = *reinterpret_cast<const __half2*>(s_x_ptr + (kb << 4) + 8);
@@ -1004,7 +1005,7 @@ void moe_down_reduce_fused_kernel(
         }
         {
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<DOWN_BPW>(raw_cur, lane_id, f00, f01, f10, f11);
+            decode_trellis_raw<DOWN_BPW, CB>(raw_cur, lane_id, f00, f01, f10, f11);
             constexpr int k_last = (tiles_k - 1) << 4;
             const __half2 x0 = *reinterpret_cast<const __half2*>(s_x_ptr + k_last);
             const __half2 x1 = *reinterpret_cast<const __half2*>(s_x_ptr + k_last + 8);
@@ -1076,7 +1077,7 @@ void moe_down_reduce_fused_kernel(
 //   Each unique expert loads/decodes its EXL3 trellis ONCE and accumulates across all cnt tokens
 //   that selected it, writing identical inter_rot[(m*9 + slot)*I] layout as the non-dedup kernel.
 // ============================================================================
-template <int GU_BPW, int M_BATCH>
+template <int GU_BPW, int CB, int M_BATCH>
 __global__ __launch_bounds__(512)
 void moe_routed_gate_up_dedup_kernel(
     MoeLayerExl3Gpu layer,
@@ -1124,7 +1125,7 @@ void moe_routed_gate_up_dedup_kernel(
     constexpr int k_per_split = K >> 1; // 1024
     const int k_start = sk * k_per_split;
 
-    const size_t routed_gu_u16_stride = static_cast<size_t>(K / 16) * (I / 16) * 16 * GU_BPW;
+    const size_t routed_gu_u16_stride = static_cast<size_t>(K / 16) * (I / 16) * exl3_tile_u16(GU_BPW);
     const uint32_t* t_base = reinterpret_cast<const uint32_t*>(
         is_up ? (layer.up_trellis + eid * routed_gu_u16_stride)
               : (layer.gate_trellis + eid * routed_gu_u16_stride));
@@ -1155,7 +1156,7 @@ void moe_routed_gate_up_dedup_kernel(
     }
     moe_lds_barrier();
 
-    constexpr int kTileU32 = GU_BPW * 8;
+    constexpr int kTileU32 = exl3_tile_u32(GU_BPW);
     constexpr int tiles_n = 512 >> 4;             // 32
     constexpr int tiles_k_half = 1024 >> 5;       // 32 tiles per intra-block K-half
     const int kb_begin = (k_start >> 4) + sub_k * tiles_k_half;
@@ -1180,7 +1181,8 @@ void moe_routed_gate_up_dedup_kernel(
     ptr0 += k_stride_u32;
     ptr1 += k_stride_u32;
 
-    #pragma unroll 2
+    constexpr int kRoutedGuUnroll = (GU_BPW == kExl3Bpw2_5) ? 4 : 2;
+    #pragma unroll kRoutedGuUnroll
     for (int kb = 0; kb < tiles_k_half - 1; ++kb) {
         TrellisRaw<GU_BPW> raw0_nxt = load_trellis_raw<GU_BPW>(ptr0, lane_id);
         TrellisRaw<GU_BPW> raw1_nxt = load_trellis_raw<GU_BPW>(ptr1, lane_id);
@@ -1188,8 +1190,8 @@ void moe_routed_gate_up_dedup_kernel(
         ptr1 += k_stride_u32;
 
         __half2 f00, f01, f10, f11, g00, g01, g10, g11;
-        decode_trellis_raw<GU_BPW>(raw0_cur, lane_id, f00, f01, f10, f11);
-        decode_trellis_raw<GU_BPW>(raw1_cur, lane_id, g00, g01, g10, g11);
+        decode_trellis_raw<GU_BPW, CB>(raw0_cur, lane_id, f00, f01, f10, f11);
+        decode_trellis_raw<GU_BPW, CB>(raw1_cur, lane_id, g00, g01, g10, g11);
         raw0_cur = raw0_nxt;
         raw1_cur = raw1_nxt;
 
@@ -1212,8 +1214,8 @@ void moe_routed_gate_up_dedup_kernel(
     }
     {
         __half2 f00, f01, f10, f11, g00, g01, g10, g11;
-        decode_trellis_raw<GU_BPW>(raw0_cur, lane_id, f00, f01, f10, f11);
-        decode_trellis_raw<GU_BPW>(raw1_cur, lane_id, g00, g01, g10, g11);
+        decode_trellis_raw<GU_BPW, CB>(raw0_cur, lane_id, f00, f01, f10, f11);
+        decode_trellis_raw<GU_BPW, CB>(raw1_cur, lane_id, g00, g01, g10, g11);
         const int k_off = sx_half_off + ((tiles_k_half - 1) << 4);
         #pragma unroll
         for (int t = 0; t < M_BATCH; ++t) {
@@ -1339,7 +1341,7 @@ void moe_routed_gate_up_dedup_kernel(
 // ============================================================================
 // KERNEL 3 DEDUP (M=2..4): Unified Shared + Deduplicated Routed Down-Proj + L2 Reduction -> d_y!
 // ============================================================================
-template <int DOWN_BPW, int M_BATCH>
+template <int DOWN_BPW, int SHARED_BPW, int CB, int M_BATCH>
 __global__ __launch_bounds__(256)
 void moe_down_reduce_dedup_kernel(
     MoeLayerExl3Gpu layer,
@@ -1373,7 +1375,7 @@ void moe_down_reduce_dedup_kernel(
         }
         moe_lds_barrier();
 
-        constexpr int kTileU32 = 6 * 8;
+        constexpr int kTileU32 = exl3_tile_u32(SHARED_BPW);
         constexpr int tiles_k = 512 >> 4;
         constexpr int tiles_n = 2048 >> 4;
         constexpr size_t k_stride_u32 = static_cast<size_t>(tiles_n) * kTileU32;
@@ -1387,14 +1389,14 @@ void moe_down_reduce_dedup_kernel(
         #pragma unroll
         for (int m = 0; m < M_BATCH; ++m) { acc_lo[m] = 0.0f; acc_hi[m] = 0.0f; }
 
-        TrellisRaw<6> raw_cur = load_trellis_raw<6>(ptr, lane_id);
+        TrellisRaw<SHARED_BPW> raw_cur = load_trellis_raw<SHARED_BPW>(ptr, lane_id);
         ptr += k_stride_u32;
         #pragma unroll 4
         for (int kb = 0; kb < tiles_k - 1; ++kb) {
-            TrellisRaw<6> raw_nxt = load_trellis_raw<6>(ptr, lane_id);
+            TrellisRaw<SHARED_BPW> raw_nxt = load_trellis_raw<SHARED_BPW>(ptr, lane_id);
             ptr += k_stride_u32;
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<6>(raw_cur, lane_id, f00, f01, f10, f11);
+            decode_trellis_raw<SHARED_BPW, CB>(raw_cur, lane_id, f00, f01, f10, f11);
             raw_cur = raw_nxt;
             const int k_base = (kb << 4) + r_in_tile;
             #pragma unroll
@@ -1409,7 +1411,7 @@ void moe_down_reduce_dedup_kernel(
         }
         {
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<6>(raw_cur, lane_id, f00, f01, f10, f11);
+            decode_trellis_raw<SHARED_BPW, CB>(raw_cur, lane_id, f00, f01, f10, f11);
             constexpr int k_last = (tiles_k - 1) << 4;
             #pragma unroll
             for (int m = 0; m < M_BATCH; ++m) {
@@ -1515,13 +1517,13 @@ void moe_down_reduce_dedup_kernel(
         }
         moe_lds_barrier();
 
-        constexpr int kTileU32 = DOWN_BPW * 8;
+        constexpr int kTileU32 = exl3_tile_u32(DOWN_BPW);
         constexpr int tiles_k = 512 >> 4;
         constexpr int tiles_n = 2048 >> 4;
         constexpr size_t k_stride_u32 = static_cast<size_t>(tiles_n) * kTileU32;
         const int r_in_tile = (lane_id & 3) << 1;
 
-        constexpr size_t routed_down_u16_stride = static_cast<size_t>(tiles_k) * tiles_n * 16 * DOWN_BPW;
+        constexpr size_t routed_down_u16_stride = static_cast<size_t>(tiles_k) * tiles_n * exl3_tile_u16(DOWN_BPW);
         const uint32_t* ptr = readfirstlane_u32_ptr(
             reinterpret_cast<const uint32_t*>(layer.down_trellis + eid * routed_down_u16_stride) +
             static_cast<size_t>(nb) * kTileU32);
@@ -1537,7 +1539,7 @@ void moe_down_reduce_dedup_kernel(
             TrellisRaw<DOWN_BPW> raw_nxt = load_trellis_raw<DOWN_BPW>(ptr, lane_id);
             ptr += k_stride_u32;
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<DOWN_BPW>(raw_cur, lane_id, f00, f01, f10, f11);
+            decode_trellis_raw<DOWN_BPW, CB>(raw_cur, lane_id, f00, f01, f10, f11);
             raw_cur = raw_nxt;
             const int k_base = (kb << 4) + r_in_tile;
             #pragma unroll
@@ -1554,7 +1556,7 @@ void moe_down_reduce_dedup_kernel(
         }
         {
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<DOWN_BPW>(raw_cur, lane_id, f00, f01, f10, f11);
+            decode_trellis_raw<DOWN_BPW, CB>(raw_cur, lane_id, f00, f01, f10, f11);
             const int k_last = ((tiles_k - 1) << 4) + r_in_tile;
             #pragma unroll
             for (int t = 0; t < M_BATCH; ++t) {
@@ -1929,7 +1931,7 @@ void moe_down_slots_generic_kernel(
             acc_hi = fdot2_h2(x0, f10, acc_hi); acc_hi = fdot2_h2(x1, f11, acc_hi);
         }
     } else {
-        constexpr int kTileU32 = DOWN_BPW * 8;
+        constexpr int kTileU32 = exl3_tile_u32(DOWN_BPW);
         const size_t ks = static_cast<size_t>(tiles_n) * kTileU32;
         const uint32_t* ptr = d_t + static_cast<size_t>(nb) * kTileU32;
         for (int kb = 0; kb < tiles_k; ++kb) {
@@ -2397,7 +2399,7 @@ void moe_prefill_gather_wht_gu_kernel(
 
 // Each wave reuses its decoded weights across one or two 16-row fragments.
 // K is 2048 (gate/up) or 512 (down), always a whole number of 32-column steps.
-template <int BITS, bool IS_GATE_UP, int ROWS>
+template <int BITS, int CB, bool IS_GATE_UP, int ROWS>
 __global__ __launch_bounds__(128)
 void moe_grouped_wmma_kernel(
     const MoeExpertTile* __restrict__ tiles,
@@ -2424,7 +2426,7 @@ void moe_grouped_wmma_kernel(
     const __half* x_rot = use_1 ? x_rot_1 : x_rot_0;
     __half* y_rot = use_1 ? y_rot_1 : y_rot_0;
 
-    constexpr int kTileU32 = BITS * 8;
+    constexpr int kTileU32 = exl3_tile_u32(BITS);
     const int tid = threadIdx.x;                  // 0..127
     const int lane = tid & 31;                    // 0..31
     const int warp = tid >> 5;                    // 0..3
@@ -2432,7 +2434,7 @@ void moe_grouped_wmma_kernel(
     const int tiles_k = K >> 4;
     const int tiles_n = N >> 4;
 
-    const size_t expert_u16_stride = static_cast<size_t>(tiles_k) * tiles_n * 16 * BITS;
+    const size_t expert_u16_stride = static_cast<size_t>(tiles_k) * tiles_n * exl3_tile_u16(BITS);
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(
         trellis_base + static_cast<size_t>(eid) * expert_u16_stride);
     const size_t k_stride_u32 = static_cast<size_t>(tiles_n) * kTileU32;
@@ -2482,12 +2484,12 @@ void moe_grouped_wmma_kernel(
         *reinterpret_cast<Pack*>(&s_A[a_sub][a_row][offset / 2]) = v;
         {
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<BITS>(raw_cur0, lane, f00, f01, f10, f11);
+            decode_trellis_raw<BITS, CB>(raw_cur0, lane, f00, f01, f10, f11);
             store_b(0, f00, f01, f10, f11);
         }
         {
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<BITS>(raw_cur1, lane, f00, f01, f10, f11);
+            decode_trellis_raw<BITS, CB>(raw_cur1, lane, f00, f01, f10, f11);
             store_b(1, f00, f01, f10, f11);
         }
         raw_cur0 = raw_nxt0;
@@ -2645,11 +2647,16 @@ void moe_decode_exl3_batch(
     hipStream_t stream)
 {
     if (M <= 0) return;
-    if (layer.down_bpw < 2 || layer.down_bpw > 4) {
-        throw std::invalid_argument("moe_decode_exl3_batch: down_bpw must be 2, 3, or 4");
+    auto valid_routed = [](int b) { return b == 2 || b == kExl3Bpw2_5 || b == 3 || b == 4; };
+    auto valid_shared = [](int b) { return b == 4 || b == 5 || b == 6; };
+    if (!valid_routed(layer.down_bpw)) {
+        throw std::invalid_argument("moe_decode_exl3_batch: down_bpw must be 2, 2.5 (25), 3, or 4");
     }
-    if (layer.gate_bpw < 2 || layer.gate_bpw > 4 || layer.up_bpw != layer.gate_bpw) {
-        throw std::invalid_argument("moe_decode_exl3_batch: gate_bpw/up_bpw must match in {2,3,4}");
+    if (!valid_routed(layer.gate_bpw) || layer.up_bpw != layer.gate_bpw) {
+        throw std::invalid_argument("moe_decode_exl3_batch: gate_bpw/up_bpw must match in {2,25,3,4}");
+    }
+    if (!valid_shared(layer.shared_bpw)) {
+        throw std::invalid_argument("moe_decode_exl3_batch: shared_bpw must be 4, 5, or 6");
     }
 
     const bool fast_qwen4 =
@@ -2665,66 +2672,68 @@ void moe_decode_exl3_batch(
         const int n_chunks_k = layer.K >> 7;                  // 16
         const int dn_wgs = n_chunks_k + M * layer.top_k * n_chunks_k;
 
-        auto launch_fast = [&]<int MB>() {
-            // K1: Router + Top-8 + Overlapped Shared 6-bpw Gate+Up (ZERO atomicAdd, ZERO scratch zero!)
-            moe_router_and_shared_gu_kernel<MB, false><<<dim3(k1_wgs), dim3(256), 0, stream>>>(
-                layer, d_x, scratch.router_logits, scratch.topk_ids, scratch.topk_weights,
-                scratch.shared_gate, scratch.down_partials, scratch.inter_rot);
-
-            // K2: Pure Routed {2,3,4}-bpw Gate+Up (deduplicated across M for M=2..4!)
+        auto launch_fast_cb = [&]<int MB, int CB>() {
             const int gu_wgs = MB * layer.top_k * 8;
-            if constexpr (MB == 1) {
-                if (layer.gate_bpw == 2) {
-                    moe_routed_gate_up_sk2_512t_kernel<2><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
-                        layer, d_x, scratch.topk_ids, scratch.down_partials, scratch.inter_rot);
-                } else if (layer.gate_bpw == 3) {
-                    moe_routed_gate_up_sk2_512t_kernel<3><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
+            auto launch_k1 = [&]<int SH_B>() {
+                moe_router_and_shared_gu_kernel<MB, false, SH_B, CB><<<dim3(k1_wgs), dim3(256), 0, stream>>>(
+                    layer, d_x, scratch.router_logits, scratch.topk_ids, scratch.topk_weights,
+                    scratch.shared_gate, scratch.down_partials, scratch.inter_rot);
+            };
+            auto launch_k2 = [&]<int GU_B>() {
+                if constexpr (MB == 1) {
+                    moe_routed_gate_up_sk2_512t_kernel<GU_B, CB><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
                         layer, d_x, scratch.topk_ids, scratch.down_partials, scratch.inter_rot);
                 } else {
-                    moe_routed_gate_up_sk2_512t_kernel<4><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
-                        layer, d_x, scratch.topk_ids, scratch.down_partials, scratch.inter_rot);
+                    moe_routed_gate_up_dedup_kernel<GU_B, CB, MB><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
+                        layer, d_x, scratch.down_partials, scratch.inter_rot);
                 }
-
-                // K3: Unified Shared+Routed Down-Proj + Inline float2 L2 Reduction -> d_y
-                if (layer.down_bpw == 4) {
-                    moe_down_reduce_fused_kernel<4, 1><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
-                        layer, scratch.inter_rot, scratch.topk_ids, scratch.topk_weights,
-                        scratch.shared_gate, scratch.down_partials, d_y);
-                } else if (layer.down_bpw == 3) {
-                    moe_down_reduce_fused_kernel<3, 1><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
+            };
+            auto launch_k3 = [&]<int DOWN_B, int SH_B>() {
+                if constexpr (MB == 1) {
+                    moe_down_reduce_fused_kernel<DOWN_B, SH_B, CB, 1><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
                         layer, scratch.inter_rot, scratch.topk_ids, scratch.topk_weights,
                         scratch.shared_gate, scratch.down_partials, d_y);
                 } else {
-                    moe_down_reduce_fused_kernel<2, 1><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
-                        layer, scratch.inter_rot, scratch.topk_ids, scratch.topk_weights,
+                    moe_down_reduce_dedup_kernel<DOWN_B, SH_B, CB, MB><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
+                        layer, scratch.inter_rot, scratch.topk_weights,
                         scratch.shared_gate, scratch.down_partials, d_y);
+                }
+            };
+
+            if constexpr (CB == 1) {
+                if (layer.shared_bpw == 5 && layer.gate_bpw == kExl3Bpw2_5 && layer.down_bpw == kExl3Bpw2_5) {
+                    launch_k1.template operator()<5>();
+                    launch_k2.template operator()<kExl3Bpw2_5>();
+                    launch_k3.template operator()<kExl3Bpw2_5, 5>();
+                } else if (layer.shared_bpw == 4 && layer.gate_bpw == 4 && layer.down_bpw == 4) {
+                    launch_k1.template operator()<4>();
+                    launch_k2.template operator()<4>();
+                    launch_k3.template operator()<4, 4>();
+                } else {
+                    throw std::invalid_argument("moe_decode_exl3_batch: unsupported mul1 (shared, gate, down) bpw combo");
                 }
             } else {
-                if (layer.gate_bpw == 2) {
-                    moe_routed_gate_up_dedup_kernel<2, MB><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
-                        layer, d_x, scratch.down_partials, scratch.inter_rot);
-                } else if (layer.gate_bpw == 3) {
-                    moe_routed_gate_up_dedup_kernel<3, MB><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
-                        layer, d_x, scratch.down_partials, scratch.inter_rot);
-                } else {
-                    moe_routed_gate_up_dedup_kernel<4, MB><<<dim3(gu_wgs), dim3(512), 0, stream>>>(
-                        layer, d_x, scratch.down_partials, scratch.inter_rot);
+                if (layer.shared_bpw != 6) {
+                    throw std::invalid_argument("moe_decode_exl3_batch: mcg expects shared_bpw == 6");
                 }
+                launch_k1.template operator()<6>();
+                if (layer.gate_bpw == 2) launch_k2.template operator()<2>();
+                else if (layer.gate_bpw == 3) launch_k2.template operator()<3>();
+                else if (layer.gate_bpw == 4) launch_k2.template operator()<4>();
+                else throw std::invalid_argument("moe_decode_exl3_batch: unsupported mcg gate_bpw");
 
-                // K3: Unified Shared + Deduplicated Routed Down-Proj + Inline float2 L2 Reduction -> d_y
-                if (layer.down_bpw == 4) {
-                    moe_down_reduce_dedup_kernel<4, MB><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
-                        layer, scratch.inter_rot, scratch.topk_weights,
-                        scratch.shared_gate, scratch.down_partials, d_y);
-                } else if (layer.down_bpw == 3) {
-                    moe_down_reduce_dedup_kernel<3, MB><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
-                        layer, scratch.inter_rot, scratch.topk_weights,
-                        scratch.shared_gate, scratch.down_partials, d_y);
-                } else {
-                    moe_down_reduce_dedup_kernel<2, MB><<<dim3(dn_wgs), dim3(256), 0, stream>>>(
-                        layer, scratch.inter_rot, scratch.topk_weights,
-                        scratch.shared_gate, scratch.down_partials, d_y);
-                }
+                if (layer.down_bpw == 2) launch_k3.template operator()<2, 6>();
+                else if (layer.down_bpw == 3) launch_k3.template operator()<3, 6>();
+                else if (layer.down_bpw == 4) launch_k3.template operator()<4, 6>();
+                else throw std::invalid_argument("moe_decode_exl3_batch: unsupported mcg down_bpw");
+            }
+        };
+
+        auto launch_fast = [&]<int MB>() {
+            if (layer.codebook == Exl3Codebook::Mul1) {
+                launch_fast_cb.template operator()<MB, 1>();
+            } else {
+                launch_fast_cb.template operator()<MB, 0>();
             }
         };
 
@@ -2809,10 +2818,10 @@ void moe_prefill_wmma_exl3(
         scratch.expert_counts, scratch.topk_ids, scratch.tiles, scratch.num_tiles,
         scratch.sorted_tok_slot, scratch.inv_pos, total_assign, tile_rows);
 
-    // 2. Shared Expert (6 bpw) via Native gfx1201 WMMA
-    Exl3LinearGpu sh_gate{layer.shared_gate_trellis, layer.shared_gate_suh, layer.shared_gate_svh, layer.K, layer.I, 6};
-    Exl3LinearGpu sh_up  {layer.shared_up_trellis,   layer.shared_up_suh,   layer.shared_up_svh,   layer.K, layer.I, 6};
-    Exl3LinearGpu sh_down{layer.shared_down_trellis, layer.shared_down_suh, layer.shared_down_svh, layer.I, layer.K, 6};
+    // 2. Shared Expert ({4,5,6} bpw) via Native gfx1201 WMMA
+    Exl3LinearGpu sh_gate{layer.shared_gate_trellis, layer.shared_gate_suh, layer.shared_gate_svh, layer.K, layer.I, layer.shared_bpw, layer.codebook};
+    Exl3LinearGpu sh_up  {layer.shared_up_trellis,   layer.shared_up_suh,   layer.shared_up_svh,   layer.K, layer.I, layer.shared_bpw, layer.codebook};
+    Exl3LinearGpu sh_down{layer.shared_down_trellis, layer.shared_down_suh, layer.shared_down_svh, layer.I, layer.K, layer.shared_bpw, layer.codebook};
 
     exl3_wmma_forward(sh_gate, d_x, scratch.shared_gate_out, scratch.shared_x_rot, scratch.shared_y_rot, M, stream);
     exl3_wmma_forward(sh_up,   d_x, scratch.shared_up_out,   scratch.shared_x_rot, scratch.shared_y_rot, M, stream);
@@ -2829,28 +2838,32 @@ void moe_prefill_wmma_exl3(
         d_x, scratch.sorted_tok_slot, scratch.topk_ids,
         layer.gate_suh, layer.up_suh, sorted_gate_in, sorted_up_in);
 
-    // Each active expert costs one assignment for its first tile and
-    // tile_rows more for each subsequent tile, regardless of routing skew.
     const int active_experts = std::min(total_assign, layer.num_experts);
     const int max_tiles = active_experts + (total_assign - active_experts) / tile_rows;
-    // Reuse the gate/up input buffers once their projections are complete.
     __half* sorted_down_rot = scratch.sorted_buf_a;
     __half* sorted_inter_rot = scratch.sorted_buf_b;
     auto launch = [&]<int Rows, bool GateUp>(int bpw) {
         const int k = GateUp ? layer.K : layer.I;
         const int n = GateUp ? layer.I : layer.K;
         const dim3 grid(n / 64, max_tiles, GateUp ? 2 : 1);
-        auto project = [&]<int Bits>() {
-            moe_grouped_wmma_kernel<Bits, GateUp, Rows><<<grid, 128, 0, stream>>>(
+        auto project = [&]<int Bits, int CB>() {
+            moe_grouped_wmma_kernel<Bits, CB, GateUp, Rows><<<grid, 128, 0, stream>>>(
                 scratch.tiles, scratch.num_tiles,
                 GateUp ? layer.gate_trellis : layer.down_trellis, GateUp ? layer.up_trellis : nullptr,
                 GateUp ? sorted_gate_in : sorted_inter_rot, GateUp ? sorted_up_in : nullptr,
                 GateUp ? scratch.sorted_gate_out : sorted_down_rot, GateUp ? scratch.sorted_up_out : nullptr,
                 k, n);
         };
-        if (bpw == 2) project.template operator()<2>();
-        else if (bpw == 3) project.template operator()<3>();
-        else project.template operator()<4>();
+        if (layer.codebook == Exl3Codebook::Mul1) {
+            if (bpw == kExl3Bpw2_5) project.template operator()<kExl3Bpw2_5, 1>();
+            else if (bpw == 4) project.template operator()<4, 1>();
+            else throw std::invalid_argument("moe_prefill_wmma_exl3: unsupported mul1 bpw");
+        } else {
+            if (bpw == 2) project.template operator()<2, 0>();
+            else if (bpw == 3) project.template operator()<3, 0>();
+            else if (bpw == 4) project.template operator()<4, 0>();
+            else throw std::invalid_argument("moe_prefill_wmma_exl3: unsupported mcg bpw");
+        }
     };
     if (tile_rows == 32) launch.template operator()<32, true>(layer.gate_bpw);
     else launch.template operator()<16, true>(layer.gate_bpw);

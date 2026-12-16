@@ -20,7 +20,8 @@ void exl3_wmma_gemm_raw(
     int K,
     int N,
     int bpw,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    Exl3Codebook codebook = Exl3Codebook::Mcg);
 
 // Full EXL3 Prefill Linear Layer (supports arbitrary M >= 1, K % 128 == 0, N % 128 == 0):
 //   Y = WHT_128( WHT_128(X * suh) @ W_trellis ) * svh

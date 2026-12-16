@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/exl3_codebook.cuh"
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <cstdint>
@@ -7,22 +8,24 @@
 namespace qwen4 {
 
 struct Exl3LinearGpu {
-    const uint16_t* trellis = nullptr;  // [K/16, N/16, 16 * bpw] on GPU
+    const uint16_t* trellis = nullptr;  // [K/16, N/16, exl3_tile_u16(bpw)] on GPU
     const __half* suh = nullptr;        // [K] FP16 on GPU
     const __half* svh = nullptr;        // [N] FP16 on GPU
     int K = 0;                          // divisible by 128
     int N = 0;                          // divisible by 128
-    int bpw = 0;                        // 2, 3, 4, 6, or 8
+    int bpw = 0;                        // 2, 25 (2.5), 3, 4, 5, 6, or 8
+    Exl3Codebook codebook = Exl3Codebook::Mcg;
 };
 
-// Reconstruct full [K, N] FP16 weight matrix from EXL3 mcg trellis (for parity testing).
+// Reconstruct full [K, N] FP16 weight matrix from EXL3 trellis (for parity testing).
 void exl3_reconstruct_mcg(
     const uint16_t* d_trellis,
     __half* d_out,
     int K,
     int N,
     int bpw,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    Exl3Codebook codebook = Exl3Codebook::Mcg);
 
 // 128-point normalized Walsh-Hadamard Transform across rows of [M, D] (D % 128 == 0).
 // If pre_scale != nullptr:  y = WHT_128(x * pre_scale)
@@ -123,6 +126,7 @@ void exl3_gemv_raw(
     int N,
     int bpw,
     bool fuse_out_wht,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    Exl3Codebook codebook = Exl3Codebook::Mcg);
 
 }  // namespace qwen4

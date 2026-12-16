@@ -357,8 +357,16 @@ bool SafetensorsRepo::get_exl3_group(const std::string& prefix, Exl3TensorGroup&
     out.prefix = prefix;
     out.K = static_cast<int>(trellis->shape[0] * 16);
     out.N = static_cast<int>(trellis->shape[1] * 16);
-    out.bpw = static_cast<int>(trellis->shape[2] / 16);
+    const int64_t tile_u16 = trellis->shape[2];
+    if (tile_u16 == 40) {
+        out.bpw = 25;  // 2.5 bpw half-bit trellis (20 uint32 / tile)
+    } else if ((tile_u16 & 15) == 0) {
+        out.bpw = static_cast<int>(tile_u16 / 16);
+    } else {
+        return false;
+    }
     out.has_mcg = (find(prefix + ".mcg") != nullptr);
+    out.has_mul1 = (find(prefix + ".mul1") != nullptr);
     out.trellis = trellis;
     out.suh = suh;
     out.svh = svh;

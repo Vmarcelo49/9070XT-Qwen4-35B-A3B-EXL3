@@ -35,9 +35,10 @@ void wht_128_cpu(std::vector<float>& vec) {
     }
 }
 
-bool test_reconstruct_bit_exact(int K, int N, int bpw) {
-    std::mt19937 rng(42 + bpw * 100 + K + N);
-    const size_t num_u16 = static_cast<size_t>(K / 16) * (N / 16) * 16 * bpw;
+bool test_reconstruct_bit_exact(int K, int N, int bpw, Exl3Codebook cb = Exl3Codebook::Mcg) {
+    std::mt19937 rng(42 + bpw * 100 + K + N + static_cast<int>(cb) * 777);
+    const size_t tile_u16 = static_cast<size_t>(exl3_tile_u16(bpw));
+    const size_t num_u16 = static_cast<size_t>(K / 16) * (N / 16) * tile_u16;
     std::vector<uint16_t> h_trellis(num_u16);
     for (auto& v : h_trellis) v = static_cast<uint16_t>(rng());
 
@@ -49,8 +50,8 @@ bool test_reconstruct_bit_exact(int K, int N, int bpw) {
         for (int nb = 0; nb < tiles_n; ++nb) {
             uint16_t tile[16][16];
             const uint16_t* tptr =
-                h_trellis.data() + (static_cast<size_t>(kb) * tiles_n + nb) * 16 * bpw;
-            reconstruct_tile_mcg_host(tptr, bpw, tile);
+                h_trellis.data() + (static_cast<size_t>(kb) * tiles_n + nb) * tile_u16;
+            reconstruct_tile_host(tptr, bpw, cb, tile);
             for (int r = 0; r < 16; ++r) {
                 for (int c = 0; c < 16; ++c) {
                     h_ref[static_cast<size_t>(kb * 16 + r) * N + (nb * 16 + c)] = tile[r][c];
@@ -66,7 +67,7 @@ bool test_reconstruct_bit_exact(int K, int N, int bpw) {
     HIP_CHECK(hipMalloc(&d_out, static_cast<size_t>(K) * N * sizeof(__half)));
     HIP_CHECK(hipMemcpy(d_trellis, h_trellis.data(), num_u16 * sizeof(uint16_t), hipMemcpyHostToDevice));
 
-    exl3_reconstruct_mcg(d_trellis, d_out, K, N, bpw);
+    exl3_reconstruct_mcg(d_trellis, d_out, K, N, bpw, nullptr, cb);
     HIP_CHECK(hipDeviceSynchronize());
 
     std::vector<uint16_t> h_gpu(static_cast<size_t>(K) * N);
@@ -85,16 +86,18 @@ bool test_reconstruct_bit_exact(int K, int N, int bpw) {
             ++mismatches;
         }
     }
-    std::printf("[RECONSTRUCT] bpw=%d [%d x %d]: mismatches=%zu %s\n",
+    std::printf("[RECONSTRUCT] cb=%s bpw=%d [%d x %d]: mismatches=%zu %s\n",
+                cb == Exl3Codebook::Mul1 ? "mul1" : "mcg",
                 bpw, K, N, mismatches, mismatches == 0 ? "PASS" : "FAIL");
     return mismatches == 0;
 }
 
-bool test_gemv_parity(int M, int K, int N, int bpw, bool force_splitk) {
-    std::mt19937 rng(1337 + M * 10 + bpw * 100 + N);
+bool test_gemv_parity(int M, int K, int N, int bpw, bool force_splitk, Exl3Codebook cb = Exl3Codebook::Mcg) {
+    std::mt19937 rng(1337 + M * 10 + bpw * 100 + N + static_cast<int>(cb) * 555);
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
 
-    const size_t num_u16 = static_cast<size_t>(K / 16) * (N / 16) * 16 * bpw;
+    const size_t tile_u16 = static_cast<size_t>(exl3_tile_u16(bpw));
+    const size_t num_u16 = static_cast<size_t>(K / 16) * (N / 16) * tile_u16;
     std::vector<uint16_t> h_trellis(num_u16);
     for (auto& v : h_trellis) v = static_cast<uint16_t>(rng());
 
@@ -110,9 +113,9 @@ bool test_gemv_parity(int M, int K, int N, int bpw, bool force_splitk) {
     for (int kb = 0; kb < tiles_k; ++kb) {
         for (int nb = 0; nb < tiles_n; ++nb) {
             uint16_t tile[16][16];
-            reconstruct_tile_mcg_host(
-                h_trellis.data() + (static_cast<size_t>(kb) * tiles_n + nb) * 16 * bpw,
-                bpw, tile);
+            reconstruct_tile_host(
+                h_trellis.data() + (static_cast<size_t>(kb) * tiles_n + nb) * tile_u16,
+                bpw, cb, tile);
             for (int r = 0; r < 16; ++r)
                 for (int c = 0; c < 16; ++c)
                     W[static_cast<size_t>(kb * 16 + r) * N + (nb * 16 + c)] =
@@ -163,7 +166,7 @@ bool test_gemv_parity(int M, int K, int N, int bpw, bool force_splitk) {
     HIP_CHECK(hipMemcpy(d_svh, h_svh.data(), N * sizeof(uint16_t), hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
 
-    Exl3LinearGpu layer{d_trellis, d_suh, d_svh, K, N, bpw};
+    Exl3LinearGpu layer{d_trellis, d_suh, d_svh, K, N, bpw, cb};
     exl3_gemv_forward(layer, d_x, d_y, d_x_rot, d_partial, M);
     HIP_CHECK(hipDeviceSynchronize());
 
@@ -189,7 +192,8 @@ bool test_gemv_parity(int M, int K, int N, int bpw, bool force_splitk) {
     }
     double rel_l2 = std::sqrt(sum_sq_err / (sum_sq_ref + 1e-12));
     bool ok = (rel_l2 < 2e-3);
-    std::printf("[GEMV] M=%d bpw=%d [%d x %d] (%s): max_abs=%.6f rel_l2=%.6e %s\n",
+    std::printf("[GEMV] cb=%s M=%d bpw=%d [%d x %d] (%s): max_abs=%.6f rel_l2=%.6e %s\n",
+                cb == Exl3Codebook::Mul1 ? "mul1" : "mcg",
                 M, bpw, K, N, force_splitk ? "splitK" : "single",
                 max_abs, rel_l2, ok ? "PASS" : "FAIL");
     return ok;
@@ -218,15 +222,16 @@ bool test_real_checkpoint(const std::string& model_dir) {
         // Spot-check first 16x16 tile bit-exactness on real weights
         uint16_t cpu_tile[16][16];
         const uint16_t* tdata = static_cast<const uint16_t*>(repo.data_ptr(*g.trellis));
-        reconstruct_tile_mcg_host(tdata, g.bpw, cpu_tile);
+        const Exl3Codebook cb = g.has_mul1 ? Exl3Codebook::Mul1 : Exl3Codebook::Mcg;
+        reconstruct_tile_host(tdata, g.bpw, cb, cpu_tile);
 
         uint16_t* d_t = nullptr;
         __half* d_out = nullptr;
-        size_t tile_bytes = static_cast<size_t>(16 * g.bpw) * sizeof(uint16_t);
+        size_t tile_bytes = static_cast<size_t>(exl3_tile_u16(g.bpw)) * sizeof(uint16_t);
         HIP_CHECK(hipMalloc(&d_t, tile_bytes));
         HIP_CHECK(hipMalloc(&d_out, 16 * 16 * sizeof(__half)));
         HIP_CHECK(hipMemcpy(d_t, tdata, tile_bytes, hipMemcpyHostToDevice));
-        exl3_reconstruct_mcg(d_t, d_out, 16, 16, g.bpw);
+        exl3_reconstruct_mcg(d_t, d_out, 16, 16, g.bpw, nullptr, cb);
         HIP_CHECK(hipDeviceSynchronize());
 
         uint16_t gpu_tile[16][16];
@@ -270,6 +275,14 @@ int main(int argc, char** argv) {
     all_ok &= test_gemv_parity(1, 512, 2048, 4, true);
     all_ok &= test_gemv_parity(4, 2048, 512, 2, true);
     all_ok &= test_gemv_parity(1, 2048, 2048, 6, false);
+
+    // EXL3 v3 mul1 + 2.5/4/5/6 bpw bit-exact parity
+    for (int bpw : {kExl3Bpw2_5, 4, 5, 6}) {
+        all_ok &= test_reconstruct_bit_exact(128, 128, bpw, Exl3Codebook::Mul1);
+        all_ok &= test_gemv_parity(1, 512, 512, bpw, true, Exl3Codebook::Mul1);
+        all_ok &= test_gemv_parity(4, 512, 512, bpw, true, Exl3Codebook::Mul1);
+    }
+    all_ok &= test_gemv_parity(4, 4096, 2048, 5, true, Exl3Codebook::Mul1);
 
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) == "--model-dir") {

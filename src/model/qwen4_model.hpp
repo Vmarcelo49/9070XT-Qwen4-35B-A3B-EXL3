@@ -53,8 +53,10 @@ struct LinearAttnWeightsGpu {
 
 struct PleWeightsGpu {
     bool loaded = false;
-    Exl3LinearGpu key_proj;               // 2048 -> 8192 @ 6 bpw (4 HC branches x 2048)
-    Exl3LinearGpu value_proj;             // 2048 -> 2048 @ 6 bpw (shared across 4 HC branches)
+    Exl3LinearGpu key_proj;               // 2048 -> 8192 @ 6 bpw (v1 EXL3)
+    Exl3LinearGpu value_proj;             // 2048 -> 2048 @ 6 bpw (v1 EXL3)
+    const __half* key_proj_fp16 = nullptr;   // [8192, 2048] FP16 (v3)
+    const __half* value_proj_fp16 = nullptr; // [2048, 2048] FP16 (v3)
     const __half* norm_query_w = nullptr; // [8192]
     const __half* norm_key_w = nullptr;   // [8192]
     const __half* norm_conv_w = nullptr;  // [8192]
@@ -75,10 +77,16 @@ struct FullAttnWeightsGpu {
 };
 
 struct HyperConnWeightsGpu {
-    const __half* hc_norm = nullptr;        // [8192] (centered 1+w, grouped 4x2048)
-    Exl3LinearGpu input_mix_down;           // 8192 -> 256 @ 8 bpw
-    Exl3LinearGpu input_mix_up;             // 256 -> 8192 @ 8 bpw
-    const __half* block_inject_w = nullptr; // [4, 8192] FP16
+    const __half* hc_norm = nullptr;             // [8192] (centered 1+w, grouped 4x2048)
+    Exl3LinearGpu input_mix_down;                // 8192 -> 256 @ 8 bpw (v1 EXL3)
+    Exl3LinearGpu input_mix_up;                  // 256 -> 8192 @ 8 bpw (v1 EXL3)
+    const __half* input_mix_down_fp16 = nullptr; // [256, 8192] FP16 (v3 fallback)
+    const __half* input_mix_up_fp16 = nullptr;   // [8192, 256] FP16 (v3 fallback)
+    const uint8_t* input_mix_down_u8 = nullptr;  // [256, 8192] offset-128 INT8 (v3 opt)
+    const float* input_mix_down_scales = nullptr;// [256] FP32 per-row scales
+    const uint8_t* input_mix_up_u8 = nullptr;    // [8192, 256] offset-128 INT8 (v3 opt)
+    const float* input_mix_up_scales = nullptr;  // [8192] FP32 per-row scales
+    const __half* block_inject_w = nullptr;      // [4, 8192] FP16
 };
 
 struct FinalHyperConnMixerGpu {
@@ -385,6 +393,8 @@ private:
     const __half* mtp_pre_fc_norm_hid_ = nullptr;
     const __half* mtp_fc_emb_ = nullptr;
     const __half* mtp_fc_hid_ = nullptr;
+    Exl3LinearGpu mtp_fc_emb_exl3_{};
+    Exl3LinearGpu mtp_fc_hid_exl3_{};
     Int4Group32* d_mtp_k_pages_ = nullptr;
     Int4Group32* d_mtp_v_pages_ = nullptr;
     Int8Vec128* d_mtp_idx_k_cache_ = nullptr;

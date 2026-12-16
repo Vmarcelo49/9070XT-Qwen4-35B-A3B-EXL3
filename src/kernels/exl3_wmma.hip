@@ -44,7 +44,7 @@ __device__ __forceinline__ void store_b_tile_colmajor(
 //    - 128 threads (4 Wave32s): 1x4 grid of 16x16x16 gfx12 WMMA tiles
 //    - Double-buffered LDS (1 barrier/K-tile) + column-major s_B + 128-bit ds_load_b128!
 // ============================================================================
-template <int BITS>
+template <int BITS, int CB>
 __global__ __launch_bounds__(128)
 void exl3_wmma_gemm_16x64_pipelined_kernel(
     const uint16_t* __restrict__ trellis,
@@ -54,7 +54,7 @@ void exl3_wmma_gemm_16x64_pipelined_kernel(
     int K,
     int N)
 {
-    constexpr int kTileU32 = BITS * 8;
+    constexpr int kTileU32 = exl3_tile_u32(BITS);
     const int tid = threadIdx.x;        // 0..127
     const int lane = tid & 31;          // 0..31
     const int warp = tid >> 5;          // 0..3
@@ -93,7 +93,7 @@ void exl3_wmma_gemm_16x64_pipelined_kernel(
             : 0u;
         {
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
+            decode_trellis_raw<BITS, CB>(raw_cur, lane, f00, f01, f10, f11);
             store_b_tile_colmajor(s_B[0], col_off, r_pair, f00, f01, f10, f11);
         }
         wmma_lds_barrier();
@@ -118,7 +118,7 @@ void exl3_wmma_gemm_16x64_pipelined_kernel(
                     ? reinterpret_cast<const uint32_t*>(x_rot + static_cast<size_t>(bm + a_row) * K + k_base)[a_u32]
                     : 0u;
                 __half2 f00, f01, f10, f11;
-                decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
+                decode_trellis_raw<BITS, CB>(raw_cur, lane, f00, f01, f10, f11);
                 store_b_tile_colmajor(s_B[nxt], col_off, r_pair, f00, f01, f10, f11);
                 wmma_lds_barrier();
             }
@@ -144,7 +144,7 @@ void exl3_wmma_gemm_16x64_pipelined_kernel(
 //    - 128-bit global_load_b128 -> ds_store_b128 for s_A, 4x ds_store_b32 for s_B,
 //      and 128-bit ds_load_b128 for both a_frag and b_frag!
 // ============================================================================
-template <int BITS, bool BOUND_M>
+template <int BITS, int CB, bool BOUND_M>
 __global__ __launch_bounds__(128)
 void exl3_wmma_gemm_64x64_kernel(
     const uint16_t* __restrict__ trellis,
@@ -154,7 +154,7 @@ void exl3_wmma_gemm_64x64_kernel(
     int K,
     int N)
 {
-    constexpr int kTileU32 = BITS * 8;
+    constexpr int kTileU32 = exl3_tile_u32(BITS);
     const int tid = threadIdx.x;        // 0..127
     const int lane = tid & 31;          // 0..31
     const int warp = tid >> 5;          // 0..3
@@ -200,7 +200,7 @@ void exl3_wmma_gemm_64x64_kernel(
             : make_uint4(0u, 0u, 0u, 0u);
         {
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
+            decode_trellis_raw<BITS, CB>(raw_cur, lane, f00, f01, f10, f11);
             store_b_tile_colmajor(s_B[0], col_off, r_pair, f00, f01, f10, f11);
         }
         wmma_lds_barrier();
@@ -246,7 +246,7 @@ void exl3_wmma_gemm_64x64_kernel(
             if (has_nxt) {
                 s_A[nxt][a_row][a_sub] = a_nxt;
                 __half2 f00, f01, f10, f11;
-                decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
+                decode_trellis_raw<BITS, CB>(raw_cur, lane, f00, f01, f10, f11);
                 store_b_tile_colmajor(s_B[nxt], col_off, r_pair, f00, f01, f10, f11);
                 wmma_lds_barrier();
             }
@@ -277,7 +277,7 @@ void exl3_wmma_gemm_64x64_kernel(
 //     - Warps 0..3 decode K-slice 0, Warps 4..7 decode K-slice 1 in parallel!
 //     - Every decoded EXL3 weight tile is reused across 128 M-rows (2x arithmetic intensity!).
 // ============================================================================
-template <int BITS, bool BOUND_M>
+template <int BITS, int CB, bool BOUND_M>
 __global__ __launch_bounds__(256)
 void exl3_wmma_gemm_128x64_k32_kernel(
     const uint16_t* __restrict__ trellis,
@@ -287,7 +287,7 @@ void exl3_wmma_gemm_128x64_k32_kernel(
     int K,
     int N)
 {
-    constexpr int kTileU32 = BITS * 8;
+    constexpr int kTileU32 = exl3_tile_u32(BITS);
     const int tid    = threadIdx.x;     // 0..255
     const int lane   = tid & 31;        // 0..31
     const int warp   = tid >> 5;        // 0..7
@@ -348,7 +348,7 @@ void exl3_wmma_gemm_128x64_k32_kernel(
 
         {
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
+            decode_trellis_raw<BITS, CB>(raw_cur, lane, f00, f01, f10, f11);
             raw_cur = raw_nxt;
             store_b_tile_colmajor(s_B[b_ks], col_off, r_pair, f00, f01, f10, f11);
         }
@@ -403,7 +403,7 @@ void exl3_wmma_gemm_128x64_k32_kernel(
 //    Eliminates K=2048..8192 serial barrier bottlenecks on narrow-N projections
 //    with ZERO external scratch buffers, ZERO global_inv, and column-major s_B!
 // ============================================================================
-template <int BITS>
+template <int BITS, int CB>
 __global__ __launch_bounds__(512)
 void exl3_wmma_gemm_16x64_sk4_kernel(
     const uint16_t* __restrict__ trellis,
@@ -413,7 +413,7 @@ void exl3_wmma_gemm_16x64_sk4_kernel(
     int K,
     int N)
 {
-    constexpr int kTileU32 = BITS * 8;
+    constexpr int kTileU32 = exl3_tile_u32(BITS);
     const int tid      = threadIdx.x;     // 0..511
     const int lane     = tid & 31;        // 0..31
     const int warp_all = tid >> 5;        // 0..15
@@ -471,7 +471,7 @@ void exl3_wmma_gemm_16x64_sk4_kernel(
             : 0u;
 
         __half2 f00, f01, f10, f11;
-        decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
+        decode_trellis_raw<BITS, CB>(raw_cur, lane, f00, f01, f10, f11);
         raw_cur = raw_nxt;
         store_b_tile_colmajor(smem.loop.s_B[sub_k], col_off, r_pair, f00, f01, f10, f11);
         wmma_lds_barrier();
@@ -507,7 +507,7 @@ void exl3_wmma_gemm_16x64_sk4_kernel(
     }
 }
 
-template <int BITS, bool BOUND_M>
+template <int BITS, int CB, bool BOUND_M>
 __global__ __launch_bounds__(512)
 void exl3_wmma_gemm_64x64_sk4_kernel(
     const uint16_t* __restrict__ trellis,
@@ -517,7 +517,7 @@ void exl3_wmma_gemm_64x64_sk4_kernel(
     int K,
     int N)
 {
-    constexpr int kTileU32 = BITS * 8;
+    constexpr int kTileU32 = exl3_tile_u32(BITS);
     const int tid      = threadIdx.x;     // 0..511
     const int lane     = tid & 31;        // 0..31
     const int warp_all = tid >> 5;        // 0..15
@@ -573,7 +573,7 @@ void exl3_wmma_gemm_64x64_sk4_kernel(
             : make_uint4(0u, 0u, 0u, 0u);
         {
             __half2 f00, f01, f10, f11;
-            decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
+            decode_trellis_raw<BITS, CB>(raw_cur, lane, f00, f01, f10, f11);
             store_b_tile_colmajor(smem.loop.s_B[0][sub_k], col_off, r_pair, f00, f01, f10, f11);
         }
         wmma_lds_barrier();
@@ -615,7 +615,7 @@ void exl3_wmma_gemm_64x64_sk4_kernel(
             if (has_nxt) {
                 smem.loop.s_A[nxt][sub_k][a_row][a_sub] = a_nxt;
                 __half2 f00, f01, f10, f11;
-                decode_trellis_raw<BITS>(raw_cur, lane, f00, f01, f10, f11);
+                decode_trellis_raw<BITS, CB>(raw_cur, lane, f00, f01, f10, f11);
                 store_b_tile_colmajor(smem.loop.s_B[nxt][sub_k], col_off, r_pair, f00, f01, f10, f11);
                 wmma_lds_barrier();
             }
@@ -677,7 +677,7 @@ void exl3_wmma_gemm_64x64_sk4_kernel(
     }
 }
 
-template <int BITS>
+template <int BITS, int CB>
 void launch_wmma_typed(
     const uint16_t* d_trellis,
     const __half* d_x_rot,
@@ -692,38 +692,67 @@ void launch_wmma_typed(
 
     if (M >= 128 && (N & 63) == 0 && (K & 31) == 0 && blocks_128 >= 32) {
         if ((M & 127) == 0) {
-            exl3_wmma_gemm_128x64_k32_kernel<BITS, false><<<dim3(N >> 6, M >> 7), dim3(256), 0, stream>>>(
+            exl3_wmma_gemm_128x64_k32_kernel<BITS, CB, false><<<dim3(N >> 6, M >> 7), dim3(256), 0, stream>>>(
                 d_trellis, d_x_rot, d_y_rot, M, K, N);
         } else {
-            exl3_wmma_gemm_128x64_k32_kernel<BITS, true><<<dim3(N >> 6, (M + 127) >> 7), dim3(256), 0, stream>>>(
+            exl3_wmma_gemm_128x64_k32_kernel<BITS, CB, true><<<dim3(N >> 6, (M + 127) >> 7), dim3(256), 0, stream>>>(
                 d_trellis, d_x_rot, d_y_rot, M, K, N);
         }
     } else if (M <= 48 || (N & 63) != 0 || blocks_64 < 16) {
         dim3 grid((N + 63) >> 6, (M + 15) >> 4);
         if (can_sk4 && blocks_16 <= 64) {
-            exl3_wmma_gemm_16x64_sk4_kernel<BITS><<<grid, dim3(512), 0, stream>>>(
+            exl3_wmma_gemm_16x64_sk4_kernel<BITS, CB><<<grid, dim3(512), 0, stream>>>(
                 d_trellis, d_x_rot, d_y_rot, M, K, N);
         } else {
-            exl3_wmma_gemm_16x64_pipelined_kernel<BITS><<<grid, dim3(128), 0, stream>>>(
+            exl3_wmma_gemm_16x64_pipelined_kernel<BITS, CB><<<grid, dim3(128), 0, stream>>>(
                 d_trellis, d_x_rot, d_y_rot, M, K, N);
         }
     } else if ((M & 63) == 0) {
         dim3 grid(N >> 6, M >> 6);
         if (can_sk4 && blocks_64 <= 32) {
-            exl3_wmma_gemm_64x64_sk4_kernel<BITS, false><<<grid, dim3(512), 0, stream>>>(
+            exl3_wmma_gemm_64x64_sk4_kernel<BITS, CB, false><<<grid, dim3(512), 0, stream>>>(
                 d_trellis, d_x_rot, d_y_rot, M, K, N);
         } else {
-            exl3_wmma_gemm_64x64_kernel<BITS, false><<<grid, dim3(128), 0, stream>>>(
+            exl3_wmma_gemm_64x64_kernel<BITS, CB, false><<<grid, dim3(128), 0, stream>>>(
                 d_trellis, d_x_rot, d_y_rot, M, K, N);
         }
     } else {
         dim3 grid(N >> 6, (M + 63) >> 6);
         if (can_sk4 && blocks_64 <= 32) {
-            exl3_wmma_gemm_64x64_sk4_kernel<BITS, true><<<grid, dim3(512), 0, stream>>>(
+            exl3_wmma_gemm_64x64_sk4_kernel<BITS, CB, true><<<grid, dim3(512), 0, stream>>>(
                 d_trellis, d_x_rot, d_y_rot, M, K, N);
         } else {
-            exl3_wmma_gemm_64x64_kernel<BITS, true><<<grid, dim3(128), 0, stream>>>(
+            exl3_wmma_gemm_64x64_kernel<BITS, CB, true><<<grid, dim3(128), 0, stream>>>(
                 d_trellis, d_x_rot, d_y_rot, M, K, N);
+        }
+    }
+}
+
+template <int CB>
+void dispatch_wmma_bpw(
+    const uint16_t* d_trellis,
+    const __half* d_x_rot,
+    __half* d_y_rot,
+    int M, int K, int N,
+    int bpw,
+    hipStream_t stream)
+{
+    if constexpr (CB == 1) {
+        switch (bpw) {
+            case kExl3Bpw2_5: launch_wmma_typed<kExl3Bpw2_5, 1>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
+            case 4:           launch_wmma_typed<4, 1>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
+            case 5:           launch_wmma_typed<5, 1>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
+            case 6:           launch_wmma_typed<6, 1>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
+            default: throw std::invalid_argument("exl3_wmma_gemm_raw: unsupported mul1 bpw");
+        }
+    } else {
+        switch (bpw) {
+            case 2: launch_wmma_typed<2, 0>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
+            case 3: launch_wmma_typed<3, 0>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
+            case 4: launch_wmma_typed<4, 0>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
+            case 6: launch_wmma_typed<6, 0>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
+            case 8: launch_wmma_typed<8, 0>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
+            default: throw std::invalid_argument("exl3_wmma_gemm_raw: unsupported mcg bpw");
         }
     }
 }
@@ -738,19 +767,17 @@ void exl3_wmma_gemm_raw(
     int K,
     int N,
     int bpw,
-    hipStream_t stream)
+    hipStream_t stream,
+    Exl3Codebook codebook)
 {
     if (M <= 0) return;
     if ((K & 15) != 0 || (N & 15) != 0) {
         throw std::invalid_argument("exl3_wmma_gemm_raw: K and N must be multiples of 16");
     }
-    switch (bpw) {
-        case 2: launch_wmma_typed<2>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
-        case 3: launch_wmma_typed<3>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
-        case 4: launch_wmma_typed<4>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
-        case 6: launch_wmma_typed<6>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
-        case 8: launch_wmma_typed<8>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
-        default: throw std::invalid_argument("exl3_wmma_gemm_raw: unsupported bpw");
+    if (codebook == Exl3Codebook::Mul1) {
+        dispatch_wmma_bpw<1>(d_trellis, d_x_rot, d_y_rot, M, K, N, bpw, stream);
+    } else {
+        dispatch_wmma_bpw<0>(d_trellis, d_x_rot, d_y_rot, M, K, N, bpw, stream);
     }
     HIP_CHECK(hipGetLastError());
 }
@@ -766,7 +793,7 @@ void exl3_wmma_forward(
 {
     if (M <= 0) return;
     wht_128_fp16(d_x, d_x_rot, w.suh, nullptr, M, w.K, stream);
-    exl3_wmma_gemm_raw(w.trellis, d_x_rot, d_y_rot, M, w.K, w.N, w.bpw, stream);
+    exl3_wmma_gemm_raw(w.trellis, d_x_rot, d_y_rot, M, w.K, w.N, w.bpw, stream, w.codebook);
     wht_128_fp16(d_y_rot, d_y, nullptr, w.svh, M, w.N, stream);
 }
 

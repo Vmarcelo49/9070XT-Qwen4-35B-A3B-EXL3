@@ -37,8 +37,9 @@ struct Exl3TensorGroup {
     std::string prefix;       // e.g. "model.language_model.layers.0.mlp.experts.0.gate_proj"
     int K = 0;                // input features (16 * trellis.shape[0])
     int N = 0;                // output features (16 * trellis.shape[1])
-    int bpw = 0;              // bits per weight (trellis.shape[2] / 16)
+    int bpw = 0;              // bits per weight (2, 3, 4, 5, 6, 8, or 25 for 2.5 bpw)
     bool has_mcg = false;
+    bool has_mul1 = false;
     const TensorMeta* trellis = nullptr;
     const TensorMeta* suh = nullptr;
     const TensorMeta* svh = nullptr;

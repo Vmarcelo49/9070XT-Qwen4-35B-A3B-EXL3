@@ -1309,6 +1309,604 @@ void dense_gemv_fp16_kernel(
     }
 }
 
+// High-occupancy intra-block Split-K=4 FP16 GEMV for narrow-N, large-K (e.g. N=256, K=8192 -> 128 WGs!).
+template <int TM>
+__global__ __launch_bounds__(256)
+void dense_gemv_fp16_sk4_kernel(
+    const __half* __restrict__ x,
+    const __half* __restrict__ w,
+    __half* __restrict__ y,
+    int K,
+    int N)
+{
+    const int warp = threadIdx.x >> 5;   // 0..7
+    const int lane = threadIdx.x & 31;   // 0..31
+    const int r_loc = warp >> 2;         // 0..1 (2 output rows per WG)
+    const int kw    = warp & 3;          // 0..3 (4 parallel K-warps per row)
+    const int n = blockIdx.x * 2 + r_loc;
+    if (n >= N) return;
+
+    const __half* w_row = w + static_cast<size_t>(n) * K;
+    float acc[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+
+    for (int k = kw * 256 + lane * 8; k < K; k += 1024) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(w_row + k);
+        const __half2* w2 = reinterpret_cast<const __half2*>(&wv);
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const uint4 xv = *reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * K + k);
+            const __half2* x2 = reinterpret_cast<const __half2*>(&xv);
+            acc[m] = hc_fdot2_h2(x2[0], w2[0], acc[m]);
+            acc[m] = hc_fdot2_h2(x2[1], w2[1], acc[m]);
+            acc[m] = hc_fdot2_h2(x2[2], w2[2], acc[m]);
+            acc[m] = hc_fdot2_h2(x2[3], w2[3], acc[m]);
+        }
+    }
+
+    __shared__ float s_red[2][4][TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        const float s = warp_reduce_sum(acc[m]);
+        if (lane == 0) s_red[r_loc][kw][m] = s;
+    }
+    __syncthreads();
+
+    if (kw == 0 && lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const float tot = (s_red[r_loc][0][m] + s_red[r_loc][1][m]) +
+                              (s_red[r_loc][2][m] + s_red[r_loc][3][m]);
+            y[static_cast<size_t>(m) * N + n] = __float2half_rn(tot);
+        }
+    }
+}
+
+// Fused FP16 Hyper-Connection Up-Projection (K=256, N=8192) + Scaled SiLU + Gated Stream Mix.
+// 128 WGs x 8 warps = 1024 warps (each warp handles 2 output cols d0, d1 and pipelines all 4 streams
+// c=0..3 via hoisted global_load_b128 bursts so GDDR6 latency is 100% hidden!).
+template <int TM>
+__global__ __launch_bounds__(256)
+void dense_hc_up_silu_gated_mix_kernel(
+    const __half* __restrict__ w_up,       // [4, 2048, 256] FP16
+    const __half* __restrict__ hc_mid,     // [TM, 256] FP16
+    const __half* __restrict__ hc_normed,  // [TM, 4, 2048] FP16
+    __half* __restrict__ x_norm_out,       // [TM, 2048] FP16
+    float inv_hc_count)
+{
+    constexpr int D = 2048;
+    constexpr int K = 256;
+    constexpr float kLog2E = 1.44269504088896340736f;
+
+    __shared__ __half s_mid[TM][K];
+    const int tid = threadIdx.x;  // 0..255
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        const float x = __half2float(hc_mid[static_cast<size_t>(m) * K + tid]) * inv_hc_count;
+        const float s = x / (1.0f + exp2f(-x * kLog2E));
+        s_mid[m][tid] = __float2half_rn(s);
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = blockIdx.x * 16 + warp;
+    const int d1 = d0 + 8;
+    const int k_off = lane * 8;
+
+    uint4 xv[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        xv[m] = *reinterpret_cast<const uint4*>(s_mid[m] + k_off);
+    }
+
+    // Hoist all 8 global_load_b128 (4 streams x 2 cols) upfront so all DRAM reads overlap!
+    uint4 w0[4], w1[4];
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        w0[c] = *reinterpret_cast<const uint4*>(
+            w_up + (static_cast<size_t>(c) * D + d0) * K + k_off);
+    }
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        w1[c] = *reinterpret_cast<const uint4*>(
+            w_up + (static_cast<size_t>(c) * D + d1) * K + k_off);
+    }
+
+    float out0[TM], out1[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) { out0[m] = 0.0f; out1[m] = 0.0f; }
+
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const __half2* w0_2 = reinterpret_cast<const __half2*>(&w0[c]);
+        const __half2* w1_2 = reinterpret_cast<const __half2*>(&w1[c]);
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const __half2* x2 = reinterpret_cast<const __half2*>(&xv[m]);
+            float a0 = 0.0f, a1 = 0.0f;
+            a0 = hc_fdot2_h2(x2[0], w0_2[0], a0);
+            a0 = hc_fdot2_h2(x2[1], w0_2[1], a0);
+            a0 = hc_fdot2_h2(x2[2], w0_2[2], a0);
+            a0 = hc_fdot2_h2(x2[3], w0_2[3], a0);
+            a1 = hc_fdot2_h2(x2[0], w1_2[0], a1);
+            a1 = hc_fdot2_h2(x2[1], w1_2[1], a1);
+            a1 = hc_fdot2_h2(x2[2], w1_2[2], a1);
+            a1 = hc_fdot2_h2(x2[3], w1_2[3], a1);
+            const float l0 = warp_reduce_sum(a0);
+            const float l1 = warp_reduce_sum(a1);
+            if (lane == 0) {
+                const float g0 = 1.0f / (1.0f + exp2f(-l0 * kLog2E));
+                const float g1 = 1.0f / (1.0f + exp2f(-l1 * kLog2E));
+                const size_t h_base = (static_cast<size_t>(m) * 4 + c) * D;
+                out0[m] = fmaf(g0, __half2float(hc_normed[h_base + d0]), out0[m]);
+                out1[m] = fmaf(g1, __half2float(hc_normed[h_base + d1]), out1[m]);
+            }
+        }
+    }
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const size_t o_base = static_cast<size_t>(m) * D;
+            x_norm_out[o_base + d0] = __float2half_rn(out0[m] * 0.25f);
+            x_norm_out[o_base + d1] = __float2half_rn(out1[m] * 0.25f);
+        }
+    }
+}
+
+// ============================================================================
+// Per-Row Offset-128 INT8 (uint8) Hyper-Connection Quantizer & RDNA 4 Kernels
+// ============================================================================
+
+__device__ __forceinline__ float warp_reduce_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 16, 32));
+    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    return v;
+}
+
+// Bit-exact RDNA 4 unpack of 4 offset-128 uint8 bytes into 2x __half2 (4x fp16 in [-128..127]):
+//   2x v_perm_b32 (0x6400 | b_i = 1024 + b_i) + 2x v_pk_add_f16 (-1152.0) = 1 inst/weight!
+__device__ __forceinline__ void unpack_u8x4_to_h2(uint32_t b, __half2& h01, __half2& h23) {
+    const uint32_t lo_u32 = __builtin_amdgcn_perm(0x64006400u, b, 0x05010500u);
+    const uint32_t hi_u32 = __builtin_amdgcn_perm(0x64006400u, b, 0x05030502u);
+    const uint32_t bias_u32 = 0xe480e480u;  // -1152.0f in both FP16 lanes
+    const __half2 bias = *reinterpret_cast<const __half2*>(&bias_u32);
+    h01 = __hadd2(*reinterpret_cast<const __half2*>(&lo_u32), bias);
+    h23 = __hadd2(*reinterpret_cast<const __half2*>(&hi_u32), bias);
+}
+
+__device__ __forceinline__ uint4 unpack_u8x8_to_uint4(uint2 b) {
+    __half2 h0, h1, h2, h3;
+    unpack_u8x4_to_h2(b.x, h0, h1);
+    unpack_u8x4_to_h2(b.y, h2, h3);
+    return make_uint4(
+        *reinterpret_cast<const uint32_t*>(&h0),
+        *reinterpret_cast<const uint32_t*>(&h1),
+        *reinterpret_cast<const uint32_t*>(&h2),
+        *reinterpret_cast<const uint32_t*>(&h3));
+}
+
+__global__ __launch_bounds__(256)
+void quantize_fp16_to_u8_per_row_kernel(
+    const __half* __restrict__ w_fp16,
+    uint8_t* __restrict__ q_out,
+    float* __restrict__ scales_out,
+    int N,
+    int K)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 8 + warp;
+    if (n >= N) return;
+
+    const __half* w_row = w_fp16 + static_cast<size_t>(n) * K;
+    uint8_t* q_row = q_out + static_cast<size_t>(n) * K;
+
+    float amax = 0.0f;
+    for (int k = lane * 8; k < K; k += 256) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(w_row + k);
+        const __half2* w2 = reinterpret_cast<const __half2*>(&wv);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __half22float2(w2[i]);
+            amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+    }
+    amax = warp_reduce_max(amax);
+    const float scale = amax * (1.0f / 127.0f);
+    const float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0) scales_out[n] = scale;
+
+    auto qbyte = [&](float v) -> uint32_t {
+        int qi = __float2int_rn(v * inv_scale);
+        qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+        return static_cast<uint32_t>(qi + 128);
+    };
+
+    for (int k = lane * 8; k < K; k += 256) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(w_row + k);
+        const __half2* w2 = reinterpret_cast<const __half2*>(&wv);
+        const float2 f0 = __half22float2(w2[0]);
+        const float2 f1 = __half22float2(w2[1]);
+        const float2 f2 = __half22float2(w2[2]);
+        const float2 f3 = __half22float2(w2[3]);
+        const uint32_t p0 = qbyte(f0.x) | (qbyte(f0.y) << 8) | (qbyte(f1.x) << 16) | (qbyte(f1.y) << 24);
+        const uint32_t p1 = qbyte(f2.x) | (qbyte(f2.y) << 8) | (qbyte(f3.x) << 16) | (qbyte(f3.y) << 24);
+        *reinterpret_cast<uint2*>(q_row + k) = make_uint2(p0, p1);
+    }
+}
+
+// High-occupancy intra-block Split-K=4 INT8 GEMV (128-bit uint4 loads = 16 weights/lane!).
+// For N=256, K=8192 -> 128 WGs x 8 warps = 1024 warps, only 4 loop iterations, 2.09 MB total!
+template <int TM>
+__global__ __launch_bounds__(256)
+void dense_gemv_u8_sk4_kernel(
+    const __half* __restrict__ x,
+    const uint8_t* __restrict__ q,
+    const float* __restrict__ scales,
+    __half* __restrict__ y,
+    int K,
+    int N)
+{
+    const int warp = threadIdx.x >> 5;   // 0..7
+    const int lane = threadIdx.x & 31;   // 0..31
+    const int r_loc = warp >> 2;         // 0..1 (2 output rows per WG)
+    const int kw    = warp & 3;          // 0..3 (4 parallel K-warps per row)
+    const int n = blockIdx.x * 2 + r_loc;
+    if (n >= N) return;
+
+    const uint8_t* q_row = q + static_cast<size_t>(n) * K;
+    float acc[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+
+    for (int k = kw * 512 + lane * 16; k < K; k += 2048) {
+        const uint4 qv = *reinterpret_cast<const uint4*>(q_row + k);
+        __half2 w0, w1, w2, w3, w4, w5, w6, w7;
+        unpack_u8x4_to_h2(qv.x, w0, w1);
+        unpack_u8x4_to_h2(qv.y, w2, w3);
+        unpack_u8x4_to_h2(qv.z, w4, w5);
+        unpack_u8x4_to_h2(qv.w, w6, w7);
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const __half* xm = x + static_cast<size_t>(m) * K + k;
+            const uint4 xv0 = *reinterpret_cast<const uint4*>(xm);
+            const uint4 xv1 = *reinterpret_cast<const uint4*>(xm + 8);
+            const __half2* x0 = reinterpret_cast<const __half2*>(&xv0);
+            const __half2* x1 = reinterpret_cast<const __half2*>(&xv1);
+            acc[m] = hc_fdot2_h2(x0[0], w0, acc[m]);
+            acc[m] = hc_fdot2_h2(x0[1], w1, acc[m]);
+            acc[m] = hc_fdot2_h2(x0[2], w2, acc[m]);
+            acc[m] = hc_fdot2_h2(x0[3], w3, acc[m]);
+            acc[m] = hc_fdot2_h2(x1[0], w4, acc[m]);
+            acc[m] = hc_fdot2_h2(x1[1], w5, acc[m]);
+            acc[m] = hc_fdot2_h2(x1[2], w6, acc[m]);
+            acc[m] = hc_fdot2_h2(x1[3], w7, acc[m]);
+        }
+    }
+
+    __shared__ float s_red[2][4][TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        const float s = warp_reduce_sum(acc[m]);
+        if (lane == 0) s_red[r_loc][kw][m] = s;
+    }
+    __syncthreads();
+
+    if (kw == 0 && lane == 0) {
+        const float sc = scales[n];
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const float tot = ((s_red[r_loc][0][m] + s_red[r_loc][1][m]) +
+                               (s_red[r_loc][2][m] + s_red[r_loc][3][m])) * sc;
+            y[static_cast<size_t>(m) * N + n] = __float2half_rn(tot);
+        }
+    }
+}
+
+template <int TM>
+__global__ __launch_bounds__(256)
+void dense_gemv_u8_kernel(
+    const __half* __restrict__ x,
+    const uint8_t* __restrict__ q,
+    const float* __restrict__ scales,
+    __half* __restrict__ y,
+    int K,
+    int N)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 8 + warp;
+    if (n >= N) return;
+
+    const uint8_t* q_row = q + static_cast<size_t>(n) * K;
+    float acc[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) acc[m] = 0.0f;
+
+    for (int k = lane * 8; k < K; k += 256) {
+        const uint2 qv = *reinterpret_cast<const uint2*>(q_row + k);
+        __half2 w0, w1, w2, w3;
+        unpack_u8x4_to_h2(qv.x, w0, w1);
+        unpack_u8x4_to_h2(qv.y, w2, w3);
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const uint4 xv = *reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * K + k);
+            const __half2* x2 = reinterpret_cast<const __half2*>(&xv);
+            acc[m] = hc_fdot2_h2(x2[0], w0, acc[m]);
+            acc[m] = hc_fdot2_h2(x2[1], w1, acc[m]);
+            acc[m] = hc_fdot2_h2(x2[2], w2, acc[m]);
+            acc[m] = hc_fdot2_h2(x2[3], w3, acc[m]);
+        }
+    }
+
+    const float sc = scales[n];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        float s = warp_reduce_sum(acc[m]) * sc;
+        if (lane == 0) {
+            y[static_cast<size_t>(m) * N + n] = __float2half_rn(s);
+        }
+    }
+}
+
+// Fused Per-Row INT8 Hyper-Connection Up-Projection (K=256, N=8192) + Scaled SiLU + Gated Stream Mix.
+// 128 WGs x 8 warps = 1024 warps (2 cols/warp), hoisted 8x uint2 (64B/lane -> 2.1 MB total!).
+template <int TM>
+__global__ __launch_bounds__(256)
+void dense_hc_up_u8_silu_gated_mix_kernel(
+    const uint8_t* __restrict__ q_up,      // [4, 2048, 256] uint8 (offset-128)
+    const float* __restrict__ scales_up,   // [4, 2048] FP32
+    const __half* __restrict__ hc_mid,     // [TM, 256] FP16
+    const __half* __restrict__ hc_normed,  // [TM, 4, 2048] FP16
+    __half* __restrict__ x_norm_out,       // [TM, 2048] FP16
+    float inv_hc_count)
+{
+    constexpr int D = 2048;
+    constexpr int K = 256;
+    constexpr float kLog2E = 1.44269504088896340736f;
+
+    __shared__ __half s_mid[TM][K];
+    const int tid = threadIdx.x;  // 0..255
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        const float x = __half2float(hc_mid[static_cast<size_t>(m) * K + tid]) * inv_hc_count;
+        const float s = x / (1.0f + exp2f(-x * kLog2E));
+        s_mid[m][tid] = __float2half_rn(s);
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = blockIdx.x * 16 + warp;
+    const int d1 = d0 + 8;
+    const int k_off = lane * 8;
+
+    // Hoist all 8 uint2 weight loads upfront so all DRAM reads overlap!
+    uint2 q0[4], q1[4];
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const size_t row0 = static_cast<size_t>(c) * D + d0;
+        q0[c] = *reinterpret_cast<const uint2*>(q_up + row0 * K + k_off);
+    }
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const size_t row1 = static_cast<size_t>(c) * D + d1;
+        q1[c] = *reinterpret_cast<const uint2*>(q_up + row1 * K + k_off);
+    }
+
+    float out0[TM], out1[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) { out0[m] = 0.0f; out1[m] = 0.0f; }
+
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        __half2 w0_0, w0_1, w0_2, w0_3;
+        __half2 w1_0, w1_1, w1_2, w1_3;
+        unpack_u8x4_to_h2(q0[c].x, w0_0, w0_1);
+        unpack_u8x4_to_h2(q0[c].y, w0_2, w0_3);
+        unpack_u8x4_to_h2(q1[c].x, w1_0, w1_1);
+        unpack_u8x4_to_h2(q1[c].y, w1_2, w1_3);
+        const float sc0_c = scales_up[static_cast<size_t>(c) * D + d0];
+        const float sc1_c = scales_up[static_cast<size_t>(c) * D + d1];
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const uint4 xv_m = *reinterpret_cast<const uint4*>(s_mid[m] + k_off);
+            const __half2* x2 = reinterpret_cast<const __half2*>(&xv_m);
+            float a0 = 0.0f, a1 = 0.0f;
+            a0 = hc_fdot2_h2(x2[0], w0_0, a0);
+            a0 = hc_fdot2_h2(x2[1], w0_1, a0);
+            a0 = hc_fdot2_h2(x2[2], w0_2, a0);
+            a0 = hc_fdot2_h2(x2[3], w0_3, a0);
+            a1 = hc_fdot2_h2(x2[0], w1_0, a1);
+            a1 = hc_fdot2_h2(x2[1], w1_1, a1);
+            a1 = hc_fdot2_h2(x2[2], w1_2, a1);
+            a1 = hc_fdot2_h2(x2[3], w1_3, a1);
+            const float l0 = warp_reduce_sum(a0) * sc0_c;
+            const float l1 = warp_reduce_sum(a1) * sc1_c;
+            if (lane == 0) {
+                const float g0 = 1.0f / (1.0f + exp2f(-l0 * kLog2E));
+                const float g1 = 1.0f / (1.0f + exp2f(-l1 * kLog2E));
+                const size_t h_base = (static_cast<size_t>(m) * 4 + c) * D;
+                out0[m] = fmaf(g0, __half2float(hc_normed[h_base + d0]), out0[m]);
+                out1[m] = fmaf(g1, __half2float(hc_normed[h_base + d1]), out1[m]);
+            }
+        }
+    }
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            const size_t o_base = static_cast<size_t>(m) * D;
+            x_norm_out[o_base + d0] = __float2half_rn(out0[m] * 0.25f);
+            x_norm_out[o_base + d1] = __float2half_rn(out1[m] * 0.25f);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void dense_gemv_u8_general_m_kernel(
+    const __half* __restrict__ x,
+    const uint8_t* __restrict__ q,
+    const float* __restrict__ scales,
+    __half* __restrict__ y,
+    int M,
+    int K,
+    int N)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 8 + warp;
+    const int m_base = blockIdx.y * 4;
+    if (n >= N) return;
+
+    const uint8_t* q_row = q + static_cast<size_t>(n) * K;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+
+    for (int k = lane * 8; k < K; k += 256) {
+        const uint2 qv = *reinterpret_cast<const uint2*>(q_row + k);
+        __half2 w0, w1, w2, w3;
+        unpack_u8x4_to_h2(qv.x, w0, w1);
+        unpack_u8x4_to_h2(qv.y, w2, w3);
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (m_base + m < M) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(
+                    x + static_cast<size_t>(m_base + m) * K + k);
+                const __half2* x2 = reinterpret_cast<const __half2*>(&xv);
+                acc[m] = hc_fdot2_h2(x2[0], w0, acc[m]);
+                acc[m] = hc_fdot2_h2(x2[1], w1, acc[m]);
+                acc[m] = hc_fdot2_h2(x2[2], w2, acc[m]);
+                acc[m] = hc_fdot2_h2(x2[3], w3, acc[m]);
+            }
+        }
+    }
+
+    const float sc = scales[n];
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        if (m_base + m < M) {
+            float s = warp_reduce_sum(acc[m]) * sc;
+            if (lane == 0) {
+                y[static_cast<size_t>(m_base + m) * N + n] = __float2half_rn(s);
+            }
+        }
+    }
+}
+
+// Double-Buffered Native RDNA 4 (gfx1201) 4-Wave32 64x64x16 INT8-weight WMMA kernel:
+// computes Y[M, N] = (X[M, K] @ (Q[N, K] - 128)^T) * scales[N] with 2x lower weight bandwidth!
+__global__ __launch_bounds__(128)
+void dense_gemm_wmma_u8_kernel(
+    const __half* __restrict__ x,      // [M, K]
+    const uint8_t* __restrict__ q,     // [N, K]
+    const float* __restrict__ scales,  // [N]
+    __half* __restrict__ y,            // [M, N]
+    int M,
+    int K,
+    int N)
+{
+    const int bm = blockIdx.y * 64;
+    const int bn = blockIdx.x * 64;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int lane_lo = lane & 15;
+    const int lane_hi = lane >> 4;
+    const int warp_m = warp >> 1;
+    const int warp_n = warp & 1;
+
+    __shared__ uint4 s_A[2][64][3];
+    __shared__ uint4 s_B[2][64][3];
+
+    hc_fp32x8_t acc[2][2];
+    #pragma unroll
+    for (int im = 0; im < 2; ++im) {
+        #pragma unroll
+        for (int in = 0; in < 2; ++in) {
+            acc[im][in] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        }
+    }
+
+    const int row_idx = tid >> 1;
+    const int k_sub   = tid & 1;
+    const bool a_in_bounds = (bm + row_idx < M);
+    const bool b_in_bounds = (bn + row_idx < N);
+    const int tiles_k = K >> 4;
+    const __half*  x_ptr = x + static_cast<size_t>(bm + row_idx) * K + (k_sub << 3);
+    const uint8_t* q_ptr = q + static_cast<size_t>(bn + row_idx) * K + (k_sub << 3);
+
+    if (tiles_k > 0) {
+        s_A[0][row_idx][k_sub] = a_in_bounds ? *reinterpret_cast<const uint4*>(x_ptr) : make_uint4(0u, 0u, 0u, 0u);
+        s_B[0][row_idx][k_sub] = b_in_bounds ? unpack_u8x8_to_uint4(*reinterpret_cast<const uint2*>(q_ptr)) : make_uint4(0u, 0u, 0u, 0u);
+        hc_lds_barrier();
+
+        for (int kb = 0; kb < tiles_k; ++kb) {
+            const int buf = kb & 1;
+            const int nxt = buf ^ 1;
+            const bool has_nxt = (kb + 1 < tiles_k);
+
+            uint4 ax = make_uint4(0u, 0u, 0u, 0u);
+            uint2 bq = make_uint2(0x80808080u, 0x80808080u);
+            if (has_nxt) {
+                const int k_off_nxt = (kb + 1) << 4;
+                if (a_in_bounds) ax = *reinterpret_cast<const uint4*>(x_ptr + k_off_nxt);
+                if (b_in_bounds) bq = *reinterpret_cast<const uint2*>(q_ptr + k_off_nxt);
+            }
+
+            hc_fp16x8_t a_frag[2], b_frag[2];
+            #pragma unroll
+            for (int im = 0; im < 2; ++im) {
+                const uint4 av = s_A[buf][warp_m * 32 + im * 16 + lane_lo][lane_hi];
+                a_frag[im] = *reinterpret_cast<const hc_fp16x8_t*>(&av);
+            }
+            #pragma unroll
+            for (int in = 0; in < 2; ++in) {
+                const uint4 bv = s_B[buf][warp_n * 32 + in * 16 + lane_lo][lane_hi];
+                b_frag[in] = *reinterpret_cast<const hc_fp16x8_t*>(&bv);
+            }
+            #pragma unroll
+            for (int im = 0; im < 2; ++im) {
+                #pragma unroll
+                for (int in = 0; in < 2; ++in) {
+                    acc[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                        a_frag[im], b_frag[in], acc[im][in]);
+                }
+            }
+
+            if (has_nxt) {
+                s_A[nxt][row_idx][k_sub] = ax;
+                s_B[nxt][row_idx][k_sub] = b_in_bounds ? unpack_u8x8_to_uint4(bq) : make_uint4(0u, 0u, 0u, 0u);
+                hc_lds_barrier();
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int im = 0; im < 2; ++im) {
+        #pragma unroll
+        for (int in = 0; in < 2; ++in) {
+            const int out_n = bn + warp_n * 32 + in * 16 + lane_lo;
+            if (out_n < N) {
+                const float sc = scales[out_n];
+                const int out_m_base = bm + warp_m * 32 + im * 16 + lane_hi * 8;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int out_m = out_m_base + e;
+                    if (out_m < M) {
+                        y[static_cast<size_t>(out_m) * N + out_n] = __float2half_rn(acc[im][in][e] * sc);
+                    }
+                }
+            }
+        }
+    }
+}
+
 __global__ __launch_bounds__(256)
 void dense_gemv_general_m_kernel(
     const __half* __restrict__ x,
@@ -2179,7 +2777,13 @@ void dense_gemv_fp16(
     if (M <= 0 || K <= 0 || N <= 0) return;
     dim3 grid((N + 7) / 8);
     dim3 block(256);
-    if (M == 1) {
+    if (M >= 1 && M <= 4 && N <= 512 && K >= 2048 && (K & 7) == 0) {
+        dim3 sk_grid((N + 1) / 2);
+        if (M == 1)      dense_gemv_fp16_sk4_kernel<1><<<sk_grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
+        else if (M == 2) dense_gemv_fp16_sk4_kernel<2><<<sk_grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
+        else if (M == 3) dense_gemv_fp16_sk4_kernel<3><<<sk_grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
+        else             dense_gemv_fp16_sk4_kernel<4><<<sk_grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
+    } else if (M == 1) {
         dense_gemv_fp16_kernel<1><<<grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
     } else if (M == 2) {
         dense_gemv_fp16_kernel<2><<<grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
@@ -2202,6 +2806,110 @@ void dense_gemv_fp16(
     } else {
         dense_gemv_general_m_kernel<<<dim3((N + 7) / 8, (M + 3) / 4), block, 0, stream>>>(
             d_x, d_w, d_y, M, K, N);
+    }
+    HIP_CHECK(hipGetLastError());
+}
+
+void dense_hc_up_silu_gated_mix_fp16(
+    const __half* d_w_up,
+    const __half* d_hc_mid,
+    const __half* d_hc_normed,
+    __half* d_x_norm,
+    float inv_hc_count,
+    int M,
+    hipStream_t stream)
+{
+    if (M <= 0) return;
+    dim3 grid(128);
+    dim3 block(256);
+    switch (M) {
+        case 1: dense_hc_up_silu_gated_mix_kernel<1><<<grid, block, 0, stream>>>(d_w_up, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count); break;
+        case 2: dense_hc_up_silu_gated_mix_kernel<2><<<grid, block, 0, stream>>>(d_w_up, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count); break;
+        case 3: dense_hc_up_silu_gated_mix_kernel<3><<<grid, block, 0, stream>>>(d_w_up, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count); break;
+        case 4: dense_hc_up_silu_gated_mix_kernel<4><<<grid, block, 0, stream>>>(d_w_up, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count); break;
+        default:
+            throw std::invalid_argument("dense_hc_up_silu_gated_mix_fp16: M must be in [1..4]");
+    }
+    HIP_CHECK(hipGetLastError());
+}
+
+void quantize_fp16_to_u8_per_row(
+    const __half* d_w_fp16,
+    uint8_t* d_q,
+    float* d_scales,
+    int N,
+    int K,
+    hipStream_t stream)
+{
+    if (N <= 0 || K <= 0) return;
+    if ((K & 7) != 0) {
+        throw std::invalid_argument("quantize_fp16_to_u8_per_row: K must be a multiple of 8");
+    }
+    dim3 grid((N + 7) / 8);
+    dim3 block(256);
+    quantize_fp16_to_u8_per_row_kernel<<<grid, block, 0, stream>>>(d_w_fp16, d_q, d_scales, N, K);
+    HIP_CHECK(hipGetLastError());
+}
+
+void dense_gemv_u8(
+    const __half* d_x,
+    const uint8_t* d_q,
+    const float* d_scales,
+    __half* d_y,
+    int M,
+    int K,
+    int N,
+    hipStream_t stream)
+{
+    if (M <= 0 || K <= 0 || N <= 0) return;
+    dim3 grid((N + 7) / 8);
+    dim3 block(256);
+    if (M >= 1 && M <= 4 && N <= 512 && K >= 2048 && (K & 15) == 0) {
+        dim3 sk_grid((N + 1) / 2);
+        if (M == 1)      dense_gemv_u8_sk4_kernel<1><<<sk_grid, block, 0, stream>>>(d_x, d_q, d_scales, d_y, K, N);
+        else if (M == 2) dense_gemv_u8_sk4_kernel<2><<<sk_grid, block, 0, stream>>>(d_x, d_q, d_scales, d_y, K, N);
+        else if (M == 3) dense_gemv_u8_sk4_kernel<3><<<sk_grid, block, 0, stream>>>(d_x, d_q, d_scales, d_y, K, N);
+        else             dense_gemv_u8_sk4_kernel<4><<<sk_grid, block, 0, stream>>>(d_x, d_q, d_scales, d_y, K, N);
+    } else if (M == 1) {
+        dense_gemv_u8_kernel<1><<<grid, block, 0, stream>>>(d_x, d_q, d_scales, d_y, K, N);
+    } else if (M == 2) {
+        dense_gemv_u8_kernel<2><<<grid, block, 0, stream>>>(d_x, d_q, d_scales, d_y, K, N);
+    } else if (M == 3) {
+        dense_gemv_u8_kernel<3><<<grid, block, 0, stream>>>(d_x, d_q, d_scales, d_y, K, N);
+    } else if (M == 4) {
+        dense_gemv_u8_kernel<4><<<grid, block, 0, stream>>>(d_x, d_q, d_scales, d_y, K, N);
+    } else if (M >= 16 && (K & 15) == 0 && (N & 15) == 0 &&
+               (reinterpret_cast<uintptr_t>(d_x) & 15) == 0 &&
+               (reinterpret_cast<uintptr_t>(d_q) & 7) == 0) {
+        dim3 wmma_grid((N + 63) / 64, (M + 63) / 64);
+        dense_gemm_wmma_u8_kernel<<<wmma_grid, dim3(128), 0, stream>>>(d_x, d_q, d_scales, d_y, M, K, N);
+    } else {
+        dense_gemv_u8_general_m_kernel<<<dim3((N + 7) / 8, (M + 3) / 4), block, 0, stream>>>(
+            d_x, d_q, d_scales, d_y, M, K, N);
+    }
+    HIP_CHECK(hipGetLastError());
+}
+
+void dense_hc_up_u8_silu_gated_mix_fp16(
+    const uint8_t* d_q_up,
+    const float* d_scales_up,
+    const __half* d_hc_mid,
+    const __half* d_hc_normed,
+    __half* d_x_norm,
+    float inv_hc_count,
+    int M,
+    hipStream_t stream)
+{
+    if (M <= 0) return;
+    dim3 grid(128);
+    dim3 block(256);
+    switch (M) {
+        case 1: dense_hc_up_u8_silu_gated_mix_kernel<1><<<grid, block, 0, stream>>>(d_q_up, d_scales_up, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count); break;
+        case 2: dense_hc_up_u8_silu_gated_mix_kernel<2><<<grid, block, 0, stream>>>(d_q_up, d_scales_up, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count); break;
+        case 3: dense_hc_up_u8_silu_gated_mix_kernel<3><<<grid, block, 0, stream>>>(d_q_up, d_scales_up, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count); break;
+        case 4: dense_hc_up_u8_silu_gated_mix_kernel<4><<<grid, block, 0, stream>>>(d_q_up, d_scales_up, d_hc_mid, d_hc_normed, d_x_norm, inv_hc_count); break;
+        default:
+            throw std::invalid_argument("dense_hc_up_u8_silu_gated_mix_fp16: M must be in [1..4]");
     }
     HIP_CHECK(hipGetLastError());
 }

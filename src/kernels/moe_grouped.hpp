@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/exl3_codebook.cuh"
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <cstdint>
@@ -49,9 +50,11 @@ struct MoeLayerExl3Gpu {
     int I = 512;
     int num_experts = 256;
     int top_k = 8;
-    int gate_bpw = 2;                            // 2, 3, or 4 (per-layer dynamic EXL3 bpw)
-    int up_bpw = 2;                              // 2, 3, or 4 (matches gate_bpw)
-    int down_bpw = 4;                            // 2, 3, or 4 (per-layer dynamic EXL3 bpw)
+    int gate_bpw = 2;                            // 2, 25 (2.5), 3, or 4 (per-layer dynamic EXL3 bpw)
+    int up_bpw = 2;                              // 2, 25 (2.5), 3, or 4 (matches gate_bpw)
+    int down_bpw = 4;                            // 2, 25 (2.5), 3, or 4 (per-layer dynamic EXL3 bpw)
+    int shared_bpw = 6;                          // 4, 5, or 6 (shared expert EXL3 bpw)
+    Exl3Codebook codebook = Exl3Codebook::Mcg;
 };
 
 // Scratch workspace for decode MoE (tiny: ~80 KiB, stays 100% in L2 / Infinity Cache).
