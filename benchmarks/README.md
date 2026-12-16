@@ -1,81 +1,84 @@
 # Inference Speed & Quality Benchmarks
 
-## RX 9070 XT EXL3 v3 / v2 inference update
+## 1. Qwen4 and Cyber-Frost on the RX 9070 XT
 
-These measurements compare engine `300fae4` running `Qwen4-35B-A3B-EXL3-v3-16GB` (`2.5 bpw` `mul1`, INT8 Hyper-Connections, and 100% RAM-resident GPU-decoded trellis Engram) against the previously published `2ccdff6` release running `Qwen4-35B-A3B-EXL3-16GB` (`2.67 bpw` `mcg` + `38.15 GiB` NVMe BF16 `engram.bin`) on the same RX 9070 XT with the default 327,680-token context allocation. Each figure is the median of three separate processes with prefix reuse disabled. Decode throughput excludes prefill and the first generated token of each prompt.
+The [individual measurements](gfx1201-shortlist.json) compare the optimized build with `4b94a5a` on the same RX 9070 XT (16 GB, gfx1201), Core Ultra 5 230F and 22 GiB RAM with ROCm 10.1. Both builds used the same local Qwen4 EXL3 v3 and Cyber-Frost EXL3 v2 checkpoints. Engram recorded 100% RAM hits and zero NVMe reads during every evaluation.
 
-| Metric | Prior (`2ccdff6`, EXL3 v1) | Current (`300fae4`, EXL3 v3) | Change |
-| --- | ---: | ---: | ---: |
-| Greedy decode | 267.5 tok/s | **307.2 tok/s** | **+14.8%** |
-| Sampled decode | 261.2 tok/s | **306.1 tok/s** | **+17.2%** |
-| Greedy draft acceptance | 83.4% | 82.5% | −0.9 points |
-| Sampled draft acceptance | 81.3% | **84.2%** | **+2.9 points** |
-| Time to first token, 47-token algebra prompt, greedy | 52.8 ms | **38.5 ms** | **−27.1%** |
-| Raw single-token decode (4K / 320K) | 138.5 / 124.9 tok/s | **164.2 / 141.5 tok/s** | **+18.6% / +13.3%** |
-| Free VRAM at 320K (Vision ON, post-HTTP sweep) | 1.05 GiB | **1.49 GiB** | **+0.44 GiB** |
-| Checkpoint disk footprint (incl. Engram/MTP/Vision) | ~52 GiB (with 38.15 GiB `engram.bin`) | **23.56 GiB** (`9.83 GiB` trellis Engram) | **−55%** |
+![Measured decode throughput on both checkpoints and historical Qwen4 quality scores](01_hero_speed_and_quality.png)
 
-Across the three runs, `Qwen4-35B-A3B-EXL3-v3-16GB` ranged from `307.0` to `307.3 tok/s` greedy and `306.0` to `308.3 tok/s` sampled, with `100.0%` Engram RAM hits and `0` NVMe reads in every run. `Cyber-Frost-35B-EXL3-v2-16GB` (with the lossless `4 bpw` `mul1` Qwen4-v3 MTP override replacing its 1-step fine-tuned draft head) reached **309.0 tok/s** greedy (`308.9–309.1`) and **305.6 tok/s** sampled (`305.2–305.9`).
+### Live generation
 
-The [measurement file](inference.json) contains the individual runs used in the charts. The [plotting script](../scripts/plot_benchmarks.py) regenerates six 2400 × 1350 PNGs. Sections 1–4 use the fresh `300fae4` performance and verification results, Section 5 retains the historical v1 competition suites, and Section 6 presents the upstream EXL3 v3 / v2 BF16 fidelity data alongside the historical 50-task effort suite.
+Rates and acceptance are medians of three fresh processes. The [built-in evaluation](../src/server/qwen4_server.cpp) runs five prompts with prefix reuse disabled. Decode timing excludes prefill and the first generated token. Context allocation was 327,680 tokens. Actual input lengths were 43, 66, 70, 246 and 47 tokens.
 
-## Testbed & Reproducibility Profile
+| Model and mode | Baseline tok/s | Optimized tok/s | Gain | Optimized range | Median acceptance, both builds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen4 v3 greedy | 307.7 | **343.6** | +11.7% | 341.1–343.7 | 82.5% |
+| Qwen4 v3 sampled | 306.1 | **344.1** | +12.4% | 343.9–345.6 | 84.2% |
+| Cyber-Frost v2 greedy | 309.5 | **346.6** | +12.0% | 346.1–346.6 | 82.1% |
+| Cyber-Frost v2 sampled | 305.7 | **344.0** | +12.5% | 343.6–344.2 | 83.0% |
+
+The 47-token algebra prompt reached its first token in **31.2 ms** on Qwen4 greedy, down from 38.5 ms. Cyber-Frost greedy went from 38.6 to 31.3 ms. These five prompts measure speed. Generated text varied across runs, including in greedy mode. No new broad quality evaluation was performed.
+
+### What changed
+
+- The draft head ranks 1,940 vocabulary blocks using one sign bit per rotated coefficient and an INT8 input. It rescores 128 blocks (16,384 tokens) with the original EXL3 projection. The sampler exports the proposal probabilities used for rejection correction. Target verification still evaluates the entire vocabulary.
+- The sign index costs 60.6 MiB of VRAM. Set `QWEN4_MTP_SHORTLIST=0` for full-head drafting. The loader skips indexing for incompatible heads, insufficient VRAM and `--no-speculative`.
+- The sparse attention indexer batches page reads. It bounds the top-512 cutoff with pooled maxima, ranks survivors at full precision, breaks ties by ascending ID and falls back to the general selector for large candidate sets. Sparse prefill overlaps KV reads with computation.
+- Wave32 matrix operations distribute narrow hyper-connection and expert-router projections over more workgroups during prefill.
+
+### Test system
 
 | Component | Exact Specification |
 | :--- | :--- |
 | **GPU** | AMD Radeon RX 9070 XT (`gfx1201`, RDNA 4, 64 CUs / 32 WGPs, 15.92 GiB GDDR6, 640 GB/s) |
-| **CPU / Host RAM** | Intel Core Ultra 5 230F (10C) · 22 GiB system RAM (`14.33 GiB` steady-state server RSS) |
-| **NVMe Storage** | Samsung SSD 990 EVO Plus 2 TB NVMe (`9.83 GiB` `ngram_embedding.safetensors`, `1.84 s` `O_DIRECT` preload at `5.74 GB/s`) |
+| **CPU / Host RAM** | Intel Core Ultra 5 230F (10C) · 22 GiB system RAM |
+| **NVMe Storage** | Samsung SSD 990 EVO Plus 2 TB NVMe (`9.83 GiB` `ngram_embedding.safetensors`, synchronous `O_DIRECT` preload) |
 | **OS / Kernel** | Linux `7.0.0-44-generic` (`x86_64`) |
 | **ROCm / Compiler** | **ROCm 10.1.0 (`HIP 7.16.26385`)** · AMD Clang `24.0.0` |
 | **Checkpoints** | [`Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-16GB`](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-16GB) (`2.5 bpw` `mul1`, `12.03 GiB` GPU weights) & [`Mia-AiLab/Cyber-Frost-35B-EXL3-v2-16GB`](https://huggingface.co/Mia-AiLab/Cyber-Frost-35B-EXL3-v2-16GB) (`+ 4 bpw` `mul1` Qwen4-v3 MTP) |
-| **Engine** | `300fae4` with `mul1`/`mcg` EXL3, INT8 HC, GPU trellis Engram (100% RAM-resident), INT4 paged KV, adaptive MTP partial commits, and grouped WMMA prefill |
-
-## 1. Speed and quality overview
-
-![Qwen4 EXL3 v3 live throughput and historical quality results](01_hero_speed_and_quality.png)
-
-The five-prompt evaluation runs one request at a time with prefix reuse disabled. Moving from `2ccdff6` (`EXL3 v1`) to `300fae4` (`EXL3 v3` + INT8 Hyper-Connections + 100% RAM-resident GPU-decoded trellis Engram) lifted live throughput by **+14.8%** greedy (`267.5 → 307.2 tok/s`) and **+17.2%** sampled (`261.2 → 306.1 tok/s`), while cutting 47-token algebra TTFT from `52.8 ms` to `38.5 ms` (`−27.1%`).
+| **Engine** | Qwen4-HIP with `mul1`/`mcg` EXL3, INT8 HC, GPU trellis Engram (100% RAM-resident), INT4 paged KV, adaptive MTP partial commits, and grouped WMMA prefill |
 
 ## 2. Context length, prefill and time to first token
 
-![Context scaling for raw and projected decode, HTTP prefill and cached latency](02_speed_context_and_prefill.png)
+![Measured single-token decode and cold prefill on both builds, with cached and cold latency on the optimized build](02_speed_context_and_prefill.png)
 
-### 2.1 Decode and VRAM sweep
+### 2.1 Fixed-position Qwen4 measurements
 
-For each row, `QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --no-vision --benchmark --ctx <N>` waits for the `~1.8 s` Engram RAM preload to complete and places the decode step five tokens before the end of the allocated window. Raw decode, draft, and verification latencies are measured. The three-token step time combines three draft calls and one four-row verification batch. The last three columns project throughput under fixed conditional acceptance rates.
+One benchmark invocation per build and window timed repeated calls five tokens before the end of the allocated context. The cache starts empty. Single-token decode at 320K improved **9.2%**. At 4K it was essentially unchanged. Draft latency fell by more than half at both endpoints.
 
-| Context | Free VRAM | Raw decode | Raw time | Draft | Verify 4 | Step | 70% | 80% | 100% |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4K | 3.74 GiB | 164.2 tok/s | 6.09 ms | 0.80 ms | 7.09 ms | 9.49 ms | 267.0 tok/s | 311.2 tok/s | 421.6 tok/s |
-| 16K | 3.63 GiB | 162.0 tok/s | 6.17 ms | 0.81 ms | 7.12 ms | 9.54 ms | 265.5 tok/s | 309.4 tok/s | 419.2 tok/s |
-| 32K | 3.54 GiB | 160.8 tok/s | 6.22 ms | 0.81 ms | 7.19 ms | 9.63 ms | 263.2 tok/s | 306.7 tok/s | 415.6 tok/s |
-| 64K | 3.34 GiB | 158.1 tok/s | 6.32 ms | 0.82 ms | 7.34 ms | 9.81 ms | 258.3 tok/s | 301.1 tok/s | 407.9 tok/s |
-| 128K | 2.93 GiB | 153.2 tok/s | 6.53 ms | 0.84 ms | 7.64 ms | 10.15 ms | 249.5 tok/s | 290.7 tok/s | 393.9 tok/s |
-| 256K | 2.12 GiB | 145.1 tok/s | 6.89 ms | 0.87 ms | 8.16 ms | 10.77 ms | 235.1 tok/s | 274.0 tok/s | 371.2 tok/s |
-| 320K | 1.71 GiB | 141.5 tok/s | 7.07 ms | 0.89 ms | 8.42 ms | 11.08 ms | 228.7 tok/s | 266.5 tok/s | 361.1 tok/s |
+| Window | Baseline tok/s | Optimized tok/s | Draft | Verify four | Baseline step | Optimized step |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | 164.0 | 163.7 | 0.37 ms | 7.08 ms | 9.47 ms | 8.20 ms |
+| 16K | 161.9 | 161.8 | 0.38 ms | 7.10 ms | 9.55 ms | 8.25 ms |
+| 32K | 160.7 | 161.4 | 0.38 ms | 7.10 ms | 9.63 ms | 8.25 ms |
+| 64K | 157.6 | 160.9 | 0.39 ms | 7.13 ms | 9.81 ms | 8.28 ms |
+| 128K | 153.2 | 159.2 | 0.39 ms | 7.19 ms | 10.16 ms | 8.37 ms |
+| 256K | 145.0 | 156.1 | 0.41 ms | 7.32 ms | 10.78 ms | 8.54 ms |
+| 320K | 141.6 | 154.6 | 0.41 ms | 7.38 ms | 11.07 ms | 8.61 ms |
 
-Raw throughput declines `13.8%` over the 80-fold context increase (`164.2 → 141.5 tok/s`), remaining **+13.3% faster at 320K** than the prior `2ccdff6` baseline (`124.9 tok/s`). Thirty layers retain fixed-size DeltaNet state. Above 2K tokens, the ten full-attention layers use QSA to select the top 512 compressed blocks.
+Draft and verification times are for the optimized build. The combined step adds three draft calls and one verification batch using unrounded timings. The [raw data](gfx1201-shortlist.json) also includes projections at 70%, 80% and 100% conditional draft acceptance.
 
 ### 2.2 HTTP prompt processing
 
-The [prefix-cache benchmark](../scripts/bench_prefix_cache.py) uses `POST /v1/completions` against a fresh server with the 320K window and vision enabled (after the `1.84 s` background Engram preload completes). It warms the engine once, then sends seven synthetic technical reports. Each pair consists of one uncached prompt and a follow-up with one additional token. The results use server timings and exclude network latency. Cold prefill throughput divides the prompt token count by time to first token (TTFT).
+The [prefix-cache benchmark](../scripts/bench_prefix_cache.py) ran once per build on a fresh server with vision enabled and 320K allocated. After a warm-up request it sent seven uncached prompts, each followed by a fully cached prefix plus one token. The server reported time to first token (TTFT), excluding network latency. Cold prefill divides the number of prompt tokens by cold TTFT.
 
-| Prompt tokens | Cold prefill | Cold TTFT | Cached TTFT | Cold / cached | Cold decode |
+| Tokens | Baseline cold | Optimized cold | Baseline cached | Optimized cached | Optimized cold prefill |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 504 | 5,203.5 tok/s | 96.86 ms | 10.83 ms | 8.9× | 250.3 tok/s |
-| 1,036 | 4,650.2 tok/s | 222.79 ms | 10.83 ms | 20.6× | 239.4 tok/s |
-| 2,104 | 4,742.4 tok/s | 443.65 ms | 10.79 ms | 41.1× | 238.8 tok/s |
-| 4,282 | 4,082.9 tok/s | 1,048.76 ms | 10.72 ms | 97.9× | 249.8 tok/s |
-| 8,281 | 4,035.5 tok/s | 2,052.03 ms | 10.66 ms | 192.4× | 258.0 tok/s |
-| 16,737 | 4,051.1 tok/s | 4,131.44 ms | 10.09 ms | 409.6× | 213.5 tok/s |
-| 33,738 | 4,049.8 tok/s | 8,330.70 ms | 8.61 ms | 967.4× | 228.5 tok/s |
+| 504 | 99.87 ms | 94.52 ms | 10.83 ms | 10.85 ms | 5,332.3 tok/s |
+| 1,036 | 222.52 ms | 213.32 ms | 10.85 ms | 10.73 ms | 4,856.6 tok/s |
+| 2,104 | 443.70 ms | 416.02 ms | 10.78 ms | 10.80 ms | 5,057.5 tok/s |
+| 4,282 | 1,049.36 ms | 970.00 ms | 10.80 ms | 10.80 ms | 4,414.4 tok/s |
+| 8,281 | 2,052.69 ms | 1,890.36 ms | 10.56 ms | 10.87 ms | 4,380.7 tok/s |
+| 16,737 | 4,129.39 ms | 3,812.89 ms | 10.03 ms | 10.03 ms | 4,389.6 tok/s |
+| 33,738 | 8,319.91 ms | 7,666.02 ms | 8.73 ms | 8.76 ms | 4,401.0 tok/s |
 
-All seven follow-ups hit Tier 1 snapshots, reusing **66,682** prompt tokens. The server reported an average restore time of **0.034 ms** and **100.0%** Engram RAM hits (`1,114,944 / 1,114,944` lookups, `0` NVMe reads) across the sweep. Sampling used temperature `0.7`, top-p `0.8`, top-k `20`, and presence penalty `1.5`, with a 96-token output limit.
+The optimized build restored all seven prefixes from Tier 1 snapshots, averaging 0.036 ms per restore. Both builds recorded 100% Engram RAM hits. Sampling used temperature 0.7, top-p 0.8, top-k 20, presence penalty 1.5 and a 96-token output limit.
+
+A separate greedy retrieval check placed a phrase and number among 1,200 station reports. Both builds returned the exact pair from the 38,205-token prompt. Time to first token fell from 9.53 to 8.76 seconds in that single comparison.
 
 ## 3. Live workloads and speculative decoding
 
-![Live workload throughput, fixed-depth projections and measured step times](03_speed_workloads_and_speculative.png)
+![Live workload throughput, fixed-depth projections and latency comparisons at 320K](03_speed_workloads_and_speculative.png)
 
 ### 3.1 Five-task evaluation
 
@@ -83,18 +86,16 @@ Each cell gives median decode throughput and median draft acceptance over three 
 
 | Task | Qwen4 v3 greedy | Qwen4 v3 sampled | Cyber-Frost v2 greedy | Cyber-Frost v2 sampled |
 | :--- | ---: | ---: | ---: | ---: |
-| Factual QA | 226.7 tok/s (60.0%) | 249.9 tok/s (71.4%) | 238.4 tok/s (69.2%) | 234.9 tok/s (69.2%) |
-| Multi-step math | 313.3 tok/s (84.5%) | 290.9 tok/s (79.7%) | 329.6 tok/s (90.3%) | 328.1 tok/s (93.8%) |
-| Python code | 290.8 tok/s (76.3%) | 289.0 tok/s (77.9%) | 279.7 tok/s (71.4%) | 278.6 tok/s (72.5%) |
-| XML tool call | 327.5 tok/s (96.7%) | 322.4 tok/s (96.7%) | 353.4 tok/s (100.0%) | 348.2 tok/s (100.0%) |
-| Algebra (low effort) | 333.4 tok/s (89.7%) | 341.3 tok/s (94.1%) | 343.2 tok/s (92.0%) | 333.7 tok/s (91.4%) |
-| **Overall** | **307.2 tok/s (82.5%)** | **306.1 tok/s (84.2%)** | **309.0 tok/s (82.1%)** | **305.6 tok/s (83.0%)** |
-
-Run-to-run spread was tight across all four modes: Qwen4 v3 `307.0–307.3` greedy and `306.0–308.3` sampled; Cyber-Frost v2 `308.9–309.1` greedy and `305.2–305.9` sampled.
+| Factual QA | 251.9 tok/s (60.0%) | 282.1 tok/s (71.4%) | 268.9 tok/s (69.2%) | 265.2 tok/s (69.2%) |
+| Multi-step math | 352.4 tok/s (84.5%) | 327.6 tok/s (79.7%) | 371.1 tok/s (90.3%) | 369.7 tok/s (93.8%) |
+| Python code | 324.1 tok/s (76.3%) | 324.0 tok/s (77.9%) | 313.3 tok/s (71.4%) | 312.8 tok/s (72.5%) |
+| XML tool call | 369.1 tok/s (96.7%) | 364.3 tok/s (96.7%) | 397.9 tok/s (100.0%) | 392.5 tok/s (100.0%) |
+| Algebra (low effort) | 373.2 tok/s (89.7%) | 384.1 tok/s (94.1%) | 384.8 tok/s (92.0%) | 376.4 tok/s (91.4%) |
+| **Overall** | **343.6 tok/s (82.5%)** | **344.1 tok/s (84.2%)** | **346.6 tok/s (82.1%)** | **344.0 tok/s (83.0%)** |
 
 ### 3.2 Step cost at 320K
 
-At position `327,675`, raw decode took **7.07 ms** and a four-row verification batch took **8.42 ms** (`1.19×` raw decode). The benchmark estimates **11.08 ms** for three drafts (`0.89 ms` each) plus verification. At a constant conditional acceptance rate $a$, expected tokens per step are $1+a+a^2+a^3$. The live engine adapts draft depth dynamically and keeps verified prefix tokens on partial rejection.
+At position 327,675, single-token decode took **6.47 ms** and four-token verification took **7.38 ms**. One draft fell from 0.89 to 0.41 ms. Three drafts plus verification fell from **11.07 to 8.61 ms** (22.2%). At constant conditional acceptance $a$, a fixed three-token draft yields $1+a+a^2+a^3$ expected tokens per step. The live engine adapts draft depth and keeps verified prefix tokens after partial rejection.
 
 ## 4. Memory and verification
 
@@ -106,31 +107,43 @@ The ten main attention layers and the MTP layer each store two KV heads with 256
 
 | Context | Measured used | Measured free | Projected with FP16 KV |
 | ---: | ---: | ---: | ---: |
-| 4,096 | 12.18 GiB | 3.74 GiB | 12.24 GiB |
-| 16,384 | 12.29 GiB | 3.63 GiB | 12.54 GiB |
-| 32,768 | 12.38 GiB | 3.54 GiB | 12.87 GiB |
-| 65,536 | 12.58 GiB | 3.34 GiB | 13.57 GiB |
-| 131,072 | 12.99 GiB | 2.93 GiB | 14.97 GiB |
-| 262,144 | 13.80 GiB | 2.12 GiB | 17.75 GiB |
-| 327,680 | 14.21 GiB | 1.71 GiB | 19.15 GiB |
+| 4,096 | 12.25 GiB | 3.67 GiB | 12.31 GiB |
+| 16,384 | 12.36 GiB | 3.56 GiB | 12.61 GiB |
+| 32,768 | 12.45 GiB | 3.47 GiB | 12.94 GiB |
+| 65,536 | 12.65 GiB | 3.27 GiB | 13.64 GiB |
+| 131,072 | 13.06 GiB | 2.86 GiB | 15.04 GiB |
+| 262,144 | 13.87 GiB | 2.05 GiB | 17.82 GiB |
+| 327,680 | 14.28 GiB | 1.64 GiB | 19.22 GiB |
 
-### 4.2 Vision-enabled server & host RAM footprint
+### 4.2 Vision-enabled server
 
-After the 15-request HTTP sweep, `/health` reported **1.49 GiB free out of 15.92 GiB** (`14.43 GiB` used — `0.44 GiB` more headroom than the prior `2ccdff6` v1 release). The allocated 320K window accounts for `1.93 GiB` of INT4 KV and `0.12 GiB` of QSA index storage; weights, scratch buffers, and runtime allocations account for the remaining `12.38 GiB`.
+After the 15-request sweep, `/health` reported **1.42 GiB free out of 15.92 GiB**. The baseline had 1.49 GiB free. Of 14.50 GiB in use, INT4 KV accounts for 1.93 GiB and the QSA index for 0.12 GiB. The remaining 12.45 GiB includes the 60.6 MiB draft index, weights, scratch space and runtime allocations. The 9.83 GiB Engram table and 0.83 GiB pinned BF16 vision tower reside in host RAM.
 
-On the host side, releasing uploaded GPU shard pages (`MADV_DONTNEED` + `POSIX_FADV_DONTNEED`) before preloading the `9.83 GiB` trellis Engram table via `O_DIRECT` keeps steady-state server RSS at **14.33 GiB** while holding all `160,003,584` Engram rows plus the `0.83 GiB` pinned BF16 vision tower (`58.52 MiB` transient streaming VRAM) in RAM with zero OS page-cache duplication.
+### 4.3 Verification
 
-### 4.3 Verification for `300fae4`
+All ten C++ test and benchmark programs completed successfully, including real checkpoint parity for both models. Shared-GPU contention checks also passed.
 
-All ten C++ test/benchmark binaries passed (`test_exl3_parity` verified on both `Qwen4-35B-A3B-EXL3-v3-16GB` and `Cyber-Frost-35B-EXL3-v2-16GB`):
+- Draft tests checked exact EXL3 logits on retained blocks, masked sampling, probability normalization and graph replay.
+- QSA tests verified ties, partial vectors and wide cutoff buckets. Sparse prefill on shuffled pages matched sequential decode within 0.000350 relative L2 error.
+- Stochastic verification measured a maximum total variation distance of 0.0116. INT8 hyper-connection checks covered both prefill tile sizes and partial tiles.
+- GPU trellis Engram decoding matched the reference bit for bit. Layer-streamed vision matched the whole-tower output at 256 × 256 and 1024 × 768.
 
-- EXL3 `mul1` and `mcg` (`2 / 2.5 / 3 / 4 / 5 / 6 / 8 bpw`) GEMV and WMMA kernels matched reference dequantization with zero mismatches on both active checkpoints.
-- Native RDNA 4 GPU trellis Engram decoding (`engram_decode_mul1_k4_fp16`) matched reference bit for bit (`max_abs=0.000000`, `rel_l2=0.000000`).
-- Load-time INT8 Hyper-Connections (`HC_INT8_DOWN`, `HC_INT8_UP_FUSED`, `HC_INT8_UP_WMMA`) and all 24 partial speculative commit rejection states passed parity checks.
-- Stochastic verification measured maximum total variation distance `0.0116`; QSA Top-512 selection measured maximum relative L2 error `2.652e-04`.
-- Layer-streamed Vision matched whole-tower output bit for bit (`max_abs=0.000000`, `cos=1.0000000`) at `256 × 256` and `1024 × 768` (`58.52 MiB` vs `851.77 MiB`).
+### Historical comparison with EXL3 v1
 
----
+The [archived measurements](inference.json) compare engine `300fae4` running `Qwen4-35B-A3B-EXL3-v3-16GB` (`2.5 bpw` `mul1`, INT8 Hyper-Connections, and 100% RAM-resident GPU-decoded trellis Engram) against the previously published `2ccdff6` release running `Qwen4-35B-A3B-EXL3-16GB` (`2.67 bpw` `mcg` + `38.15 GiB` NVMe BF16 `engram.bin`) on the same RX 9070 XT with the default 327,680-token context allocation. Live decode figures are medians of three separate processes with prefix reuse disabled. Decode throughput excludes prefill and the first generated token of each prompt.
+
+| Metric | Prior (`2ccdff6`, EXL3 v1) | Later release (`300fae4`, EXL3 v3) | Change |
+| --- | ---: | ---: | ---: |
+| Greedy decode | 267.5 tok/s | **307.2 tok/s** | **+14.8%** |
+| Sampled decode | 261.2 tok/s | **306.1 tok/s** | **+17.2%** |
+| Greedy draft acceptance | 83.4% | 82.5% | −0.9 points |
+| Sampled draft acceptance | 81.3% | **84.2%** | **+2.9 points** |
+| Time to first token, 47-token algebra prompt, greedy | 52.8 ms | **38.5 ms** | **−27.1%** |
+| Raw single-token decode (4K / 320K) | 138.5 / 124.9 tok/s | **164.2 / 141.5 tok/s** | **+18.6% / +13.3%** |
+| Free VRAM at 320K (Vision ON, post-HTTP sweep) | 1.05 GiB | **1.49 GiB** | **+0.44 GiB** |
+| Checkpoint disk footprint (incl. Engram/MTP/Vision) | ~52 GiB (with 38.15 GiB `engram.bin`) | **23.56 GiB** (`9.83 GiB` trellis Engram) | **−55%** |
+
+Across the three runs, `Qwen4-35B-A3B-EXL3-v3-16GB` ranged from `307.0` to `307.3 tok/s` greedy and `306.0` to `308.3 tok/s` sampled, with `100.0%` Engram RAM hits and `0` NVMe reads in every run. `Cyber-Frost-35B-EXL3-v2-16GB` (with the lossless `4 bpw` `mul1` Qwen4-v3 MTP override replacing its 1-step fine-tuned draft head) reached **309.0 tok/s** greedy (`308.9–309.1`) and **305.6 tok/s** sampled (`305.2–305.9`).
 
 ## 5. Frontier Quality Benchmarks & Test-Time Compute Scaling (Historical v1 Suite)
 
@@ -203,36 +216,37 @@ Upstream full-vocabulary teacher-forced evaluations against exact `Qwen/Qwen4-35
 
 ## Reproducing measurements and charts
 
-Set `MODEL_DIR` to the local checkpoint directory (`Qwen4-35B-A3B-EXL3-v3-16GB`). For one-shot CLI `--benchmark` and `--eval` commands, `QWEN4_ENGRAM_RAM=sync` waits for the `~1.8 s` `O_DIRECT` trellis Engram preload to complete before timing so results reflect steady-state server speed without background DMA contention. Repeat the live evaluation with `Cyber-Frost-35B-EXL3-v2-16GB` for its comparison columns.
+Set `MODEL_DIR` to the local `Qwen4-35B-A3B-EXL3-v3-16GB` directory. Repeat the live evaluation with `Cyber-Frost-35B-EXL3-v2-16GB`. The synchronous preload finishes before timing begins. Run the same commands at `4b94a5a` for the baseline.
 
 ```bash
+export QWEN4_ENGRAM_RAM=sync
 for ctx in 4096 16384 32768 65536 131072 262144 327680; do
-    QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir "$MODEL_DIR" --no-vision --benchmark --ctx "$ctx"
+    ./build/qwen4_server --load-weights --model-dir "$MODEL_DIR" --no-vision --benchmark --ctx "$ctx"
 done
 
 for run in 1 2 3; do
-    QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir "$MODEL_DIR" --no-vision --eval --ctx 327680 --greedy
-    QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir "$MODEL_DIR" --no-vision --eval --ctx 327680
+    ./build/qwen4_server --load-weights --model-dir "$MODEL_DIR" --no-vision --eval --ctx 327680 --greedy
+    ./build/qwen4_server --load-weights --model-dir "$MODEL_DIR" --no-vision --eval --ctx 327680
 done
 
-# Start a fresh server for the cache sweep (default async preload finishes in ~1.8 s).
+# Start a fresh server for the cache sweep.
 ./build/qwen4_server --load-weights --model-dir "$MODEL_DIR" --ctx 327680 --host 127.0.0.1 --port 8080
 ```
 
-In another terminal (after waiting ~3 s for the background Engram preload to finish), run the cache sweep and read the server's final memory counters:
+Once the server is ready, run the cache sweep and read the final memory counters in a second terminal.
 
 ```bash
 python3 scripts/bench_prefix_cache.py --port 8080
 curl -fsS http://127.0.0.1:8080/health
 ```
 
-The plotting command reads `benchmarks/inference.json` and runs independently of the server:
+The [plotting script](../scripts/plot_benchmarks.py) reads [the current benchmark data](gfx1201-shortlist.json) and renders six 2400 × 1350 PNGs without a running server. The quality and fidelity figures retain their original sources.
 
 ```bash
 uv run --with matplotlib --with pillow python3 scripts/plot_benchmarks.py
 ```
 
-The historical quality suites have separate runners for a server with the relevant evaluation datasets available:
+The historical quality suites have separate runners and require the corresponding datasets.
 
 ```bash
 python3 scripts/eval_thinking_efforts.py --host 127.0.0.1 --port 8080 --efforts off,low,high,xhigh

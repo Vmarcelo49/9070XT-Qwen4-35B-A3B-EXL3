@@ -125,6 +125,7 @@ void Qwen4DecodeEngine::free_all() {
     prefix_cache_.reset();
     page_table_is_identity_ = true;
 
+    mtp_shortlist_ = {};
     has_mtp_layer_ = false;
     has_mtp_hc_mixer_ = false;
     has_mtp_fc_ = false;
@@ -1618,6 +1619,28 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     if (prepared.valid()) prepared.get();
     if (prefetch.joinable()) prefetch.join();
 
+    if (cfg_.enable_mtp_shortlist && has_mtp_layer_ && has_mtp_fc_ && MtpShortlist::supports(lm_head_)) {
+        const char* env = std::getenv("QWEN4_MTP_SHORTLIST");
+        const int blocks = env ? std::atoi(env) : 128;
+        size_t avail = 0, total = 0;
+        HIP_CHECK(hipMemGetInfo(&avail, &total));
+        const size_t words = static_cast<size_t>(MtpShortlist::kWords) * lm_head_.N;
+        // Reuse the two idle prefill buffers at load time. Keep headroom for
+        // vision streaming, graphs and request-time scratch on small GPUs.
+        if (blocks > 0 && blocks < lm_head_.N / 128 &&
+            MtpShortlist::kBuildRows * lm_head_.N <= MoePrefillScratch::kMaxAssign * D &&
+            avail > words * sizeof(uint32_t) + (512u << 20)) {
+            mtp_shortlist_.blocks = blocks;
+            mtp_shortlist_.signs = gpu_alloc<uint32_t>(words);
+            mtp_shortlist_.scratch = gpu_alloc<MtpShortlist::Scratch>(1);
+            mtp_shortlist_.build(lm_head_, moe_prefill_scratch_.sorted_buf_a,
+                                 moe_prefill_scratch_.sorted_buf_b, compute_stream_);
+            HIP_CHECK(hipStreamSynchronize(compute_stream_));
+            std::printf("[MTP] Draft shortlist: %d of %d blocks (%.1f MiB)\n",
+                        blocks, lm_head_.N / 128, words * sizeof(uint32_t) / 1048576.0);
+        }
+    }
+
     // Release uploaded language/vision shard pages (~14.6 GiB) BEFORE mounting Engram
     // so full-table RAM Engram never overlaps with dead language shard mappings!
     if (h_mapped_embed_bf16_ != nullptr) {
@@ -2189,6 +2212,20 @@ void Qwen4DecodeEngine::mtp_sync_after_main(
     }
 }
 
+void Qwen4DecodeEngine::project_mtp_head(int32_t* greedy_token, hipStream_t stream) {
+    if (mtp_shortlist_.signs) {
+        mtp_shortlist_.project(lm_head_, d_x_norm_, d_logits_, stream);
+        if (greedy_token) {
+            argmax_fp16(d_logits_, cfg_.vocab_size, greedy_token, d_argmax_vals_, d_argmax_ids_, stream);
+        }
+    } else if (greedy_token) {
+        exl3_gemv_argmax_forward(lm_head_, d_x_norm_, nullptr, d_x_rot_,
+                                 d_argmax_vals_, d_argmax_ids_, greedy_token, 1, stream);
+    } else {
+        exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, 1, stream);
+    }
+}
+
 void Qwen4DecodeEngine::run_mtp_draft_devpos(
     const __half* d_hid_src, int cand_offset,
     SpecDraftDist* d_out_draft, int32_t* d_out_tok, hipStream_t stream,
@@ -2200,11 +2237,8 @@ void Qwen4DecodeEngine::run_mtp_draft_devpos(
                     d_mtp_k_pages_, d_mtp_v_pages_,
                     d_mtp_idx_k_cache_, d_mtp_idx_k_tail_, stream, /*use_devpos=*/true);
     run_final_hc_mixer(mixer, 1, stream);
-    if (greedy_only) {
-        exl3_gemv_argmax_forward(lm_head_, d_x_norm_, nullptr, d_x_rot_,
-                                 d_argmax_vals_, d_argmax_ids_, d_out_tok, 1, stream);
-    } else {
-        exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, 1, stream);
+    project_mtp_head(greedy_only ? d_out_tok : nullptr, stream);
+    if (!greedy_only) {
         sample_and_export_draft_dist_fp16(
             d_logits_, d_seen_mask_, cfg_.vocab_size,
             d_samp_meta_, cand_offset, d_out_draft, d_out_tok, stream,
@@ -3663,8 +3697,7 @@ void Qwen4DecodeEngine::run_mtp_draft_1(int pos, hipStream_t stream) {
     run_layer_batch(mtp, -1, pos, 1, nullptr, nullptr, d_mtp_k_pages_, d_mtp_v_pages_,
                     d_mtp_idx_k_cache_, d_mtp_idx_k_tail_, stream, /*use_devpos=*/false);
     run_final_hc_mixer(mixer, 1, stream);
-    exl3_gemv_argmax_forward(lm_head_, d_x_norm_, nullptr, d_x_rot_,
-                             d_argmax_vals_, d_argmax_ids_, h_pinned_out_tok_, 1, stream);
+    project_mtp_head(h_pinned_out_tok_, stream);
 }
 
 MtpBenchmarkResult Qwen4DecodeEngine::benchmark_mtp_decode(

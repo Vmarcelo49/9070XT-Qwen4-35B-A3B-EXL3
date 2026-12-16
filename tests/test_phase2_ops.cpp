@@ -1357,7 +1357,7 @@ bool test_hc_int8_parity() {
         return std::sqrt(se / std::max(sr, 1e-12));
     };
 
-    // 1. Test dense_gemv_u8 across M=1 (sk4), M=4 (sk4), M=64 (WMMA) on HC down [256, 8192]
+    // Include partial final tiles in both Wave32 HC down projection shapes.
     {
         constexpr int K = 8192, N = 256;
         std::vector<uint16_t> h_w(static_cast<size_t>(N) * K);
@@ -1372,7 +1372,7 @@ bool test_hc_int8_parity() {
         HIP_CHECK(hipMemcpy(d_w, h_w.data(), h_w.size() * 2, hipMemcpyHostToDevice));
         quantize_fp16_to_u8_per_row(d_w, d_q, d_sc, N, K);
 
-        for (int M : {1, 4, 64}) {
+        for (int M : {1, 4, 47, 64, 257, 512}) {
             std::vector<uint16_t> h_x(static_cast<size_t>(M) * K);
             for (auto& v : h_x) v = f32_to_fp16_bits(dist(rng));
             __half *d_x = nullptr, *d_y_fp16 = nullptr, *d_y_u8 = nullptr;

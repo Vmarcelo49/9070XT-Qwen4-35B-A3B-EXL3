@@ -17,6 +17,11 @@ struct Exl3LinearGpu {
     Exl3Codebook codebook = Exl3Codebook::Mcg;
 };
 
+// M=1, K=2048, mul1 6-bpw. Only the specified 128-column blocks are written.
+void exl3_gemv_selected_blocks(
+    const Exl3LinearGpu& w, const __half* d_x, __half* d_logits,
+    const int32_t* d_selected, int count, hipStream_t stream);
+
 // Reconstruct full [K, N] FP16 weight matrix from EXL3 trellis (for parity testing).
 void exl3_reconstruct_mcg(
     const uint16_t* d_trellis,

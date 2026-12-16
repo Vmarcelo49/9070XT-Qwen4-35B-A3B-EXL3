@@ -394,7 +394,7 @@ __device__ __forceinline__ void fma_tile_global(
 //    - SGPR wave-uniform trellis base pointer + software-pipelined prefetching.
 // ============================================================================
 template <int BITS, int CB, int M_BATCH, int K_WARPS, bool STAGE_X_LDS, bool FUSE_IN_WHT, bool FUSE_OUT_WHT,
-          bool PERSISTENT = false, bool FUSE_ARGMAX = false>
+          bool PERSISTENT = false, bool FUSE_ARGMAX = false, bool INDEXED = false>
 __global__ __launch_bounds__(256 * K_WARPS)
 void exl3_gemv_single_split_kernel(
     const uint16_t* __restrict__ trellis,
@@ -405,7 +405,8 @@ void exl3_gemv_single_split_kernel(
     int K,
     int N,
     float* __restrict__ block_vals = nullptr,
-    int32_t* __restrict__ block_ids = nullptr)
+    int32_t* __restrict__ block_ids = nullptr,
+    const int32_t* __restrict__ selected = nullptr)
 {
     extern __shared__ uint32_t smem[];
 
@@ -419,7 +420,7 @@ void exl3_gemv_single_split_kernel(
 
     const int tiles_k  = K >> 4;
     const int tiles_n  = N >> 4;
-    const int n_blocks = N >> 7;
+    const int n_blocks = INDEXED ? static_cast<int>(gridDim.x) : (N >> 7);
 
     if constexpr (STAGE_X_LDS) {
         stage_x_to_lds<M_BATCH, kNumWarps, FUSE_IN_WHT>(
@@ -452,7 +453,7 @@ void exl3_gemv_single_split_kernel(
     const int blk_step = PERSISTENT ? static_cast<int>(gridDim.x) : n_blocks;
     int iter = 0;
     for (int blk = static_cast<int>(blockIdx.x); blk < n_blocks; blk += blk_step, ++iter) {
-        const int nb_base = blk << 3;
+        const int nb_base = (INDEXED ? selected[blk] : blk) << 3;
         const int nb      = nb_base + n_warp;
 
         float acc_lo[M_BATCH];
@@ -1439,6 +1440,23 @@ void dispatch_reconstruct_bpw(
 }
 
 }  // namespace
+
+void exl3_gemv_selected_blocks(
+    const Exl3LinearGpu& w, const __half* d_x, __half* d_logits,
+    const int32_t* d_selected, int count, hipStream_t stream)
+{
+    if (w.K != 2048 || (w.N & 127) || w.bpw != 6 || w.codebook != Exl3Codebook::Mul1 ||
+        count <= 0 || count > w.N / 128) {
+        throw std::invalid_argument("Unsupported indexed EXL3 projection");
+    }
+    // Keep the full head's two K partitions and trellis stride. Each WG writes
+    // the 128 original token IDs of one complete output Hadamard block.
+    constexpr size_t smem = 2048 * sizeof(__half) + 2 * 2 * 128 * sizeof(float);
+    exl3_gemv_single_split_kernel<6, 1, 1, 2, true, true, true, true, false, true>
+        <<<count, 512, smem, stream>>>(
+            w.trellis, d_x, w.suh, d_logits, w.svh, w.K, w.N, nullptr, nullptr, d_selected);
+    HIP_CHECK(hipGetLastError());
+}
 
 void exl3_reconstruct_mcg(
     const uint16_t* d_trellis,

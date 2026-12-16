@@ -1,4 +1,5 @@
 #include "kernels/hyper_conn.hpp"
+#include "kernels/wave_wmma.cuh"
 #include "kernels/qsa_attention.hpp"
 #include "kernels/sampling.hpp"
 #include "core/hip_utils.hpp"
@@ -1799,8 +1800,26 @@ void dense_gemv_u8_general_m_kernel(
     }
 }
 
-// Double-Buffered Native RDNA 4 (gfx1201) 4-Wave32 64x64x16 INT8-weight WMMA kernel:
-// computes Y[M, N] = (X[M, K] @ (Q[N, K] - 128)^T) * scales[N] with 2x lower weight bandwidth!
+// Narrow HC down projection, with one or two 16-column tiles per wave.
+template <int N_TILES>
+__global__ __launch_bounds__(32)
+void hc_down_wmma_u8_kernel(
+    const __half* __restrict__ x,
+    const uint8_t* __restrict__ q,
+    const float* __restrict__ scales,
+    __half* __restrict__ y,
+    int M)
+{
+    wave_wmma_project<8192, N_TILES>(x, M,
+        [&](int n, int k) {
+            return unpack_u8x8_to_uint4(*reinterpret_cast<const uint2*>(q + n * 8192 + k));
+        },
+        [&](int m, int n, float value) {
+            y[m * 256 + n] = __float2half_rn(value * scales[n]);
+        });
+}
+
+// General 64x64x16 projection using four waves and double-buffered INT8 weights.
 __global__ __launch_bounds__(128)
 void dense_gemm_wmma_u8_kernel(
     const __half* __restrict__ x,      // [M, K]
@@ -2881,8 +2900,17 @@ void dense_gemv_u8(
     } else if (M >= 16 && (K & 15) == 0 && (N & 15) == 0 &&
                (reinterpret_cast<uintptr_t>(d_x) & 15) == 0 &&
                (reinterpret_cast<uintptr_t>(d_q) & 7) == 0) {
-        dim3 wmma_grid((N + 63) / 64, (M + 63) / 64);
-        dense_gemm_wmma_u8_kernel<<<wmma_grid, dim3(128), 0, stream>>>(d_x, d_q, d_scales, d_y, M, K, N);
+        if (K == 8192 && N == 256) {
+            const int rows = (M + 15) / 16;
+            if (M <= 256) {
+                hc_down_wmma_u8_kernel<1><<<dim3(16, rows), 32, 0, stream>>>(d_x, d_q, d_scales, d_y, M);
+            } else {
+                hc_down_wmma_u8_kernel<2><<<dim3(8, rows), 32, 0, stream>>>(d_x, d_q, d_scales, d_y, M);
+            }
+        } else {
+            dim3 wmma_grid((N + 63) / 64, (M + 63) / 64);
+            dense_gemm_wmma_u8_kernel<<<wmma_grid, dim3(128), 0, stream>>>(d_x, d_q, d_scales, d_y, M, K, N);
+        }
     } else {
         dense_gemv_u8_general_m_kernel<<<dim3((N + 7) / 8, (M + 3) / 4), block, 0, stream>>>(
             d_x, d_q, d_scales, d_y, M, K, N);

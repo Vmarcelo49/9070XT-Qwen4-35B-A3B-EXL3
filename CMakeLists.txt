@@ -13,6 +13,7 @@ endif()
 
 find_package(hip REQUIRED PATHS /opt/rocm)
 find_package(rocblas REQUIRED PATHS /opt/rocm)
+find_package(rocprim REQUIRED PATHS /opt/rocm)
 set(CMAKE_BUILD_RPATH "/opt/rocm/lib")
 
 add_library(qwen4_engine STATIC
@@ -34,6 +35,7 @@ add_library(qwen4_engine STATIC
     src/kernels/exl3_wmma.hip
     src/kernels/hyper_conn.hip
     src/kernels/moe_grouped.hip
+    src/kernels/mtp_shortlist.hip
     src/kernels/deltanet.hip
     src/kernels/qsa_attention.hip
     src/kernels/sampling.hip
@@ -60,6 +62,7 @@ target_link_libraries(qwen4_engine PUBLIC
     z
     webpdecoder
 )
+target_link_libraries(qwen4_engine PRIVATE roc::rocprim)
 
 # Phase 1 Parity Test
 add_executable(test_exl3_parity tests/test_exl3_parity.cpp)

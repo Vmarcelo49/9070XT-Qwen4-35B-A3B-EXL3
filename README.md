@@ -2,24 +2,24 @@
 
 A standalone **C++20 + HIP** LLM inference engine and multi-protocol HTTP server engineered to run **35B-A3B EXL3 models** ([`Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-16GB`](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-16GB) and [`Mia-AiLab/Cyber-Frost-35B-EXL3-v2-16GB`](https://huggingface.co/Mia-AiLab/Cyber-Frost-35B-EXL3-v2-16GB)) at **full 327,680 (320K) context + Vision** inside a single **16 GB AMD Radeon RX 9070 XT (`gfx1201`, RDNA 4)** GPU with zero GTT spillover and zero Python overhead in the hot path.
 
-On the RX 9070 XT, [`Qwen4-35B-A3B-EXL3-v3-16GB`](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-16GB) delivers **307.2 tok/s greedy** and **306.1 tok/s sampled** in the five-prompt evaluation (with [`Cyber-Frost-35B-EXL3-v2-16GB`](https://huggingface.co/Mia-AiLab/Cyber-Frost-35B-EXL3-v2-16GB) reaching **309.0 / 305.6 tok/s**). The 47-token algebra prompt reaches its first token in **38.5 ms**, and the entire 160M-row quantized Engram table (`9.83 GiB`) stays 100% RAM-resident with zero runtime NVMe reads. See the [benchmark report](benchmarks/README.md) for settings, context sweeps, and run-to-run variation.
+On the **RX 9070 XT 16 GB**, the five-prompt evaluation reaches **343.6 tok/s greedy** and **344.1 tok/s sampled** on [Qwen4 EXL3 v3](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-16GB). [Cyber-Frost EXL3 v2](https://huggingface.co/Mia-AiLab/Cyber-Frost-35B-EXL3-v2-16GB) reaches **346.6** and **344.0 tok/s**. Both use the default adaptive draft depth with full-vocabulary target verification.
 
-![Qwen4-35B EXL3 Speed & Quality](benchmarks/01_hero_speed_and_quality.png)
-
----
+![Qwen4 and Cyber-Frost decode speed on the RX 9070 XT with historical Qwen4 quality results](benchmarks/01_hero_speed_and_quality.png)
 
 ## Performance on the RX 9070 XT 16 GB
 
-The engine measurements below use commit `300fae4` with [`Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-16GB`](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-16GB) (quantized from [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)) and [`Mia-AiLab/Cyber-Frost-35B-EXL3-v2-16GB`](https://huggingface.co/Mia-AiLab/Cyber-Frost-35B-EXL3-v2-16GB) (quantized from [`Blackfrost-AI/Cyber-Frost-35B`](https://huggingface.co/Blackfrost-AI/Cyber-Frost-35B), with the 4-bpw `mul1` Qwen4-v3 MTP draft head). Decode rates are medians of three runs per checkpoint and sampling mode.
+Each live decode rate is the median of three fresh processes with a 327,680-token window and the Engram table in RAM. The [benchmark report](benchmarks/README.md) includes the task breakdown, settings, run-to-run variation and fixed-position measurements.
 
-| Measurement | Result | Conditions |
-| :--- | ---: | :--- |
-| Qwen4 EXL3 v3 live decode | **307.2 / 306.1 tok/s** | Greedy / sampled, up +14.8% / +17.2% over `2ccdff6` (EXL3 v1) |
-| Cyber-Frost EXL3 v2 live decode | **309.0 / 305.6 tok/s** | Greedy / sampled on the same five tasks (`4 bpw` `mul1` MTP) |
-| Qwen4 cold prefill | **4,036–5,203 tok/s** | 504 to 33,738 tokens using HTTP completions |
-| Cached time to first token | **8.6–10.8 ms** | Up to 967× faster at 33.7K tokens; `100.0%` Engram RAM hits |
-| Raw single-token decode | **164.2 → 141.5 tok/s** | 4K to 320K context, vision disabled |
-| VRAM with vision enabled | **14.43 / 15.92 GiB** | **1.49 GiB free** after the HTTP sweep at 327,680 context (`14.33 GiB` host RSS) |
+| Metric | Baseline `4b94a5a` | Optimized |
+| --- | ---: | ---: |
+| Qwen4 v3 greedy / sampled | 307.7 / 306.1 tok/s | **343.6 / 344.1 tok/s** |
+| Cyber-Frost v2 greedy / sampled | 309.5 / 305.7 tok/s | **346.6 / 344.0 tok/s** |
+| Qwen4 time to first token, 47-token algebra prompt, greedy | 38.5 ms | **31.2 ms** |
+| Qwen4 time to first token, 33,738-token HTTP prompt | 8.32 s | **7.67 s** |
+| Qwen4 single-token decode near 320K | 141.6 tok/s | **154.6 tok/s** |
+| Free VRAM after the 320K HTTP sweep with vision enabled | 1.49 GiB | **1.42 GiB** |
+
+The MTP draft head uses a 60.6 MiB sign index to rank vocabulary blocks, then computes the original EXL3 logits on 128 selected blocks. Sampling uses the draft distribution actually proposed. The target still checks every vocabulary entry. Draft choices and generated text can change, including with a fixed seed. Set `QWEN4_MTP_SHORTLIST=0` to use the full draft head.
 
 Upstream BF16 fidelity for `Qwen4-35B-A3B-EXL3-v3-16GB` (`2.5 bpw`, `12.03 GiB` GPU text weights) measures **0.03576 KL** (`−14.3%` vs EXL3 v2), **94.49% Top-1 agreement**, and **1.9850 vs 1.9880 BF16 PPL** across 128,946 held-out tokens (`Cyber-Frost-35B-EXL3-v2-16GB`: **0.0320 KL**, **94.14% Top-1**). The historical v1 competition suite recorded 90.0% on AIME 2025, 86.0% on GPQA Diamond, and 63.3% on LiveCodeBench v6 at `xhigh`.
 
@@ -48,7 +48,7 @@ See [DESIGN.md](DESIGN.md) for the full architectural deep dive.
 
 ### Tested Host Environment
 - **GPU:** AMD Radeon RX 9070 XT (`gfx1201`, 16 GiB GDDR6, 640 GB/s)
-- **Software:** **ROCm 10.1.0 (`HIP 7.16.26385`)**, AMD Clang 24, CMake `>= 3.21`, Ninja
+- **Software:** **ROCm 10.1.0 (`HIP 7.16.26385`)**, rocPRIM headers, AMD Clang 24, CMake `>= 3.21`, Ninja
 - **System Libraries:** `zlib` (`-lz`), `libwebpdecoder` (`-lwebpdecoder`)
 
 ### Build Commands
@@ -118,6 +118,7 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `QWEN4_ENGRAM_FORMAT` | `auto` | Engram table loader selection: `auto` (prefers `ngram_embedding.safetensors`), `trellis`, or `bf16` |
 | `QWEN4_ENGRAM_RAM` | `auto` | Trellis Engram residency: `auto` (async `O_DIRECT` RAM preload when host RAM fits, else S3-FIFO), `async`, `sync` (block until loaded), or `s3fifo` |
 | `QWEN4_MTP_TARGET_K` | `auto` | Speculative draft depth: `auto` (adaptive EMA `1..3`) or fixed `1`, `2`, `3` |
+| `QWEN4_MTP_SHORTLIST` | `128` | Number of 128-token blocks to rescore per draft. Set to `0` for full-vocabulary drafts. The index is skipped with `--no-speculative`, unsupported heads or insufficient VRAM. |
 | `QWEN4_MTP_CASE1_RECOVERY` | `1` | Keep accepted rows after a rejection (`1`, about 4.4 MiB extra VRAM) or roll back and replay them (`0`) |
 | `QWEN4_MTP_ROPE_SHIFT` | `0` | Optional integer RoPE position offset for MTP layer |
 
@@ -143,15 +144,16 @@ Ten C++ test/benchmark binaries are built alongside `qwen4_server`:
 
 ```bash
 # Core kernel, EXL3 mul1/mcg, INT8 HC, GPU trellis Engram, WMMA, MTP, and QSA parity suites
-./build/test_exl3_parity /path/to/Qwen4-35B-A3B-EXL3-v3-16GB
+./build/test_exl3_parity --model-dir /path/to/Qwen4-35B-A3B-EXL3-v3-16GB
 ./build/test_phase2_ops
 ./build/test_phase3_engine
 ./build/test_phase4_wmma_mtp
 ./build/bench_gfx1201
 
 # Tokenizer, prefix cache, API compatibility, and multimodal Vision suites
-./build/test_tokenizer_and_loader /path/to/Qwen4-35B-A3B-EXL3-v3-16GB/tokenizer.json /path/to/Qwen4-35B-A3B-EXL3-v3-16GB
+./build/test_tokenizer_and_loader --tokenizer /path/to/Qwen4-35B-A3B-EXL3-v3-16GB/tokenizer.json
 ./build/test_api_core_components
+# test_api_cache_perf reads the checkpoint tokenizer at build/tokenizer.json
 ./build/test_api_cache_perf
 ./build/test_api_compatibility
 ./build/test_vision_multimodal --model-dir /path/to/Qwen4-35B-A3B-EXL3-v3-16GB
@@ -173,7 +175,7 @@ Python evaluation and integration scripts live in [scripts/](scripts/):
 ├── CMakeLists.txt           # C++20 + HIP build configuration (default gfx1201)
 ├── DESIGN.md                # Hardware constraints, memory layout, and kernel design spec
 ├── README.md                # Project overview and quick start
-├── benchmarks/              # Benchmark documentation, inference.json + 6 16:9 PNG charts
+├── benchmarks/              # Benchmark reports, measurements and six PNG charts
 │   └── README.md
 ├── scripts/                 # Evaluation runners, OMP integration suite, and chart generator
 ├── src/

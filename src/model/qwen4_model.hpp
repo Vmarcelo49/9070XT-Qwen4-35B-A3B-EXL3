@@ -9,6 +9,7 @@
 #include "kernels/exl3_wmma.hpp"
 #include "kernels/hyper_conn.hpp"
 #include "kernels/moe_grouped.hpp"
+#include "kernels/mtp_shortlist.hpp"
 #include "kernels/qsa_attention.hpp"
 #include "kernels/sampling.hpp"
 #include "kernels/speculative_state.hpp"
@@ -37,6 +38,7 @@ struct Qwen4ModelConfig {
     DeltaNetConfig deltanet;
     QsaConfig qsa;
     PrefixCacheConfig prefix_cache;
+    bool enable_mtp_shortlist = true;
 };
 
 struct LinearAttnWeightsGpu {
@@ -315,6 +317,7 @@ private:
     void run_segment_2_39(int M, OutputHeadMode head_mode, hipStream_t stream, bool per_tok_qsa = false);
     void run_full_40_devpos(int M, OutputHeadMode head_mode, hipStream_t stream, bool per_tok_qsa = false);
     void run_verify_m4(int pos, hipStream_t stream);
+    void project_mtp_head(int32_t* greedy_token, hipStream_t stream);
     void run_mtp_draft_1(int pos, hipStream_t stream);
     void mtp_combine_streams_fp16(const __half* d_hid_streams, const __half* d_embeds,
                                   __half* d_out_streams, int M, hipStream_t stream);
@@ -409,6 +412,7 @@ private:
     hipEvent_t mtp_copy_done_ev_[2] = {nullptr, nullptr};
     bool mtp_copy_pending_[2] = {false, false};
     Exl3LinearGpu lm_head_{};
+    MtpShortlist mtp_shortlist_{};
     FinalHyperConnMixerGpu final_hc_mixer_{};
 
     // Runtime state & activations (sized for kMaxPrefillM = 512, zero malloc per token)

@@ -206,6 +206,7 @@ int main(int argc, char** argv) {
     BpeTokenizer tokenizer;
     Qwen4ModelConfig cfg;
     cfg.max_seq_len = ctx_len;
+    cfg.enable_mtp_shortlist = srv_cfg.use_speculative_decode;
     cfg.prefix_cache.enabled = srv_cfg.use_prefix_cache;
     cfg.prefix_cache.max_snapshots = prefix_cache_slots;
 

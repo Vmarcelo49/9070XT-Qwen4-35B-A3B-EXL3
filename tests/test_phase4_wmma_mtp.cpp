@@ -1,15 +1,18 @@
 #include "cache/prefix_cache.hpp"
+#include "core/hip_graph.hpp"
 #include "core/hip_utils.hpp"
 #include "kernels/deltanet.hpp"
 #include "kernels/exl3_codebook.cuh"
 #include "kernels/exl3_wmma.hpp"
 #include "kernels/hyper_conn.hpp"
+#include "kernels/mtp_shortlist.hpp"
 #include "kernels/qsa_attention.hpp"
 #include "kernels/sampling.hpp"
 #include "loader/checkpoint_loader.hpp"
 #include "model/mtp_speculative.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <cstdint>
@@ -106,6 +109,115 @@ bool test_wmma_parity_and_tflops() {
 
     HIP_CHECK(hipFree(d_t)); HIP_CHECK(hipFree(d_x)); HIP_CHECK(hipFree(d_y));
     return all_ok;
+}
+
+bool test_mtp_shortlist() {
+    constexpr int K = 2048, B = 257, N = B * 128;  // non-power-of-two block count
+    std::mt19937 rng(230);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    std::vector<uint16_t> trellis((K / 16) * (N / 16) * exl3_tile_u16(6));
+    std::vector<uint16_t> x(K), suh(K, f32_to_fp16_bits(1)), svh(N), ref(N), got(N);
+    for (auto& v : trellis) v = static_cast<uint16_t>(rng());
+    for (auto& v : svh) v = f32_to_fp16_bits(dist(rng));
+
+    std::vector<void*> buffers;
+    auto alloc = [&]<typename T>(size_t n, const void* src = nullptr) {
+        T* ptr = nullptr;
+        HIP_CHECK(hipMalloc(&ptr, n * sizeof(T)));
+        buffers.push_back(ptr);
+        if (src) HIP_CHECK(hipMemcpy(ptr, src, n * sizeof(T), hipMemcpyHostToDevice));
+        return ptr;
+    };
+    const Exl3LinearGpu head{
+        alloc.operator()<uint16_t>(trellis.size(), trellis.data()),
+        alloc.operator()<__half>(K, suh.data()), alloc.operator()<__half>(N, svh.data()),
+        K, N, 6, Exl3Codebook::Mul1};
+    auto half_buf = [&](size_t n) { return alloc.operator()<__half>(n); };
+    auto* d_x = half_buf(K);
+    auto* d_ref = half_buf(N);
+    auto* d_logits = half_buf(N);
+    auto* d_slab = half_buf(MtpShortlist::kBuildRows * N);
+    auto* d_rot = half_buf(MtpShortlist::kBuildRows * N);
+    MtpShortlist list;
+    list.blocks = 31;
+    list.signs = alloc.operator()<uint32_t>(MtpShortlist::kWords * N);
+    list.scratch = alloc.operator()<MtpShortlist::Scratch>(1);
+    SamplingStepMeta meta;
+    meta.greedy_only = 0;
+    meta.temperature = 1;
+    meta.top_k = 20;
+    auto* d_meta = alloc.operator()<SamplingStepMeta>(1, &meta);
+    auto* d_dist = alloc.operator()<SpecDraftDist>(1);
+    auto* d_tok = alloc.operator()<int32_t>(1);
+    hipStream_t stream;
+    HIP_CHECK(hipStreamCreate(&stream));
+    list.build(head, d_slab, d_rot, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    HipGraphRunner graph;
+    graph.capture(stream, [&](hipStream_t s) {
+        list.project(head, d_x, d_logits, s);
+        sample_and_export_draft_dist_fp16(d_logits, nullptr, N, d_meta, 0, d_dist, d_tok, s);
+    });
+
+    bool ok = true;
+    for (int trial = 0; trial < 3; ++trial) {
+        std::fill(x.begin(), x.end(), 0);
+        if (trial == 0) {
+            for (auto& v : x) v = f32_to_fp16_bits(dist(rng));
+        } else if (trial == 1) {
+            // WHT produces +127 in the first 128 channels and -127 in the last 128.
+            x[0] = f32_to_fp16_bits(1);
+            x[K - 128] = f32_to_fp16_bits(-1);
+        } // Last replay tests an all-zero input, tied scores and stale logits.
+        HIP_CHECK(hipMemcpy(d_x, x.data(), K * 2, hipMemcpyHostToDevice));
+        exl3_gemv_forward(head, d_x, d_ref, d_rot, nullptr, 1, stream);
+        graph.launch(stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        MtpShortlist::Scratch sc;
+        SpecDraftDist draft;
+        HIP_CHECK(hipMemcpy(&sc, list.scratch, sizeof(sc), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(&draft, d_dist, sizeof(draft), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(ref.data(), d_ref, N * 2, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(got.data(), d_logits, N * 2, hipMemcpyDeviceToHost));
+        if (trial == 1) {
+            std::vector<uint32_t> signs(MtpShortlist::kWords * N);
+            HIP_CHECK(hipMemcpy(signs.data(), list.signs, signs.size() * 4, hipMemcpyDeviceToHost));
+            for (int b = 0; b < B; ++b) {
+                float best = -INFINITY;
+                for (int n = b * 128; n < (b + 1) * 128; ++n) {
+                    int delta = 0;
+                    for (int w = 0; w < 4; ++w) {
+                        delta += std::popcount(signs[w * N + n]);
+                        delta -= std::popcount(signs[(MtpShortlist::kWords - 4 + w) * N + n]);
+                    }
+                    best = std::max(best, 254 * delta * fp16_bits_to_f32(svh[n]));
+                }
+                ok &= best == sc.scores[b];
+            }
+        }
+        std::vector<int> ids(B);
+        std::iota(ids.begin(), ids.end(), 0);
+        std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return sc.scores[a] > sc.scores[b]; });
+        std::vector<bool> kept(B);
+        for (int i = 0; i < list.blocks; ++i) {
+            ok &= sc.selected[i] == ids[i];
+            kept[ids[i]] = true;
+        }
+        for (int n = 0; n < N; ++n) ok &= got[n] == (kept[n / 128] ? ref[n] : 0xfc00);
+        float sum = 0;
+        ok &= draft.count > 0 && draft.count <= meta.top_k;
+        for (int i = 0; i < std::min(draft.count, meta.top_k); ++i) {
+            const int n = draft.ids[i];
+            ok &= n >= 0 && n < N && kept[n / 128];
+            sum += draft.probs[i];
+        }
+        ok &= std::abs(sum - 1.0f) < 1e-5f;
+    }
+    graph.reset();
+    HIP_CHECK(hipStreamDestroy(stream));
+    for (auto* p : buffers) HIP_CHECK(hipFree(p));
+    std::printf("[MTP_SHORTLIST] scores, EXL3 logits, masked sampling and graph replay %s\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 bool test_mtp_controller() {
@@ -259,6 +371,37 @@ bool test_qsa_wmma_indexer_parity_and_speed() {
     double ms = t.stop_ms() / 20.0;
     std::printf("[QSA_WMMA_IDX]  M=256 @ 32K ctx (non-identity pages): %.3f ms/layer %s\n",
                 ms, all_ok ? "PASS" : "FAIL");
+
+    // Exercise a zero row, one outlier, a tie at rank 512, and a cutoff
+    // bucket too large to compact. Group 8188 is outside the last full float4.
+    constexpr int last = 8188;
+    std::fill(h_idx_q.begin(), h_idx_q.end(), 0);
+    for (int m = 0; m < 4; ++m) h_idx_q[m * 512 + m] = f32_to_fp16_bits(1.0f);
+    for (int g = 0; g < max_blocks; ++g) {
+        auto& k = h_idx_k[(h_pt[g >> 2] << 2) | (g & 3)];
+        k.scale = __float2half(1.0f);
+        k.q[0] = 0;
+        k.q[1] = g == last;
+        k.q[2] = g == last ? 2 : (g < 5600 && g % 8 == 0);
+        k.q[3] = 1;
+    }
+    HIP_CHECK(hipMemcpy(d_k, h_idx_k.data(), h_idx_k.size() * sizeof(Int8Vec128), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_q, h_idx_q.data(), 4 * 512 * sizeof(uint16_t), hipMemcpyHostToDevice));
+    qsa_indexer_score_select_batch_gpu(
+        d_q, d_k, d_pt, nullptr, (last + 1) * 4, 4, cfg, max_blocks, d_scores, d_sel);
+    std::vector<int32_t> ids(4 * sel_stride);
+    HIP_CHECK(hipMemcpy(ids.data(), d_sel, ids.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+    bool ties_ok = true;
+    for (int m = 0; m < 4; ++m) {
+        for (int i = 0; i < 512; ++i) {
+            int expected = m == 2 ? i * 8 : i;
+            if (i == 511 && (m == 1 || m == 2)) expected = last;
+            ties_ok &= ids[m * sel_stride + i] == expected;
+        }
+        if (m < 3) ties_ok &= ids[m * sel_stride + 512] == last + 1;
+    }
+    std::printf("[QSA_TOPK]      ties, partial vectors and wide buckets %s\n", ties_ok ? "PASS" : "FAIL");
+    all_ok &= ties_ok;
 
     HIP_CHECK(hipFree(d_pt));
     HIP_CHECK(hipFree(d_k));
@@ -1031,6 +1174,25 @@ bool test_qsa_decode_m4_per_token_parity() {
     std::printf("[QSA_M4_PER_TOK] seq=2200 (>2048) distinct_blk=%d max_rel_l2=%.3e min_cos=%.7f %s\n",
                 diff_sel_cnt, max_rel, min_cos, ok ? "PASS" : "FAIL");
 
+    // The sparse prefill pipeline translates shuffled pages in parallel.
+    // Compare its four tail lengths (1, 2, 3, 0) to sequential decode.
+    HIP_CHECK(hipMemset(d_out_m4, 0, h_m4.size() * 2));
+    qsa_prefill_causal_int4_batch(
+        d_q, d_gate, d_pt, d_kp_m4, d_vp_m4, true, d_iqk, d_iqn, d_ikn, d_pos,
+        d_tail_m4, d_idxk_m4, d_iq_sc, d_scores, d_sel_m4, kPrefixLen, M, d_out_m4,
+        cfg, 1e-6f, 10000000.0f, nullptr, nullptr, max_blocks);
+    HIP_CHECK(hipMemcpy(h_m4.data(), d_out_m4, h_m4.size() * 2, hipMemcpyDeviceToHost));
+    double err = 0, norm = 0;
+    for (size_t i = 0; i < h_ref.size(); ++i) {
+        const double ref = fp16_bits_to_f32(h_ref[i]);
+        const double diff = fp16_bits_to_f32(h_m4[i]) - ref;
+        err += diff * diff;
+        norm += ref * ref;
+    }
+    const double rel = std::sqrt(err / (norm + 1e-12));
+    std::printf("[QSA_PREFILL]    seq=2200 shuffled pages rel_l2=%.3e %s\n", rel, rel < 5e-3 ? "PASS" : "FAIL");
+    ok &= rel < 5e-3;
+
     HIP_CHECK(hipFree(d_pt)); HIP_CHECK(hipFree(d_qn)); HIP_CHECK(hipFree(d_kn));
     HIP_CHECK(hipFree(d_iqn)); HIP_CHECK(hipFree(d_ikn));
     HIP_CHECK(hipFree(d_q_raw)); HIP_CHECK(hipFree(d_k)); HIP_CHECK(hipFree(d_v));
@@ -1053,6 +1215,7 @@ int main() {
     bool ok = true;
     ok &= test_wmma_parity_and_tflops();
     ok &= test_mtp_controller();
+    ok &= test_mtp_shortlist();
     ok &= test_vision_pcie5_streamer();
     ok &= test_qsa_wmma_indexer_parity_and_speed();
     ok &= test_qsa_decode_m4_per_token_parity();
