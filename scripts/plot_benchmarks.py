@@ -54,11 +54,15 @@ ROSE = "#FB7185"       # OOM FP16 KV comparison
 
 FOOTER_TEXT = (
     "AMD RX 9070 XT 16 GB (gfx1201) · Core Ultra 5 230F · 22 GiB RAM · ROCm 10.1.0 (HIP 7.16) · "
-    f"Qwen4-HIP {DATA['engine']}"
+    f"Qwen4-HIP {DATA['engine']} · EXL3 v3 / v2"
 )
 QUALITY_FOOTER = (
-    "Historical quality results · Qwen4-35B-A3B EXL3-16GB · Checkpoint 550992c508 · "
-    f"Quality suites were not rerun for engine {DATA['engine']}"
+    "Historical quality suites · Qwen4-35B-A3B EXL3-16GB (v1, 550992c508) · "
+    f"Competition suites were not rerun for engine {DATA['engine']}"
+)
+FIDELITY_FOOTER = (
+    "Upstream BF16 fidelity · Qwen4-35B-A3B-EXL3-v3-16GB (128,946 tok) & "
+    "Cyber-Frost-35B-EXL3-v2-16GB (59,937 tok) · 50-task suite retained from v1"
 )
 BADGE_TEXT = "RX 9070 XT 16 GB · ROCm 10.1.0"
 
@@ -143,24 +147,27 @@ EVAL50_PCT = {
     "xhigh": [100.0, 100.0, 91.7, 100.0, 98.0],
 }
 
-# 6. EXL3 Series Pareto & 11-Domain BF16 Fidelity
-EXL3_BPW_LABELS = ["2.0", "2.5", "2.67", "3.0", "3.5", "4.0"]
-EXL3_VRAM_GIB = [10.46, 12.37, 12.99, 14.71, 16.64, 18.51]
-EXL3_QWEN4_KL = [0.07526, 0.04569, 0.03877, 0.02743, 0.01987, 0.01561]
-EXL3_CYBER_KL = [0.05549, 0.03443, 0.02917, 0.02063, 0.01577, 0.01196]
+# 6. EXL3 v3 (Qwen4) & EXL3 v2 (Cyber-Frost) Series Pareto + 11-Domain BF16 Fidelity
+EXL3_QWEN4_BPW  = ["2.0", "2.5", "3.0", "3.5", "4.0"]
+EXL3_QWEN4_VRAM = [10.15, 12.03, 13.90, 15.78, 17.65]
+EXL3_QWEN4_KL   = [0.06111, 0.03576, 0.02274, 0.01751, 0.01375]
+
+EXL3_CYBER_BPW  = ["2.0", "2.5", "4.0"]
+EXL3_CYBER_VRAM = [10.15, 12.03, 17.65]
+EXL3_CYBER_KL   = [0.0556, 0.0320, 0.0118]
 
 DOMAINS_11 = [
-    ("tools_parallel (8.6K)", 0.01617, 98.12),
-    ("tools (6.7K)",          0.01643, 97.78),
-    ("math (13.7K)",          0.02922, 95.12),
-    ("chat (20.3K)",          0.03650, 93.32),
-    ("code (11.8K)",          0.03683, 93.54),
-    ("tools_multistep (12.3K)", 0.04205, 93.99),
-    ("chat_multi (19.8K)",    0.04392, 93.16),
-    ("code_edit (11.1K)",     0.04450, 96.06),
-    ("chat_short (12.3K)",    0.04623, 92.60),
-    ("tools_nocall (8.4K)",   0.04837, 92.10),
-    ("code_agentic (3.3K)",   0.08899, 95.10),
+    ("Parallel tools (6.1K)",    0.02083, 97.66),
+    ("Code editing (13.4K)",     0.02507, 96.64),
+    ("Mathematics (26.8K)",      0.02652, 95.65),
+    ("Multi-step tools (9.4K)",  0.02928, 92.68),
+    ("Code gen (23.4K)",         0.02930, 94.16),
+    ("General chat (13.5K)",     0.03921, 92.73),
+    ("Single tools (5.7K)",      0.03975, 97.90),
+    ("Short chat (6.8K)",        0.05209, 93.93),
+    ("Tool abstention (8.6K)",   0.05243, 91.50),
+    ("Agentic coding (5.0K)",    0.05666, 96.21),
+    ("Multi-turn chat (10.1K)",  0.06201, 91.56),
 ]
 
 # Each token has 11 layers of KV (2 heads, 256 elements each for K and
@@ -331,17 +338,17 @@ def build_card_01() -> None:
         ax1.text(after + 5, y - 0.17, f"+{(after/before - 1):.1%}", va="center",
                  color=color, fontsize=10.5, fontweight="bold")
     ax1.set_yticks([1, 0], ["Greedy", "Sampled"])
-    ax1.set_xlim(0, 326)
+    ax1.set_xlim(0, 382)
     ax1.set_ylim(-0.53, 1.53)
     ax1.set_xlabel("Decode throughput (tokens per second)", fontsize=9.8)
-    for x, col, label in [(0.103, SLATE, f"Baseline   {DATA['baseline']}"),
-                          (0.272, CYAN, f"Optimized   {DATA['engine']}")]:
+    for x, col, label in [(0.103, SLATE, f"Prior v1   {DATA['baseline']}"),
+                          (0.272, CYAN, f"EXL3 v3   {DATA['engine']}")]:
         if col == CYAN:
             fig.text(x - 0.010, 0.57, "■", va="center", color=EMERALD, fontsize=15)
         fig.text(x, 0.57, "■", va="center", color=col, fontsize=15)
         fig.text(x + 0.016, 0.57, label, va="center", color=TEXT_PRI, fontsize=9.5)
-    fig.text(0.046, 0.098, "The engine keeps verified tokens after a rejection and avoids replaying them.",
-             fontsize=9.0, color=TEXT_MUTED)
+    fig.text(0.046, 0.098, "EXL3 v3 (2.5 bpw mul1), INT8 Hyper-Connections, and 100% RAM-resident GPU trellis Engram.",
+             fontsize=8.8, color=TEXT_MUTED)
 
     # Bottom-Right: Frontier Quality Scaling by Reasoning Effort
     add_card(
@@ -418,7 +425,7 @@ def build_card_02() -> None:
     # Shaded sparse QSA region (>2048 tokens)
     ax1.axvspan(2048, 450000, color=VIOLET, alpha=0.06, zorder=1)
     ax1.axvline(2048, color=VIOLET, linestyle=":", linewidth=1.1, alpha=0.6)
-    ax1.text(7400, 328, "QSA selects the top 512 blocks beyond 2K", fontsize=8.0, color=VIOLET, fontweight="bold", va="top")
+    ax1.text(7400, 355, "QSA selects the top 512 blocks beyond 2K", fontsize=8.0, color=VIOLET, fontweight="bold", va="top")
 
     ax1.plot(CTX_VALS, CTX_K3_80_TPS, color=EMERALD, marker="s", markersize=5.5, linewidth=2.1, label="Projected at 80% acceptance")
     ax1.plot(CTX_VALS, CTX_K3_70_TPS, color=CYAN, marker="o", markersize=5.5, linewidth=2.1, label="Projected at 70% acceptance")
@@ -428,6 +435,7 @@ def build_card_02() -> None:
 
     ax1.annotate(f"{CTX_K3_80_TPS[0]:.1f}", (CTX_VALS[0], CTX_K3_80_TPS[0]), textcoords="offset points", xytext=(0, 7), ha="center", fontsize=8.0, fontweight="bold", color=EMERALD)
     ax1.annotate(f"{CTX_K3_80_TPS[-1]:.1f}", (CTX_VALS[-1], CTX_K3_80_TPS[-1]), textcoords="offset points", xytext=(0, 7), ha="center", fontsize=8.0, fontweight="bold", color=EMERALD)
+    ax1.annotate(f"{CTX_M1_TPS[0]:.1f}", (CTX_VALS[0], CTX_M1_TPS[0]), textcoords="offset points", xytext=(0, -13), ha="center", fontsize=8.0, fontweight="bold", color=VIOLET)
     ax1.annotate(f"{CTX_M1_TPS[-1]:.1f}", (CTX_VALS[-1], CTX_M1_TPS[-1]), textcoords="offset points", xytext=(0, -13), ha="center", fontsize=8.0, fontweight="bold", color=VIOLET)
     ax1.annotate(f"{HTTP_LIVE_TG_TOKS[0]:.1f}", (HTTP_PROMPT_TOKS[0], HTTP_LIVE_TG_TOKS[0]), textcoords="offset points", xytext=(0, -13), ha="center", fontsize=8.0, fontweight="bold", color=AMBER)
 
@@ -435,8 +443,8 @@ def build_card_02() -> None:
     ax1.set_xticks([512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 327680])
     ax1.get_xaxis().set_major_formatter(mticker.FixedFormatter(["0.5K", "1K", "2K", "4K", "8K", "16K", "32K", "64K", "128K", "320K"]))
     ax1.xaxis.set_minor_formatter(mticker.NullFormatter())
-    ax1.set_ylim(18, 338)
-    ax1.set_yticks([50, 100, 150, 200, 250, 300])
+    ax1.set_ylim(18, 368)
+    ax1.set_yticks([50, 100, 150, 200, 250, 300, 350])
     ax1.set_ylabel("Decode (tok/s)", fontsize=9.3, color=TEXT_SEC)
     leg1 = ax1.legend(
         loc="lower left", frameon=True, facecolor=BG_CARD_DARK,
@@ -470,8 +478,8 @@ def build_card_02() -> None:
     ax2.set_xticks([512, 1024, 2048, 4096, 8192, 16384, 32768])
     ax2.get_xaxis().set_major_formatter(mticker.FixedFormatter(["512", "1K", "2K", "4K", "8K", "16K", "32K"]))
     ax2.xaxis.set_minor_formatter(mticker.NullFormatter())
-    ax2.set_ylim(0, max(HTTP_PP_TOKS) * 1.2)
-    ax2.set_yticks([0, 1000, 2000, 3000, 4000])
+    ax2.set_ylim(0, max(HTTP_PP_TOKS) * 1.22)
+    ax2.set_yticks([0, 1000, 2000, 3000, 4000, 5000])
     ax2.set_xlabel("Prompt Length (Tokens, log2 scale)", fontsize=9.3, color=TEXT_SEC)
     ax2.set_ylabel("Prefill (tok/s)", fontsize=9.3, color=TEXT_SEC)
 
@@ -501,7 +509,7 @@ def build_card_02() -> None:
     ax3.set_yticks(y3)
     ax3.set_yticklabels(HTTP_PROMPT_LABELS, fontsize=9.1, color=TEXT_PRI)
     ax3.invert_yaxis()
-    ax3.set_xlim(5, 95000)
+    ax3.set_xlim(5, 115000)
     ax3.set_xticks([10, 100, 1000, 10000])
     ax3.get_xaxis().set_major_formatter(mticker.FixedFormatter(["10 ms", "100 ms", "1 s", "10 s"]))
     ax3.xaxis.set_minor_formatter(mticker.NullFormatter())
@@ -521,8 +529,8 @@ def build_card_02() -> None:
     fig.patches.append(banner)
     fig.text(
         0.740, 0.121,
-        f"{METRICS['restore_ms']:.3f} ms average restore · {METRICS['engram_hit_pct']:.1f}% Engram hits · All {len(HTTP)} prefixes reused",
-        fontsize=8.9, fontweight="bold", color=EMERALD, ha="center", va="center",
+        f"{METRICS['restore_ms']:.3f} ms avg restore · {METRICS['engram_hit_pct']:.1f}% Engram RAM hits (0 NVMe) · All {len(HTTP)} prefixes reused",
+        fontsize=8.5, fontweight="bold", color=EMERALD, ha="center", va="center",
     )
 
     save_fig(fig, "02_speed_context_and_prefill.png")
@@ -534,7 +542,7 @@ def build_card_02() -> None:
 def build_card_03() -> None:
     fig = new_canvas(
         "Speculative decoding across five tasks",
-        "Qwen4-35B-A3B and Cyber-Frost-35B · One request at a time · Median of three runs per checkpoint and sampling mode",
+        "Qwen4-35B-A3B EXL3 v3 and Cyber-Frost-35B EXL3 v2 · One request at a time · Median of three runs per mode",
     )
 
     # Left Card (full height): Per-Task Throughput & Acceptance Rate
@@ -570,8 +578,8 @@ def build_card_03() -> None:
     ax1.set_yticks(y1)
     ax1.set_yticklabels(TASKS_5, fontsize=9.3, color=TEXT_PRI)
     ax1.invert_yaxis()
-    ax1.set_xlim(0, 405)
-    ax1.set_xticks([0, 50, 100, 150, 200, 250, 300, 350])
+    ax1.set_xlim(0, 485)
+    ax1.set_xticks([0, 100, 200, 300, 400])
     ax1.set_xlabel("Measured throughput (tokens per second)", fontsize=9.6, color=TEXT_SEC)
     leg1 = ax1.legend(
         loc="lower center", bbox_to_anchor=(0.48, 1.015), ncol=2,
@@ -604,8 +612,8 @@ def build_card_03() -> None:
                 label=f"4K raw decode ({FIRST['decode_tps']:.1f} tok/s)")
 
     ax2.set_xlim(25, 103)
-    ax2.set_ylim(95, 415)
-    ax2.set_yticks([100, 150, 200, 250, 300, 350, 400])
+    ax2.set_ylim(110, 445)
+    ax2.set_yticks([150, 200, 250, 300, 350, 400])
     ax2.set_xlabel("Assumed draft acceptance (%)", fontsize=9.2, color=TEXT_SEC)
     ax2.set_ylabel("Effective tok/s", fontsize=9.2, color=TEXT_SEC)
     leg2 = ax2.legend(
@@ -695,7 +703,7 @@ def build_card_04() -> None:
 
     ax1.annotate(
         f"FP16 KV   {FP16_GIB[-1]:.2f} GiB\n{FP16_GIB[-1]-TOTAL_GIB:.2f} GiB over capacity",
-        xy=(6, FP16_GIB[-1]), xytext=(3.75, 19.2),
+        xy=(6, FP16_GIB[-1]), xytext=(3.60, 19.3),
         fontsize=8.4, fontweight="bold", color=ROSE,
         bbox=dict(boxstyle="round,pad=0.3", facecolor=BG_CARD_DARK, edgecolor=ROSE, linewidth=0.9),
         arrowprops=dict(arrowstyle="->", color=ROSE, lw=1.1),
@@ -703,7 +711,7 @@ def build_card_04() -> None:
     )
     ax1.annotate(
         f"INT4 KV   {tot_arr[-1]:.2f} GiB\n{LAST['free_gib']:.2f} GiB free",
-        xy=(6, tot_arr[-1]), xytext=(3.8, 11.4),
+        xy=(6, tot_arr[-1]), xytext=(3.75, 10.6),
         fontsize=8.4, fontweight="bold", color=EMERALD,
         bbox=dict(boxstyle="round,pad=0.3", facecolor=BG_CARD_DARK, edgecolor=EMERALD, linewidth=0.9),
         arrowprops=dict(arrowstyle="->", color=EMERALD, lw=1.1),
@@ -769,8 +777,8 @@ def build_card_04() -> None:
 
     fig.text(
         0.528, 0.567,
-        "Host memory holds the 0.83 GiB vision tower. Streaming one layer at a time uses 58.52 MiB of temporary VRAM.",
-        fontsize=8.1, color=TEXT_SEC, va="center",
+        f"Host RSS: {METRICS['server_rss_gib']:.2f} GiB ({METRICS['preload_gib']:.2f} GiB 100% RAM trellis Engram + 0.83 GiB pinned ViT; 58.5 MiB streaming VRAM).",
+        fontsize=7.8, color=TEXT_SEC, va="center",
     )
 
     # Bottom-Right Card: Hardware/Software Spec Sheet & Verification Matrix
@@ -783,8 +791,8 @@ def build_card_04() -> None:
     specs = [
         ("GPU Hardware", "RX 9070 XT 16 GB · 640 GB/s", "gfx1201 · RDNA 4 · 64 CUs", CYAN),
         ("ROCm Stack", "ROCm 10.1.0 (HIP 7.16)", "AMD Clang 24 · Linux 7.0", CYAN),
-        ("Quantization", "EXL3 2.67 bpw + 12/07 MTP", "Mixed 2/3/4 routed · 6 bpw dense", EMERALD),
-        ("Engine Core", "C++20 / HIP Graphs", "WMMA prefill · 2-stage radix", EMERALD),
+        ("Quantization", "EXL3 v3 2.5 bpw + 4b MTP", "mul1/mcg · INT8 HC · 12.03 GiB", EMERALD),
+        ("Engram Table", "9.83 GiB RAM-Resident", "GPU trellis (2.26 us) · 1.8s load", EMERALD),
         ("Long Context", "327,680 ctx INT4 + QSA", "Top-512 sparse · Effort-inv cache", VIOLET),
         ("API & Vision", "OpenAI / Anthropic / ViT", "Pinned host ViT · layer-streamed", AMBER),
     ]
@@ -810,15 +818,15 @@ def build_card_04() -> None:
         transform=fig.transFigure, facecolor="#0B1F1C", edgecolor=EMERALD, linewidth=1.2, zorder=2,
     )
     fig.patches.append(vbox)
-    fig.text(0.538, 0.256, "9 C++ TEST SUITES PASSED  /  320K HTTP SWEEP COMPLETE",
+    fig.text(0.538, 0.256, "10 C++ TEST SUITES PASSED  /  320K HTTP SWEEP COMPLETE",
              fontsize=9.3, fontweight="bold", color=EMERALD, va="top", family="monospace")
     vlines = [
-        "• Partial commits matched all 24 reference states byte for byte",
-        "• Routed MoE prefill matched across 16-row and 32-row tiles",
-        "• Speculative sampling passed with max total variation of 0.0116",
-        "• QSA Top-512 maximum relative L2 error was 2.652e-04",
-        "• Streamed vision matched whole-tower output at both sizes",
-        "• All seven follow-ups reused the entire stored prompt",
+        "• EXL3 mul1/2.5/5 bpw parity passed on Qwen4 v3 & Cyber-Frost v2",
+        "• GPU trellis Engram decode bit-exact (max_abs=0.000000, 0 NVMe)",
+        "• INT8 Hyper-Connections & 24 partial-commit states verified",
+        "• Speculative sampling max TVD=0.0116 · QSA L2 err=2.652e-04",
+        "• Streamed vision matched whole-tower output (cos=1.0000000)",
+        "• All 7 HTTP follow-ups hit Tier 1 cache (100% Engram RAM hits)",
     ]
     for j, vl in enumerate(vlines):
         fig.text(0.538, 0.228 - j * 0.023, vl, fontsize=8.1, color=TEXT_PRI, va="top", family="monospace")
@@ -987,59 +995,59 @@ def build_card_05() -> None:
 # ---------------------------------------------------------------------------
 def build_card_06() -> None:
     fig = new_canvas(
-        "EXL3 Quantization Fidelity vs. BF16 & 50-Task Domain Accuracy",
-        "2.67 bpw mixed-precision MoE (12.99 GiB) preserves 94.26–94.41% Top-1 BF16 agreement and hits 49/50 (98.0%) on 4-domain suite",
-        footer=QUALITY_FOOTER,
+        "EXL3 v3 / v2 Quantization Fidelity vs. BF16 & Domain Accuracy",
+        "2.5 bpw EXL3 v3 / v2 (12.03 GiB GPU weights, 23.6 GiB disk) preserves 94.14–94.49% Top-1 BF16 agreement with −14.3% KL vs v2",
+        footer=FIDELITY_FOOTER,
     )
 
     add_card(
         fig, 0.030, 0.475, 0.455, 0.392,
         title="EXL3 Series Pareto: Assistant KL ↓ vs. GPU VRAM",
-        subtitle="6 variants (2.0–4.0 bpw) measured directly against exact BF16 reference",
+        subtitle="Qwen4 EXL3 v3 (5 tiers) & Cyber-Frost EXL3 v2 (3 tiers) vs. exact BF16",
     )
     ax1 = fig.add_axes([0.084, 0.535, 0.382, 0.242])
     style_axes(ax1, "both")
 
-    ax1.plot(EXL3_VRAM_GIB, EXL3_QWEN4_KL, color=CYAN, marker="o", markersize=6.5, linewidth=2.2, label="Qwen4-35B-A3B EXL3")
-    ax1.plot(EXL3_VRAM_GIB, EXL3_CYBER_KL, color=EMERALD, marker="s", markersize=6.2, linewidth=2.2, label="Cyber-Frost-35B EXL3")
+    ax1.plot(EXL3_QWEN4_VRAM, EXL3_QWEN4_KL, color=CYAN, marker="o", markersize=6.5, linewidth=2.2, label="Qwen4-35B-A3B EXL3 v3")
+    ax1.plot(EXL3_CYBER_VRAM, EXL3_CYBER_KL, color=EMERALD, marker="s", markersize=6.2, linewidth=2.2, label="Cyber-Frost-35B EXL3 v2")
 
     ax1.axvline(15.92, color=AMBER, linestyle="--", linewidth=1.4, alpha=0.9)
-    ax1.text(16.08, 0.048, "RX 9070 XT\n15.92 GiB Cap", fontsize=8.3, color=AMBER, fontweight="bold", va="center")
+    ax1.text(16.05, 0.044, "RX 9070 XT\n15.92 GiB", fontsize=8.1, color=AMBER, fontweight="bold", va="center")
 
-    ax1.scatter([12.99, 12.99], [0.03877, 0.02917], s=140, facecolors="none", edgecolors=AMBER, linewidths=2.0, zorder=5)
+    ax1.scatter([12.03, 12.03], [0.03576, 0.0320], s=140, facecolors="none", edgecolors=AMBER, linewidths=2.0, zorder=5)
     ax1.annotate(
-        "16GB Sweet Spot (2.67 bpw)\nQwen4: 0.0388 KL · 94.26% Top-1\nCyber-Frost: 0.0292 KL · 94.41% Top-1",
-        xy=(12.99, 0.03877), xytext=(12.18, 0.058),
-        fontsize=8.0, fontweight="bold", color=TEXT_PRI,
-        bbox=dict(boxstyle="round,pad=0.32", facecolor=BG_CARD_DARK, edgecolor=AMBER, linewidth=1.0),
+        "16GB Sweet Spot (2.5 bpw · 12.03 GiB)\nQwen4 v3: 0.0358 KL · 94.49% Top-1\nCyber-Frost v2: 0.0320 KL · 94.14% Top-1",
+        xy=(12.03, 0.03576), xytext=(11.55, 0.049),
+        fontsize=7.7, fontweight="bold", color=TEXT_PRI,
+        bbox=dict(boxstyle="round,pad=0.30", facecolor=BG_CARD_DARK, edgecolor=AMBER, linewidth=1.0),
         arrowprops=dict(arrowstyle="->", color=AMBER, lw=1.2, connectionstyle="arc3,rad=0.18"),
     )
 
-    bpw_offsets = [(6, 4), (4, 6), (-12, -16), (4, 6), (4, 6), (-26, 6)]
-    for i, bpw in enumerate(EXL3_BPW_LABELS):
-        dx, dy = bpw_offsets[i]
-        y_ref = EXL3_CYBER_KL[i] if bpw == "2.67" else EXL3_QWEN4_KL[i]
+    q_offs = [(6, 4), (-10, -16), (4, 6), (-18, 6), (-22, 6)]
+    for i, bpw in enumerate(EXL3_QWEN4_BPW):
+        dx, dy = q_offs[i]
+        y_ref = EXL3_CYBER_KL[1] if bpw == "2.5" else EXL3_QWEN4_KL[i]
         ax1.annotate(
-            f"{bpw}b", (EXL3_VRAM_GIB[i], y_ref),
+            f"{bpw}b", (EXL3_QWEN4_VRAM[i], y_ref),
             textcoords="offset points", xytext=(dx, dy),
-            fontsize=8.0, color=AMBER if bpw == "2.67" else TEXT_SEC,
-            fontweight="bold" if bpw == "2.67" else "normal",
+            fontsize=8.0, color=AMBER if bpw == "2.5" else TEXT_SEC,
+            fontweight="bold" if bpw == "2.5" else "normal",
         )
 
-    ax1.set_xlim(9.8, 19.3)
-    ax1.set_ylim(0.005, 0.086)
-    ax1.set_xlabel("Model GPU VRAM Footprint (GiB)", fontsize=9.2, color=TEXT_SEC)
+    ax1.set_xlim(9.5, 18.6)
+    ax1.set_ylim(0.004, 0.074)
+    ax1.set_xlabel("GPU Text Weights VRAM (GiB)", fontsize=9.2, color=TEXT_SEC)
     ax1.set_ylabel("Assistant KL vs BF16 ↓", fontsize=9.2, color=TEXT_SEC)
     leg1 = ax1.legend(
         loc="upper right", frameon=True, facecolor=BG_CARD_DARK,
-        edgecolor=BORDER_CARD, fontsize=8.2, labelcolor=TEXT_PRI,
+        edgecolor=BORDER_CARD, fontsize=7.9, labelcolor=TEXT_PRI,
     )
     leg1.get_frame().set_linewidth(0.8)
 
     add_card(
         fig, 0.030, 0.075, 0.455, 0.376,
-        title="50-Task Multi-Domain Effort Suite (200 Runs)",
-        subtitle="Avg total tokens: off 382 · low 433 · high 682 · xhigh 672 (0 truncations at high/xhigh)",
+        title="50-Task Multi-Domain Effort Suite (200 Runs, v1)",
+        subtitle="Historical v1 suite · Avg tokens: off 382 · low 433 · high 682 · xhigh 672",
     )
     ax2 = fig.add_axes([0.084, 0.132, 0.382, 0.232])
     style_axes(ax2, "y")
@@ -1076,8 +1084,8 @@ def build_card_06() -> None:
 
     add_card(
         fig, 0.505, 0.075, 0.465, 0.792,
-        title="BF16 Fidelity Across 11 Domains (128,266 Tokens)",
-        subtitle="Qwen4-35B-A3B-EXL3-16GB (2.67 bpw) vs. exact Qwen/Qwen4-35B-A3B BF16",
+        title="EXL3 v3 BF16 Fidelity Across 11 Domains (128,946 Tok)",
+        subtitle="Qwen4-35B-A3B-EXL3-v3-16GB (2.5 bpw) vs. exact Qwen/Qwen4-35B-A3B BF16",
     )
     ax3 = fig.add_axes([0.625, 0.195, 0.326, 0.575])
     style_axes(ax3, "x")
@@ -1087,22 +1095,22 @@ def build_card_06() -> None:
     top1s = [d[2] for d in DOMAINS_11]
     y_pos = np.arange(len(DOMAINS_11))
 
-    bar_cols = [EMERALD if kl < 0.030 else (CYAN if kl <= 0.045 else (VIOLET if kl < 0.060 else AMBER)) for kl in kls]
+    bar_cols = [EMERALD if kl < 0.030 else (CYAN if kl <= 0.045 else (VIOLET if kl < 0.055 else AMBER)) for kl in kls]
     ax3.barh(y_pos, kls, height=0.62, color=bar_cols, edgecolor="none", zorder=2)
-    ax3.axvline(0.03877, color=AMBER, linestyle="--", linewidth=1.3, alpha=0.85, zorder=2.5)
-    ax3.text(0.0410, -0.58, "Overall KL 0.0388", fontsize=8.5, color=AMBER, fontweight="bold", va="center", zorder=5)
+    ax3.axvline(0.03576, color=AMBER, linestyle="--", linewidth=1.3, alpha=0.85, zorder=2.5)
+    ax3.text(0.0375, -0.58, "Overall KL 0.0358", fontsize=8.5, color=AMBER, fontweight="bold", va="center", zorder=5)
 
     for i, (kl, t1) in enumerate(zip(kls, top1s)):
         ax3.text(
-            kl + 0.0022, i, f"{kl:.4f}  ({t1:.1f}% Top-1)",
-            va="center", ha="left", fontsize=8.7, fontweight="bold", color=TEXT_PRI, zorder=5,
+            kl + 0.0018, i, f"{kl:.4f}  ({t1:.1f}% Top-1)",
+            va="center", ha="left", fontsize=8.6, fontweight="bold", color=TEXT_PRI, zorder=5,
             bbox=dict(facecolor=BG_CARD, edgecolor="none", pad=0.7),
         )
 
     ax3.set_yticks(y_pos)
-    ax3.set_yticklabels(names, fontsize=9.2, color=TEXT_PRI, family="monospace")
+    ax3.set_yticklabels(names, fontsize=9.0, color=TEXT_PRI, family="monospace")
     ax3.set_ylim(10.6, -1.0)
-    ax3.set_xlim(0, 0.140)
+    ax3.set_xlim(0, 0.105)
     ax3.set_xticks([0.00, 0.02, 0.04, 0.06, 0.08, 0.10])
     ax3.set_xlabel("KL Divergence vs BF16 (Lower Is Better)", fontsize=9.6, color=TEXT_SEC)
 
@@ -1114,8 +1122,8 @@ def build_card_06() -> None:
     fig.patches.append(banner)
     fig.text(
         0.7375, 0.121,
-        "Overall (128,266 tok): EXL3 PPL 2.291 vs BF16 2.300 · KL 0.03877 (-20.1% vs v1) · Top-1 94.26%",
-        fontsize=9.1, fontweight="bold", color=CYAN, ha="center", va="center",
+        "Overall (128,946 tok): PPL 1.985 vs BF16 1.988 · KL 0.03576 (−14.3% vs v2) · Top-1 94.49%",
+        fontsize=8.9, fontweight="bold", color=CYAN, ha="center", va="center",
     )
 
     save_fig(fig, "06_quality_domains_and_quant_fidelity.png")
