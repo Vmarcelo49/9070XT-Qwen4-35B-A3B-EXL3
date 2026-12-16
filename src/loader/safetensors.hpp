@@ -61,6 +61,9 @@ public:
     // Best effort. Only fault in dense language weights, never the sparse Engram table.
     void prefetch_language() const;
 
+    // Release file-backed mmap pages and OS page cache for all mapped shards after GPU upload.
+    void release_pages() const;
+
     const TensorMeta* find(const std::string& name) const;
     const void* data_ptr(const TensorMeta& meta) const;
 

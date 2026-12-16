@@ -260,6 +260,21 @@ void SafetensorsRepo::prefetch_language() const {
 #endif
 }
 
+void SafetensorsRepo::release_pages() const {
+    for (const auto& sh : shards_) {
+#ifdef MADV_DONTNEED
+        if (sh.addr && sh.addr != MAP_FAILED && sh.file_size > 0) {
+            (void)madvise(sh.addr, sh.file_size, MADV_DONTNEED);
+        }
+#endif
+#ifdef POSIX_FADV_DONTNEED
+        if (sh.fd >= 0) {
+            (void)posix_fadvise(sh.fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+#endif
+    }
+}
+
 void SafetensorsRepo::map_shard(const std::string& file_path) {
     int fd = ::open(file_path.c_str(), O_RDONLY);
     if (fd < 0) {

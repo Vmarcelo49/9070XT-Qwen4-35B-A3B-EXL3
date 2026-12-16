@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -190,6 +191,8 @@ public:
                       const EngramConfig& cfg = {});
 
     bool is_trellis_mode() const { return trellis_mode_; }
+    bool is_full_ram_mode() const { return trellis_full_ram_; }
+    bool is_preload_complete() const { return !trellis_full_ram_ || all_chunks_ready_.load(std::memory_order_acquire); }
 
     // Compute the 16 n-gram row indices (8 bigram + 8 trigram heads) for token window.
     void hash_ngrams(int32_t tok_m2, int32_t tok_m1, int32_t tok_cur,
@@ -240,6 +243,9 @@ private:
 
     void reset_state();
     void init_s3fifo_and_worker();
+    bool trellis_row_ready_in_ram(uint64_t row_id) const;
+    void gather_trellis_full_ram_cold_to_pinned(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
+                                                int M, uint16_t* dst_trellis);
     void populate_trellis_batch_slots(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
                                       int M, bool count_in_stats, bool record_locs);
     void gather_trellis_batch_to_pinned(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
@@ -295,13 +301,28 @@ private:
     // Native GPU-decoded exl3_ngram_trellis (K=4, mul1, 33 uint16 = 66 B/row) state
     static constexpr size_t kTrellisRowWords = 33;
     static constexpr size_t kTrellisRowBytes = 66;
+    static constexpr size_t kPreloadChunkBytes = 4ULL << 20;  // 4 MiB sequential O_DIRECT chunks
     bool trellis_mode_ = false;
+    bool trellis_full_ram_ = false;
     uint64_t trellis_file_offset_ = 0;
     std::vector<uint16_t> host_head_bias_;        // [16 * 128] FP16 bits for CPU fallback
     std::vector<TrellisRowLoc> scratch_trellis_locs_;
     uint16_t* pinned_trellis_ = nullptr;          // [kMaxBatchM * 16 * 33] pinned host staging
     uint16_t* d_trellis_buf_ = nullptr;           // [kMaxBatchM * 16 * 33] GPU staging
     __half* d_head_bias_ = nullptr;               // [16 * 128] GPU per-head FP16 bias
+
+    // Full-table direct RAM trellis state (zero S3-FIFO / zero hash lookups once preloaded!)
+    uint8_t* trellis_ram_alloc_ = nullptr;
+    const uint8_t* trellis_ram_ = nullptr;
+    size_t trellis_ram_pad_ = 0;
+    size_t trellis_ram_alloc_bytes_ = 0;
+    size_t num_chunks_ = 0;
+    std::unique_ptr<std::atomic<uint8_t>[]> chunk_ready_;
+    std::atomic<bool> all_chunks_ready_{false};
+    std::atomic<bool> preloader_stop_{false};
+    std::vector<std::thread> preloaders_;
+    uint8_t* cold_page_buf_ = nullptr;            // Lazy 4 KiB-aligned staging for misses during preload
+    size_t cold_page_cap_ = 0;
 
     // Background worker thread
     std::thread worker_;
