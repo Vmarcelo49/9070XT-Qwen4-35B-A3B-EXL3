@@ -276,6 +276,11 @@ void SafetensorsRepo::map_shard(const std::string& file_path) {
         ::close(fd);
         throw std::runtime_error("mmap failed for: " + file_path);
     }
+#ifdef MADV_RANDOM
+    if (file_path.find("ngram_embedding") != std::string::npos) {
+        (void)madvise(addr, file_size, MADV_RANDOM);
+    }
+#endif
 
     int shard_idx = static_cast<int>(shards_.size());
     shards_.push_back({file_path, fd, addr, file_size});
@@ -376,8 +381,9 @@ bool SafetensorsRepo::get_exl3_group(const std::string& prefix, Exl3TensorGroup&
 std::vector<std::string> SafetensorsRepo::list_exl3_prefixes() const {
     static const std::string suffix = ".trellis";
     std::vector<std::string> res;
-    for (const auto& [k, _] : tensors_) {
-        if (k.size() > suffix.size() &&
+    for (const auto& [k, meta] : tensors_) {
+        if (meta.shape.size() == 3 &&
+            k.size() > suffix.size() &&
             k.compare(k.size() - suffix.size(), suffix.size(), suffix) == 0) {
             res.push_back(k.substr(0, k.size() - suffix.size()));
         }

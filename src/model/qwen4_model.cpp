@@ -1243,53 +1243,110 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         }
     }
 
-    // 2. Mount Layer-1 Engram 40.96 GB table (read-only O_DIRECT 4 KiB pages — ZERO SSD writes if engram.bin exists!)
-    const std::string engram_path = (fs::path(model_dir) / "engram.bin").string();
-    uint64_t total_engram_rows = 0;
-    const size_t entry_bytes = 128u * sizeof(uint16_t);
-    if (!fs::exists(engram_path)) {
-        bool has_shards = (repo.find("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight") != nullptr);
-        if (has_shards) {
-            std::printf("[LOADER] Packing 128 Engram shards -> %s (4 KiB aligned for io_uring)...\n",
-                        engram_path.c_str());
-            std::ofstream ofs(engram_path, std::ios::binary | std::ios::trunc);
-            for (int s = 0; s < 128; ++s) {
-                std::string k = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_" +
-                                std::to_string(s) + ".weight";
-                if (const TensorMeta* m = repo.find(k)) {
-                    ofs.write(static_cast<const char*>(repo.data_ptr(*m)),
-                              static_cast<std::streamsize>(m->nbytes));
-                    total_engram_rows += m->nbytes / entry_bytes;
-                }
-            }
-        }
-    } else {
-        total_engram_rows = fs::file_size(engram_path) / entry_bytes;
+    // 2. Mount Layer-1 Engram table:
+    //    Prefer native GPU-decoded ExLlamaV3 exl3_ngram_trellis (ngram_embedding.safetensors, ~9.84 GiB)
+    //    when present (unless QWEN4_ENGRAM_FORMAT=bf16), else fall back to 40.96 GB BF16 engram.bin.
+    std::string engram_fmt = "auto";
+    if (const char* ef = std::getenv("QWEN4_ENGRAM_FORMAT")) {
+        engram_fmt = ef;
     }
+    const std::string ple_emb = "model.language_model.layers." + std::to_string(cfg_.ple_layer_id) +
+                                ".ple.ple_embedding.";
+    const std::string ng_pfx = ple_emb + "ngram_embedding.";
+    const bool has_trellis_engram = (repo.find(ng_pfx + "shard_0.trellis") != nullptr);
 
-    if (total_engram_rows > 0) {
+    if (has_trellis_engram && engram_fmt != "bf16" && engram_fmt != "bin") {
         EngramConfig ecfg;
-        ecfg.lru_cache_bytes = 8ULL << 30;
+        ecfg.lru_cache_bytes = 8ULL << 30;  // 8 GiB S3-FIFO covers 81.3% of the 9.84 GiB trellis table!
         ecfg.qwen4_concat_mode = true;
         ecfg.head_dim = 128;
         ecfg.eos_token_id = cfg_.eos_token_id;
-        const std::string ple_emb = "model.language_model.layers." + std::to_string(cfg_.ple_layer_id) +
-                                    ".ple.ple_embedding.";
-        if (const TensorMeta* m = repo.find(ple_emb + "layer_multipliers")) {
-            std::memcpy(ecfg.layer_multipliers, repo.data_ptr(*m), sizeof(ecfg.layer_multipliers));
+        auto load_i64_meta = [&](const char* a, const char* b, void* dst, size_t bytes) {
+            if (const TensorMeta* m = repo.find(ple_emb + a)) {
+                std::memcpy(dst, repo.data_ptr(*m), bytes);
+            } else if (const TensorMeta* m2 = repo.find(ng_pfx + b)) {
+                std::memcpy(dst, repo.data_ptr(*m2), bytes);
+            }
+        };
+        load_i64_meta("layer_multipliers", "layer_multipliers", ecfg.layer_multipliers, sizeof(ecfg.layer_multipliers));
+        load_i64_meta("ngram_heads_vocab_sizes", "head_vocab_sizes", ecfg.head_vocab_sizes, sizeof(ecfg.head_vocab_sizes));
+        load_i64_meta("ngram_heads_offsets", "head_offsets", ecfg.head_offsets, sizeof(ecfg.head_offsets));
+
+        const TensorMeta* sh0 = repo.find(ng_pfx + "shard_0.trellis");
+        uint64_t total_trellis_rows = 0;
+        const uint16_t* base_ptr = static_cast<const uint16_t*>(repo.data_ptr(*sh0));
+        for (int s = 0; s < 128; ++s) {
+            const TensorMeta* m = repo.find(ng_pfx + "shard_" + std::to_string(s) + ".trellis");
+            if (!m) break;
+            if (m->shape.size() != 2 || m->shape[1] != 33) {
+                throw std::runtime_error("Unsupported ngram trellis shard shape: " + m->name);
+            }
+            const uint16_t* ptr = static_cast<const uint16_t*>(repo.data_ptr(*m));
+            if (m->shard_idx != sh0->shard_idx || ptr != base_ptr + total_trellis_rows * 33ULL) {
+                throw std::runtime_error("Non-contiguous ngram trellis shard: " + m->name);
+            }
+            total_trellis_rows += static_cast<uint64_t>(m->shape[0]);
         }
-        if (const TensorMeta* m = repo.find(ple_emb + "ngram_heads_vocab_sizes")) {
-            std::memcpy(ecfg.head_vocab_sizes, repo.data_ptr(*m), sizeof(ecfg.head_vocab_sizes));
-        }
-        if (const TensorMeta* m = repo.find(ple_emb + "ngram_heads_offsets")) {
-            std::memcpy(ecfg.head_offsets, repo.data_ptr(*m), sizeof(ecfg.head_offsets));
+
+        const __half* head_bias_fp16 = nullptr;
+        if (const TensorMeta* hb = repo.find(ng_pfx + "head_bias")) {
+            if (hb->dtype == DType::F16) {
+                head_bias_fp16 = static_cast<const __half*>(repo.data_ptr(*hb));
+            }
         }
         owned_engram_ = std::make_unique<TieredEngramStore>();
-        owned_engram_->init(engram_path, total_engram_rows, ecfg);
+        owned_engram_->init_trellis(repo.shard_path(sh0->shard_idx),
+                                    static_cast<uint64_t>(sh0->data_offset),
+                                    head_bias_fp16, total_trellis_rows, ecfg);
         engram_ = owned_engram_.get();
-        std::printf("[LOADER] Mounted TieredEngramStore (Qwen4 exact 16x128 concat): %llu rows (%.2f GB NVMe + 8 GiB S3-FIFO)\n",
-                    static_cast<unsigned long long>(total_engram_rows),
-                    static_cast<double>(total_engram_rows * entry_bytes) / 1e9);
+        std::printf("[LOADER] Mounted Native GPU-Decoded Trellis Engram (K=4 mul1): %llu rows (%.2f GiB NVMe io_uring + 8 GiB S3-FIFO = 81%% coverage)\n",
+                    static_cast<unsigned long long>(total_trellis_rows),
+                    static_cast<double>(total_trellis_rows * 33ULL * 2ULL) / 1073741824.0);
+    } else {
+        const std::string engram_path = (fs::path(model_dir) / "engram.bin").string();
+        uint64_t total_engram_rows = 0;
+        const size_t entry_bytes = 128u * sizeof(uint16_t);
+        if (!fs::exists(engram_path)) {
+            bool has_shards = (repo.find(ng_pfx + "shard_0.weight") != nullptr);
+            if (has_shards) {
+                std::printf("[LOADER] Packing 128 Engram shards -> %s (4 KiB aligned for io_uring)...\n",
+                            engram_path.c_str());
+                std::ofstream ofs(engram_path, std::ios::binary | std::ios::trunc);
+                for (int s = 0; s < 128; ++s) {
+                    std::string k = ng_pfx + "shard_" + std::to_string(s) + ".weight";
+                    if (const TensorMeta* m = repo.find(k)) {
+                        ofs.write(static_cast<const char*>(repo.data_ptr(*m)),
+                                  static_cast<std::streamsize>(m->nbytes));
+                        total_engram_rows += m->nbytes / entry_bytes;
+                    }
+                }
+            }
+        } else {
+            total_engram_rows = fs::file_size(engram_path) / entry_bytes;
+        }
+
+        if (total_engram_rows > 0) {
+            EngramConfig ecfg;
+            ecfg.lru_cache_bytes = 8ULL << 30;
+            ecfg.qwen4_concat_mode = true;
+            ecfg.head_dim = 128;
+            ecfg.eos_token_id = cfg_.eos_token_id;
+            if (const TensorMeta* m = repo.find(ple_emb + "layer_multipliers")) {
+                std::memcpy(ecfg.layer_multipliers, repo.data_ptr(*m), sizeof(ecfg.layer_multipliers));
+            }
+            if (const TensorMeta* m = repo.find(ple_emb + "ngram_heads_vocab_sizes")) {
+                std::memcpy(ecfg.head_vocab_sizes, repo.data_ptr(*m), sizeof(ecfg.head_vocab_sizes));
+            }
+            if (const TensorMeta* m = repo.find(ple_emb + "ngram_heads_offsets")) {
+                std::memcpy(ecfg.head_offsets, repo.data_ptr(*m), sizeof(ecfg.head_offsets));
+            }
+            owned_engram_ = std::make_unique<TieredEngramStore>();
+            owned_engram_->init(engram_path, total_engram_rows, ecfg);
+            engram_ = owned_engram_.get();
+            std::printf("[LOADER] Mounted TieredEngramStore (Qwen4 exact 16x128 concat): %llu rows (%.2f GB NVMe + 8 GiB S3-FIFO)\n",
+                        static_cast<unsigned long long>(total_engram_rows),
+                        static_cast<double>(total_engram_rows * entry_bytes) / 1e9);
+        }
     }
 
     // 3. Upload all 40 layers into RX 9070 XT VRAM

@@ -3049,7 +3049,89 @@ void mtp_chain_prep_next_step_kernel(
     }
 }
 
+__global__ __launch_bounds__(32)
+void engram_decode_mul1_k4_kernel(
+    const uint16_t* __restrict__ packed_rows,
+    const __half* __restrict__ head_bias,
+    __half* __restrict__ out_fp16,
+    int num_heads)
+{
+    const int row_idx = static_cast<int>(blockIdx.x);
+    const int lane    = static_cast<int>(threadIdx.x);  // 0..31 -> elements [4*lane .. 4*lane+3]
+    const int head    = row_idx % num_heads;
+
+    const uint16_t* row_ptr = packed_rows + static_cast<size_t>(row_idx) * 33u;
+    const uint16_t scale_u16 = row_ptr[0];
+    const __half scale_h = *reinterpret_cast<const __half*>(&scale_u16);
+    const __half2 scale2 = __half2half2(scale_h);
+
+    const uint32_t cur  = static_cast<uint32_t>(row_ptr[1 + lane]);
+    const uint32_t prev = static_cast<uint32_t>(__shfl(static_cast<int>(cur), (lane - 1) & 31, 32));
+
+    const uint32_t p1 = (prev >> 4) & 0xFu;
+    const uint32_t p2 = (prev >> 8) & 0xFu;
+    const uint32_t p3 = (prev >> 12) & 0xFu;
+    const uint32_t s0 = cur & 0xFu;
+    const uint32_t s1 = (cur >> 4) & 0xFu;
+    const uint32_t s2 = (cur >> 8) & 0xFu;
+    const uint32_t s3 = (cur >> 12) & 0xFu;
+
+    const uint32_t st0 = s0 | (p3 << 4) | (p2 << 8) | (p1 << 12);
+    const uint32_t st1 = s1 | (s0 << 4) | (p3 << 8) | (p2 << 12);
+    const uint32_t st2 = s2 | (s1 << 4) | (s0 << 8) | (p3 << 12);
+    const uint32_t st3 = s3 | (s2 << 4) | (s1 << 8) | (s0 << 12);
+
+    auto dec_mul1_2 = [](uint32_t w0, uint32_t w1) -> __half2 {
+        const uint32_t x0 = (w0 & 0xffffu) * 0x83DCD12Du;
+        const uint32_t x1 = (w1 & 0xffffu) * 0x83DCD12Du;
+        const uint32_t sum0 = __builtin_amdgcn_sad_u8(x0, 0u, 0x6400u);
+        const uint32_t sum1 = __builtin_amdgcn_sad_u8(x1, 0u, 0x6400u);
+        const uint32_t h01_u32 = __builtin_amdgcn_perm(sum1, sum0, 0x05040100u);
+        const uint32_t k_inv_u32 = 0x1eee1eeeu;
+        const uint32_t k_bias_u32 = 0xc931c931u;
+        const __half2 h01 = *reinterpret_cast<const __half2*>(&h01_u32);
+        const __half2 k_inv = *reinterpret_cast<const __half2*>(&k_inv_u32);
+        const __half2 k_bias = *reinterpret_cast<const __half2*>(&k_bias_u32);
+        return __hfma2(h01, k_inv, k_bias);
+    };
+
+    __half2 v01 = dec_mul1_2(st0, st1);
+    __half2 v23 = dec_mul1_2(st2, st3);
+
+    if (head_bias != nullptr) {
+        const uint2 b_u2 = *reinterpret_cast<const uint2*>(
+            head_bias + static_cast<size_t>(head) * 128u + (lane << 2));
+        const __half2 b01 = *reinterpret_cast<const __half2*>(&b_u2.x);
+        const __half2 b23 = *reinterpret_cast<const __half2*>(&b_u2.y);
+        v01 = __hfma2(v01, scale2, b01);
+        v23 = __hfma2(v23, scale2, b23);
+    } else {
+        v01 = __hmul2(v01, scale2);
+        v23 = __hmul2(v23, scale2);
+    }
+
+    uint2* out_u2 = reinterpret_cast<uint2*>(
+        out_fp16 + static_cast<size_t>(row_idx) * 128u + (lane << 2));
+    *out_u2 = make_uint2(
+        *reinterpret_cast<const uint32_t*>(&v01),
+        *reinterpret_cast<const uint32_t*>(&v23));
+}
+
 }  // namespace
+
+void engram_decode_mul1_k4_fp16(
+    const uint16_t* d_packed_rows,
+    const __half* d_head_bias,
+    __half* d_out_fp16,
+    int M,
+    int num_heads,
+    hipStream_t stream)
+{
+    if (!d_packed_rows || !d_out_fp16 || M <= 0 || num_heads <= 0) return;
+    engram_decode_mul1_k4_kernel<<<dim3(static_cast<unsigned>(M * num_heads)), dim3(32), 0, stream>>>(
+        d_packed_rows, d_head_bias, d_out_fp16, num_heads);
+    HIP_CHECK(hipGetLastError());
+}
 
 void embed_gather_bf16_to_fp16_gpu(
     const uint16_t* d_embed_bf16,

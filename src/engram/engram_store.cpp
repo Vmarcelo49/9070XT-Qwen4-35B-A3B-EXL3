@@ -1,6 +1,7 @@
 #include "engram/engram_store.hpp"
 #include "core/hip_utils.hpp"
 #include "kernels/exl3_codebook.cuh"
+#include "kernels/hyper_conn.hpp"
 
 #include <fcntl.h>
 #include <immintrin.h>
@@ -273,7 +274,7 @@ void UringBatchReader::read_batch(const ReadReq* reqs, int count) {
 // ============================================================================
 // TieredEngramStore (S3-FIFO + FlatKeyMap + AVX2/F16C + Batched io_uring)
 // ============================================================================
-TieredEngramStore::~TieredEngramStore() {
+void TieredEngramStore::reset_state() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
@@ -281,37 +282,38 @@ TieredEngramStore::~TieredEngramStore() {
     cv_req_.notify_one();
     if (worker_.joinable()) worker_.join();
 
-    if (pinned_out_) (void)hipHostFree(pinned_out_);
-    if (cache_slab_) std::free(cache_slab_);
-}
-
-void TieredEngramStore::init(
-    const std::string& packed_engram_path,
-    uint64_t total_rows,
-    const EngramConfig& cfg)
-{
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        stop_ = true;
-    }
-    cv_req_.notify_one();
-    if (worker_.joinable()) worker_.join();
     if (pinned_out_) {
         (void)hipHostFree(pinned_out_);
         pinned_out_ = nullptr;
+    }
+    if (pinned_trellis_) {
+        (void)hipHostFree(pinned_trellis_);
+        pinned_trellis_ = nullptr;
+    }
+    if (d_trellis_buf_) {
+        (void)hipFree(d_trellis_buf_);
+        d_trellis_buf_ = nullptr;
+    }
+    if (d_head_bias_) {
+        (void)hipFree(d_head_bias_);
+        d_head_bias_ = nullptr;
     }
     if (cache_slab_) {
         std::free(cache_slab_);
         cache_slab_ = nullptr;
     }
+    reader_.close();
+    trellis_mode_ = false;
+    trellis_file_offset_ = 0;
+    host_head_bias_.clear();
+    scratch_trellis_locs_.clear();
+}
 
-    cfg_ = cfg;
-    total_rows_ = total_rows;
-    out_vec_bytes_ = static_cast<size_t>(cfg_.embed_dim) * sizeof(uint16_t);  // 4096 B
-    row_bytes_ = cfg_.qwen4_concat_mode ? 4096u : out_vec_bytes_;             // Always 4 KiB NVMe page!
+TieredEngramStore::~TieredEngramStore() {
+    reset_state();
+}
 
-    reader_.open(packed_engram_path, cfg_.uring_queue_depth, cfg_.use_o_direct);
-
+void TieredEngramStore::init_s3fifo_and_worker() {
     cache_capacity_rows_ = cfg_.lru_cache_bytes / row_bytes_;
     if (cache_capacity_rows_ < 128) cache_capacity_rows_ = 128;
 
@@ -344,14 +346,11 @@ void TieredEngramStore::init(
     scratch_rows_.resize(static_cast<size_t>(kMaxBatchM) * kMaxHeads);
     scratch_ptrs_.resize(static_cast<size_t>(kMaxBatchM) * kMaxHeads);
     scratch_counts_.resize(static_cast<size_t>(kMaxBatchM));
-    scratch_miss_reqs_.resize(static_cast<size_t>(kMaxBatchM) * kMaxHeads);
+    scratch_miss_reqs_.resize(static_cast<size_t>(kMaxBatchM) * kMaxHeads * 2);
 
     job_t2_.resize(static_cast<size_t>(kMaxBatchM));
     job_t1_.resize(static_cast<size_t>(kMaxBatchM));
     job_t0_.resize(static_cast<size_t>(kMaxBatchM));
-
-    HIP_CHECK(hipHostMalloc(&pinned_out_, static_cast<size_t>(kMaxBatchM) * out_vec_bytes_,
-                            hipHostMallocDefault));
 
     stats_ = {};
 
@@ -374,6 +373,86 @@ void TieredEngramStore::init(
     has_job_ = false;
     job_done_ = true;
     worker_ = std::thread(&TieredEngramStore::worker_loop, this);
+}
+
+void TieredEngramStore::init(
+    const std::string& packed_engram_path,
+    uint64_t total_rows,
+    const EngramConfig& cfg)
+{
+    reset_state();
+
+    cfg_ = cfg;
+    total_rows_ = total_rows;
+    out_vec_bytes_ = static_cast<size_t>(cfg_.embed_dim) * sizeof(uint16_t);  // 4096 B
+    row_bytes_ = cfg_.qwen4_concat_mode ? 4096u : out_vec_bytes_;             // Always 4 KiB NVMe page!
+
+    reader_.open(packed_engram_path, cfg_.uring_queue_depth, cfg_.use_o_direct);
+    HIP_CHECK(hipHostMalloc(&pinned_out_, static_cast<size_t>(kMaxBatchM) * out_vec_bytes_,
+                            hipHostMallocDefault));
+    init_s3fifo_and_worker();
+}
+
+void TieredEngramStore::init_trellis(
+    const std::string& trellis_file_path,
+    uint64_t trellis_file_offset,
+    const __half* head_bias_fp16,
+    uint64_t total_rows,
+    const EngramConfig& cfg)
+{
+    reset_state();
+    cfg_ = cfg;
+    cfg_.qwen4_concat_mode = true;
+    cfg_.head_dim = 128;
+    total_rows_ = total_rows;
+    out_vec_bytes_ = static_cast<size_t>(cfg_.embed_dim) * sizeof(uint16_t);
+    row_bytes_ = 4096u;  // 4 KiB NVMe O_DIRECT pages (~62 packed 66B rows per page!)
+    trellis_mode_ = true;
+    trellis_file_offset_ = trellis_file_offset;
+
+    const int num_heads = cfg_.heads_per_ngram * 2;
+    if (num_heads <= 0 || num_heads > kMaxHeads || num_heads * 128 != cfg_.embed_dim) {
+        throw std::invalid_argument("TieredEngramStore::init_trellis: expected num_heads * 128 == embed_dim");
+    }
+
+    reader_.open(trellis_file_path, cfg_.uring_queue_depth, cfg_.use_o_direct);
+
+    const size_t bias_elems = static_cast<size_t>(num_heads) * 128u;
+    if (head_bias_fp16 != nullptr) {
+        host_head_bias_.resize(bias_elems);
+        std::memcpy(host_head_bias_.data(), head_bias_fp16, bias_elems * sizeof(uint16_t));
+        HIP_CHECK(hipMalloc(&d_head_bias_, bias_elems * sizeof(__half)));
+        HIP_CHECK(hipMemcpy(d_head_bias_, head_bias_fp16, bias_elems * sizeof(__half), hipMemcpyHostToDevice));
+    }
+
+    const size_t staging_words = static_cast<size_t>(kMaxBatchM) * static_cast<size_t>(num_heads) * kTrellisRowWords;
+    HIP_CHECK(hipHostMalloc(&pinned_trellis_, staging_words * sizeof(uint16_t), hipHostMallocDefault));
+    HIP_CHECK(hipMalloc(&d_trellis_buf_, staging_words * sizeof(uint16_t)));
+    scratch_trellis_locs_.resize(static_cast<size_t>(kMaxBatchM) * kMaxHeads);
+
+    init_s3fifo_and_worker();
+}
+
+void TieredEngramStore::decode_trellis_row_host(const uint16_t* packed33, int head, __half* dst128) const {
+    const float scale = fp16_bits_to_f32(packed33[0]);
+    const uint16_t* stream = packed33 + 1;
+    uint8_t syms[128];
+    for (int i = 0; i < 128; ++i) {
+        syms[i] = static_cast<uint8_t>((stream[i >> 2] >> ((i & 3) * 4)) & 0xFu);
+    }
+    const uint16_t* bias = (!host_head_bias_.empty())
+        ? (host_head_bias_.data() + static_cast<size_t>(head) * 128u)
+        : nullptr;
+    uint16_t* out_u16 = reinterpret_cast<uint16_t*>(dst128);
+    for (int i = 0; i < 128; ++i) {
+        const uint32_t st = static_cast<uint32_t>(syms[i]) |
+                            (static_cast<uint32_t>(syms[(i - 1) & 127]) << 4) |
+                            (static_cast<uint32_t>(syms[(i - 2) & 127]) << 8) |
+                            (static_cast<uint32_t>(syms[(i - 3) & 127]) << 12);
+        const float v = fp16_bits_to_f32(decode_mul1_u16_host(st));
+        const float b = bias ? fp16_bits_to_f32(bias[i]) : 0.0f;
+        out_u16[i] = f32_to_fp16_bits(v * scale + b);
+    }
 }
 
 void TieredEngramStore::push_ghost(uint64_t key) {
@@ -594,6 +673,57 @@ void TieredEngramStore::sum_rows_avx2_f16c(
 
 void TieredEngramStore::gather_rows_to_host(const uint64_t* row_ids, int count, __half* dst_fp16) {
     wait_prefetch_submitted();
+    if (trellis_mode_) {
+        if (++cur_epoch_ == 0) {
+            std::fill(slot_epoch_.begin(), slot_epoch_.end(), 0);
+            cur_epoch_ = 1;
+        }
+        TrellisRowLoc locs[kMaxHeads];
+        UringBatchReader::ReadReq miss_reqs[kMaxHeads * 2];
+        int n_miss = 0;
+        auto get_page = [&](uint64_t page_key) -> uint32_t {
+            uint32_t slot = key_to_slot_.find(page_key);
+            if (slot != FlatKeyMap::kNotFound) {
+                if (slot_freq_[slot] < 3) ++slot_freq_[slot];
+                slot_epoch_[slot] = cur_epoch_;
+                return slot;
+            }
+            uint32_t ns = allocate_slot_s3fifo(page_key);
+            miss_reqs[n_miss++] = {page_key << 12, cache_slab_ + static_cast<size_t>(ns) * 4096u, 4096u};
+            return ns;
+        };
+        for (int h = 0; h < count; ++h) {
+            ++stats_.lookups;
+            const uint64_t file_off = trellis_file_offset_ + (row_ids[h] % total_rows_) * kTrellisRowBytes;
+            const uint64_t p0 = file_off >> 12;
+            const uint16_t off0 = static_cast<uint16_t>(file_off & 4095ULL);
+            const uint16_t len0 = static_cast<uint16_t>(std::min<uint32_t>(kTrellisRowBytes, 4096u - off0));
+            const int before = n_miss;
+            const uint32_t s0 = get_page(p0);
+            const uint32_t s1 = (len0 < kTrellisRowBytes) ? get_page(p0 + 1) : s0;
+            if (n_miss == before) ++stats_.cache_hits;
+            locs[h] = {s0, s1, off0, len0};
+        }
+        if (n_miss > 0) {
+            auto t0 = std::chrono::steady_clock::now();
+            reader_.read_batch(miss_reqs, n_miss);
+            auto t1 = std::chrono::steady_clock::now();
+            stats_.nvme_reads += static_cast<uint64_t>(n_miss);
+            stats_.total_nvme_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+        }
+        uint16_t packed33[kTrellisRowWords];
+        for (int h = 0; h < count; ++h) {
+            const auto& loc = locs[h];
+            uint8_t* dst = reinterpret_cast<uint8_t*>(packed33);
+            std::memcpy(dst, cache_slab_ + static_cast<size_t>(loc.slot0) * 4096u + loc.off0, loc.len0);
+            if (loc.len0 < kTrellisRowBytes) {
+                std::memcpy(dst + loc.len0, cache_slab_ + static_cast<size_t>(loc.slot1) * 4096u,
+                            kTrellisRowBytes - loc.len0);
+            }
+            decode_trellis_row_host(packed33, h, dst_fp16 + static_cast<size_t>(h) * 128u);
+        }
+        return;
+    }
     const uint16_t* row_ptrs[kMaxHeads];
     UringBatchReader::ReadReq miss_reqs[kMaxHeads];
     int n_miss = 0;
@@ -729,11 +859,111 @@ void TieredEngramStore::gather_batch_to_host_impl(
     }
 }
 
+void TieredEngramStore::populate_trellis_batch_slots(
+    const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
+    int M, bool count_in_stats, bool record_locs)
+{
+    int n_miss = 0;
+    if (++cur_epoch_ == 0) {
+        std::fill(slot_epoch_.begin(), slot_epoch_.end(), 0);
+        cur_epoch_ = 1;
+    }
+
+    auto get_page = [&](uint64_t page_key) -> uint32_t {
+        uint32_t slot = key_to_slot_.find(page_key);
+        if (slot != FlatKeyMap::kNotFound) {
+            if (slot_freq_[slot] < 3) ++slot_freq_[slot];
+            slot_epoch_[slot] = cur_epoch_;
+            return slot;
+        }
+        uint32_t ns = allocate_slot_s3fifo(page_key);
+        scratch_miss_reqs_[static_cast<size_t>(n_miss++)] = {
+            page_key << 12, cache_slab_ + static_cast<size_t>(ns) * 4096u, 4096u
+        };
+        return ns;
+    };
+
+    for (int m = 0; m < M; ++m) {
+        uint64_t* rows_m = scratch_rows_.data() + static_cast<size_t>(m) * kMaxHeads;
+        TrellisRowLoc* locs_m = scratch_trellis_locs_.data() + static_cast<size_t>(m) * kMaxHeads;
+        int& cnt_m = scratch_counts_[static_cast<size_t>(m)];
+        hash_ngrams(tok_m2[m], tok_m1[m], tok_cur[m], rows_m, cnt_m);
+        for (int i = 0; i < cnt_m; ++i) {
+            if (count_in_stats) ++stats_.lookups;
+            const uint64_t file_off = trellis_file_offset_ + (rows_m[i] % total_rows_) * kTrellisRowBytes;
+            const uint64_t p0 = file_off >> 12;
+            const uint16_t off0 = static_cast<uint16_t>(file_off & 4095ULL);
+            const uint16_t len0 = static_cast<uint16_t>(std::min<uint32_t>(kTrellisRowBytes, 4096u - off0));
+            const int before = n_miss;
+            const uint32_t s0 = get_page(p0);
+            const uint32_t s1 = (len0 < kTrellisRowBytes) ? get_page(p0 + 1) : s0;
+            if (count_in_stats && n_miss == before) ++stats_.cache_hits;
+            if (record_locs) locs_m[i] = {s0, s1, off0, len0};
+        }
+    }
+
+    if (n_miss > 0) {
+        auto t0 = std::chrono::steady_clock::now();
+        reader_.read_batch(scratch_miss_reqs_.data(), n_miss);
+        auto t1 = std::chrono::steady_clock::now();
+        stats_.nvme_reads += static_cast<uint64_t>(n_miss);
+        stats_.total_nvme_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+}
+
+void TieredEngramStore::gather_trellis_batch_to_pinned(
+    const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
+    int M, uint16_t* dst_trellis)
+{
+    M = std::min(M, kMaxBatchM);
+    const int num_heads = cfg_.heads_per_ngram * 2;
+    const int limit = static_cast<int>(std::min<size_t>(kMaxBatchM, cache_capacity_rows_ / (kMaxHeads * 2)));
+    for (int start = 0; start < M; start += std::max(1, limit)) {
+        const int count = std::min(M - start, std::max(1, limit));
+        const bool gather = (dst_trellis != nullptr);
+        populate_trellis_batch_slots(tok_m2 + start, tok_m1 + start, tok_cur + start,
+                                     count, /*count_in_stats=*/gather, /*record_locs=*/gather);
+        if (!gather) continue;
+        for (int m = 0; m < count; ++m) {
+            const TrellisRowLoc* locs = scratch_trellis_locs_.data() + static_cast<size_t>(m) * kMaxHeads;
+            uint16_t* dst_m = dst_trellis + static_cast<size_t>(start + m) * static_cast<size_t>(num_heads) * kTrellisRowWords;
+            const int cnt = scratch_counts_[static_cast<size_t>(m)];
+            for (int h = 0; h < cnt; ++h) {
+                const auto& loc = locs[h];
+                uint8_t* dst = reinterpret_cast<uint8_t*>(dst_m + static_cast<size_t>(h) * kTrellisRowWords);
+                const uint8_t* p0 = cache_slab_ + static_cast<size_t>(loc.slot0) * 4096u + loc.off0;
+                if (loc.len0 == kTrellisRowBytes) {
+                    std::memcpy(dst, p0, kTrellisRowBytes);
+                } else {
+                    std::memcpy(dst, p0, loc.len0);
+                    std::memcpy(dst + loc.len0,
+                                cache_slab_ + static_cast<size_t>(loc.slot1) * 4096u,
+                                kTrellisRowBytes - loc.len0);
+                }
+            }
+        }
+    }
+}
+
 void TieredEngramStore::gather_batch_to_host(
     const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
     int M, __half* dst_fp16)
 {
     wait_prefetch_submitted();
+    if (trellis_mode_) {
+        M = std::min(M, kMaxBatchM);
+        const int num_heads = cfg_.heads_per_ngram * 2;
+        gather_trellis_batch_to_pinned(tok_m2, tok_m1, tok_cur, M, pinned_trellis_);
+        for (int m = 0; m < M; ++m) {
+            const uint16_t* src_m = pinned_trellis_ + static_cast<size_t>(m) * static_cast<size_t>(num_heads) * kTrellisRowWords;
+            __half* out_m = dst_fp16 + static_cast<size_t>(m) * cfg_.embed_dim;
+            for (int h = 0; h < num_heads; ++h) {
+                decode_trellis_row_host(src_m + static_cast<size_t>(h) * kTrellisRowWords,
+                                        h, out_m + static_cast<size_t>(h) * 128u);
+            }
+        }
+        return;
+    }
     gather_batch_to_host_impl(tok_m2, tok_m1, tok_cur, M, dst_fp16);
 }
 
@@ -743,6 +973,61 @@ bool TieredEngramStore::try_stage_cached_batch(
 {
     if (M <= 0 || M > kMaxBatchM) return false;
     wait_prefetch_submitted();
+    if (trellis_mode_) {
+        const int num_heads = cfg_.heads_per_ngram * 2;
+        uint64_t total_lookups = 0;
+        for (int m = 0; m < M; ++m) {
+            uint64_t* rows_m = scratch_rows_.data() + static_cast<size_t>(m) * kMaxHeads;
+            TrellisRowLoc* locs_m = scratch_trellis_locs_.data() + static_cast<size_t>(m) * kMaxHeads;
+            int& cnt_m = scratch_counts_[static_cast<size_t>(m)];
+            hash_ngrams(tok_m2[m], tok_m1[m], tok_cur[m], rows_m, cnt_m);
+            for (int h = 0; h < cnt_m; ++h) {
+                const uint64_t file_off = trellis_file_offset_ + (rows_m[h] % total_rows_) * kTrellisRowBytes;
+                const uint64_t p0 = file_off >> 12;
+                const uint16_t off0 = static_cast<uint16_t>(file_off & 4095ULL);
+                const uint16_t len0 = static_cast<uint16_t>(std::min<uint32_t>(kTrellisRowBytes, 4096u - off0));
+                const uint32_t s0 = key_to_slot_.find(p0);
+                if (s0 == FlatKeyMap::kNotFound) return false;
+                uint32_t s1 = s0;
+                if (len0 < kTrellisRowBytes) {
+                    s1 = key_to_slot_.find(p0 + 1);
+                    if (s1 == FlatKeyMap::kNotFound) return false;
+                }
+                locs_m[h] = {s0, s1, off0, len0};
+                ++total_lookups;
+            }
+        }
+        stats_.lookups += total_lookups;
+        stats_.cache_hits += total_lookups;
+        ++stats_.inline_fast_batches;
+
+        for (int m = 0; m < M; ++m) {
+            const TrellisRowLoc* locs = scratch_trellis_locs_.data() + static_cast<size_t>(m) * kMaxHeads;
+            uint16_t* dst_m = pinned_trellis_ + static_cast<size_t>(m) * static_cast<size_t>(num_heads) * kTrellisRowWords;
+            const int cnt = scratch_counts_[static_cast<size_t>(m)];
+            for (int h = 0; h < cnt; ++h) {
+                const auto& loc = locs[h];
+                if (slot_freq_[loc.slot0] < 3) ++slot_freq_[loc.slot0];
+                uint8_t* dst = reinterpret_cast<uint8_t*>(dst_m + static_cast<size_t>(h) * kTrellisRowWords);
+                const uint8_t* p0 = cache_slab_ + static_cast<size_t>(loc.slot0) * 4096u + loc.off0;
+                if (loc.len0 == kTrellisRowBytes) {
+                    std::memcpy(dst, p0, kTrellisRowBytes);
+                } else {
+                    if (slot_freq_[loc.slot1] < 3) ++slot_freq_[loc.slot1];
+                    std::memcpy(dst, p0, loc.len0);
+                    std::memcpy(dst + loc.len0,
+                                cache_slab_ + static_cast<size_t>(loc.slot1) * 4096u,
+                                kTrellisRowBytes - loc.len0);
+                }
+            }
+        }
+        const size_t copy_bytes = static_cast<size_t>(M) * static_cast<size_t>(num_heads) *
+                                  kTrellisRowWords * sizeof(uint16_t);
+        HIP_CHECK(hipMemcpyAsync(d_trellis_buf_, pinned_trellis_, copy_bytes,
+                                 hipMemcpyHostToDevice, compute_stream));
+        engram_decode_mul1_k4_fp16(d_trellis_buf_, d_head_bias_, d_gpu_dst, M, num_heads, compute_stream);
+        return true;
+    }
 
     const size_t entry_bytes = cfg_.qwen4_concat_mode
         ? (static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t))
@@ -817,6 +1102,71 @@ bool TieredEngramStore::try_stage_cached_batch(
 void TieredEngramStore::prewarm_sequence(const int32_t* tokens, size_t len, bool count_in_stats) {
     if (!tokens || len == 0) return;
     wait_prefetch_submitted();
+
+    if (trellis_mode_) {
+        std::vector<UringBatchReader::ReadReq> reqs;
+        reqs.reserve(std::min<size_t>(len * 16, 4096));
+        if (++cur_epoch_ == 0) {
+            std::fill(slot_epoch_.begin(), slot_epoch_.end(), 0);
+            cur_epoch_ = 1;
+        }
+        auto touch_page = [&](uint64_t page_key) -> bool {
+            uint32_t slot = key_to_slot_.find(page_key);
+            if (slot != FlatKeyMap::kNotFound) {
+                if (slot_freq_[slot] < 3) ++slot_freq_[slot];
+                slot_epoch_[slot] = cur_epoch_;
+                return true;
+            }
+            uint32_t ns = allocate_slot_s3fifo(page_key);
+            reqs.push_back({page_key << 12, cache_slab_ + static_cast<size_t>(ns) * 4096u, 4096u});
+            return false;
+        };
+        uint64_t rows[kMaxHeads];
+        size_t epoch_start = 0;
+        for (size_t idx = 0; idx < len; ++idx) {
+            int32_t t2 = (idx >= 2) ? tokens[idx - 2] : cfg_.eos_token_id;
+            int32_t t1 = (idx >= 1) ? tokens[idx - 1] : cfg_.eos_token_id;
+            int32_t t0 = tokens[idx];
+            int cnt = 0;
+            hash_ngrams(t2, t1, t0, rows, cnt);
+            for (int h = 0; h < cnt; ++h) {
+                const uint64_t file_off = trellis_file_offset_ + (rows[h] % total_rows_) * kTrellisRowBytes;
+                const uint64_t p0 = file_off >> 12;
+                const uint32_t off0 = static_cast<uint32_t>(file_off & 4095ULL);
+                bool hit = touch_page(p0);
+                if (off0 + kTrellisRowBytes > 4096u) hit = touch_page(p0 + 1) && hit;
+                if (count_in_stats) {
+                    ++stats_.lookups;
+                    if (hit) ++stats_.cache_hits;
+                }
+            }
+            if (reqs.size() >= 2048 || idx + 1 - epoch_start >= cache_capacity_rows_ / (kMaxHeads * 2)) {
+                epoch_start = idx + 1;
+                auto t_a = std::chrono::steady_clock::now();
+                reader_.read_batch(reqs.data(), static_cast<int>(reqs.size()));
+                auto t_b = std::chrono::steady_clock::now();
+                if (count_in_stats) {
+                    stats_.nvme_reads += reqs.size();
+                    stats_.total_nvme_us += std::chrono::duration<double, std::micro>(t_b - t_a).count();
+                }
+                reqs.clear();
+                if (++cur_epoch_ == 0) {
+                    std::fill(slot_epoch_.begin(), slot_epoch_.end(), 0);
+                    cur_epoch_ = 1;
+                }
+            }
+        }
+        if (!reqs.empty()) {
+            auto t_a = std::chrono::steady_clock::now();
+            reader_.read_batch(reqs.data(), static_cast<int>(reqs.size()));
+            auto t_b = std::chrono::steady_clock::now();
+            if (count_in_stats) {
+                stats_.nvme_reads += reqs.size();
+                stats_.total_nvme_us += std::chrono::duration<double, std::micro>(t_b - t_a).count();
+            }
+        }
+        return;
+    }
 
     const size_t entry_bytes = cfg_.qwen4_concat_mode
         ? (static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t))
@@ -969,7 +1319,20 @@ void TieredEngramStore::worker_loop() {
         }
 
         if (prewarm_only) {
-            gather_batch_to_host_impl(t2.data(), t1.data(), t0.data(), M, nullptr);
+            if (trellis_mode_) {
+                gather_trellis_batch_to_pinned(t2.data(), t1.data(), t0.data(), M, nullptr);
+            } else {
+                gather_batch_to_host_impl(t2.data(), t1.data(), t0.data(), M, nullptr);
+            }
+        } else if (trellis_mode_) {
+            const int num_heads = cfg_.heads_per_ngram * 2;
+            gather_trellis_batch_to_pinned(t2.data(), t1.data(), t0.data(), M, pinned_trellis_);
+            const size_t copy_bytes = static_cast<size_t>(M) * static_cast<size_t>(num_heads) *
+                                      kTrellisRowWords * sizeof(uint16_t);
+            HIP_CHECK(hipMemcpyAsync(d_trellis_buf_, pinned_trellis_, copy_bytes,
+                                     hipMemcpyHostToDevice, stream));
+            engram_decode_mul1_k4_fp16(d_trellis_buf_, d_head_bias_, dst, M, num_heads, stream);
+            if (ev) HIP_CHECK(hipEventRecord(ev, stream));
         } else {
             gather_batch_to_host_impl(t2.data(), t1.data(), t0.data(), M, pinned_out_);
 

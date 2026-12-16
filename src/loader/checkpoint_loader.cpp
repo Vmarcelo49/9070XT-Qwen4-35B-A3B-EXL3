@@ -78,10 +78,12 @@ CheckpointInventory inspect_qwen4_checkpoint(const SafetensorsRepo& repo) {
         inv.host_embed_bytes += emb->nbytes;
     }
     for (int s = 0; s < 128; ++s) {
-        std::string key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_" +
-                          std::to_string(s) + ".weight";
-        if (const auto* sh = repo.find(key)) {
+        const std::string base = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_" +
+                                 std::to_string(s);
+        if (const auto* sh = repo.find(base + ".weight")) {
             inv.host_engram_bytes += sh->nbytes;
+        } else if (const auto* sh_t = repo.find(base + ".trellis")) {
+            inv.host_engram_bytes += sh_t->nbytes;
         }
     }
 

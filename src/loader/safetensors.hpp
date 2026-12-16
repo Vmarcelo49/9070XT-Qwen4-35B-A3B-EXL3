@@ -72,6 +72,7 @@ public:
 
     size_t num_tensors() const { return tensors_.size(); }
     size_t num_shards() const { return shards_.size(); }
+    const std::string& shard_path(int shard_idx) const { return shards_.at(static_cast<size_t>(shard_idx)).path; }
 
 private:
     struct MappedShard {

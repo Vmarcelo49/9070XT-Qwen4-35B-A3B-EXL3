@@ -1481,6 +1481,79 @@ bool test_hc_int8_parity() {
     return ok;
 }
 
+bool test_engram_trellis_decode_parity() {
+    constexpr int M = 4;
+    constexpr int H = 16;
+    constexpr int D = 128;
+    std::mt19937 rng(202605);
+    std::uniform_int_distribution<uint32_t> u16_dist(0, 65535);
+    std::normal_distribution<float> f_dist(0.0f, 0.1f);
+
+    std::vector<uint16_t> h_packed(static_cast<size_t>(M * H) * 33u);
+    for (int r = 0; r < M * H; ++r) {
+        h_packed[r * 33u + 0] = f32_to_fp16_bits(0.15f + 0.2f * static_cast<float>(r & 7) / 7.0f);
+        for (int w = 1; w < 33; ++w) {
+            h_packed[r * 33u + w] = static_cast<uint16_t>(u16_dist(rng));
+        }
+    }
+    std::vector<uint16_t> h_bias(H * D);
+    for (auto& b : h_bias) b = f32_to_fp16_bits(f_dist(rng));
+
+    // CPU reference matching ExLlamaV3 ngram_codec.py
+    std::vector<uint16_t> h_ref(M * H * D);
+    for (int r = 0; r < M * H; ++r) {
+        const int head = r % H;
+        const float scale = fp16_bits_to_f32(h_packed[r * 33u]);
+        const uint16_t* stream = h_packed.data() + r * 33u + 1;
+        uint8_t syms[128];
+        for (int i = 0; i < 128; ++i) {
+            syms[i] = static_cast<uint8_t>((stream[i >> 2] >> ((i & 3) * 4)) & 0xFu);
+        }
+        for (int i = 0; i < 128; ++i) {
+            const uint32_t st = static_cast<uint32_t>(syms[i]) |
+                                (static_cast<uint32_t>(syms[(i - 1) & 127]) << 4) |
+                                (static_cast<uint32_t>(syms[(i - 2) & 127]) << 8) |
+                                (static_cast<uint32_t>(syms[(i - 3) & 127]) << 12);
+            const float v = fp16_bits_to_f32(decode_mul1_u16_host(st));
+            const float b = fp16_bits_to_f32(h_bias[head * D + i]);
+            h_ref[r * D + i] = f32_to_fp16_bits(v * scale + b);
+        }
+    }
+
+    uint16_t* d_packed = nullptr;
+    __half *d_bias = nullptr, *d_out = nullptr;
+    HIP_CHECK(hipMalloc(&d_packed, h_packed.size() * 2));
+    HIP_CHECK(hipMalloc(&d_bias,   h_bias.size() * 2));
+    HIP_CHECK(hipMalloc(&d_out,    h_ref.size() * 2));
+    HIP_CHECK(hipMemcpy(d_packed, h_packed.data(), h_packed.size() * 2, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_bias,   h_bias.data(),   h_bias.size() * 2,   hipMemcpyHostToDevice));
+
+    engram_decode_mul1_k4_fp16(d_packed, d_bias, d_out, M, H);
+    HIP_CHECK(hipDeviceSynchronize());
+
+    std::vector<uint16_t> h_gpu(h_ref.size());
+    HIP_CHECK(hipMemcpy(h_gpu.data(), d_out, h_gpu.size() * 2, hipMemcpyDeviceToHost));
+
+    double max_abs = 0.0, se = 0.0, sr = 0.0;
+    for (size_t i = 0; i < h_ref.size(); ++i) {
+        double a = fp16_bits_to_f32(h_ref[i]);
+        double b = fp16_bits_to_f32(h_gpu[i]);
+        double d = std::abs(a - b);
+        max_abs = std::max(max_abs, d);
+        se += d * d;
+        sr += a * a;
+    }
+    double rel_l2 = std::sqrt(se / std::max(sr, 1e-12));
+    bool ok = std::isfinite(rel_l2) && max_abs <= 1e-3 && rel_l2 < 1e-3;
+    std::printf("[ENGRAM_TRELLIS_GPU] M=%d H=%d max_abs=%.6f rel_l2=%.6f %s\n",
+                M, H, max_abs, rel_l2, ok ? "PASS" : "FAIL");
+
+    HIP_CHECK(hipFree(d_packed));
+    HIP_CHECK(hipFree(d_bias));
+    HIP_CHECK(hipFree(d_out));
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1496,6 +1569,7 @@ int main() {
     ok &= test_ple_gate_conv_fuse();
     ok &= test_qwen4_exact_ops();
     ok &= test_hc_int8_parity();
+    ok &= test_engram_trellis_decode_parity();
     std::printf("--------------------------------------------------------------------------------\n");
     std::printf("PHASE 2 SUITE: %s\n", ok ? "ALL PASSED" : "FAILED");
     return ok ? 0 : 1;
