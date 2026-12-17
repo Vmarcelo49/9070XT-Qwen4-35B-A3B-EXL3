@@ -1,0 +1,15 @@
+build,tokens,cold_ms,warm_ms,cold_tok_s,tier
+baseline,504,95.13,10.85,5298.0,tier1_snapshot
+baseline,1036,212.83,10.85,4867.7,tier1_snapshot
+baseline,2104,415.75,10.92,5060.7,tier1_snapshot
+baseline,4282,970.42,10.82,4412.5,tier1_snapshot
+baseline,8281,1890.66,10.74,4380.0,tier1_snapshot
+baseline,16737,3814.10,10.15,4388.2,tier1_snapshot
+baseline,33738,7662.65,8.98,4402.9,tier1_snapshot
+current,504,92.84,10.82,5428.7,tier1_snapshot
+current,1036,210.50,10.97,4921.6,tier1_snapshot
+current,2104,412.33,10.84,5102.7,tier1_snapshot
+current,4282,812.94,10.88,5267.3,tier1_snapshot
+current,8281,1499.98,10.70,5520.7,tier1_snapshot
+current,16737,3251.96,10.36,5146.7,tier1_snapshot
+current,33738,6436.15,9.35,5242.0,tier1_snapshot

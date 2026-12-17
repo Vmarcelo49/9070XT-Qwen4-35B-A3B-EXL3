@@ -1,29 +1,24 @@
 # Qwen4-HIP Inference Engine (`gfx1201`)
 
-A standalone **C++20 + HIP** LLM inference engine and multi-protocol HTTP server engineered to run **35B-A3B EXL3 models** ([`Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-16GB`](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-16GB) and [`Mia-AiLab/Cyber-Frost-35B-EXL3-v2-16GB`](https://huggingface.co/Mia-AiLab/Cyber-Frost-35B-EXL3-v2-16GB)) at **full 327,680 (320K) context + Vision** inside a single **16 GB AMD Radeon RX 9070 XT (`gfx1201`, RDNA 4)** GPU with zero GTT spillover and zero Python overhead in the hot path.
+A **C++20 and HIP** inference engine and HTTP server for the **AMD Radeon RX 9070 XT 16 GB** (RDNA 4). It supports a 327,680-token context and vision with [Qwen4 EXL3 v3](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-16GB) and [Cyber-Frost EXL3 v2](https://huggingface.co/Mia-AiLab/Cyber-Frost-35B-EXL3-v2-16GB). The engine keeps the Engram table in host memory when RAM permits.
 
-On the **RX 9070 XT 16 GB**, the five-prompt evaluation reaches **343.6 tok/s greedy** and **344.1 tok/s sampled** on [Qwen4 EXL3 v3](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-16GB). [Cyber-Frost EXL3 v2](https://huggingface.co/Mia-AiLab/Cyber-Frost-35B-EXL3-v2-16GB) reaches **346.6** and **344.0 tok/s**. Both use the default adaptive draft depth with full-vocabulary target verification.
+## Performance Highlights (`gfx1201`, 320K Context)
 
-![Qwen4 and Cyber-Frost decode speed on the RX 9070 XT with historical Qwen4 quality results](benchmarks/01_hero_speed_and_quality.png)
+Measured on an **AMD Radeon RX 9070 XT 16 GB** (`ROCm 10.1`, Core Ultra 5 230F, 22 GiB RAM, 100% RAM-resident Trellis Engram). See **[benchmarks/README.md](benchmarks/README.md)** for the full methodology, context scaling, GuideLLM batching, agent reuse, and reproducibility commands.
 
-## Performance on the RX 9070 XT 16 GB
+| Metric | Baseline (`b45135d`) | Current | Change |
+| :--- | ---: | ---: | ---: |
+| Qwen4 v3 live decode, sampled / greedy (`--eval`, 320K) | 344.1 / 343.6 tok/s | **360.3 / 354.9 tok/s** | **+4.7% / +3.3%** |
+| Cyber-Frost v2 live decode, sampled / greedy (`--eval`, 320K) | 344.0 / 346.6 tok/s | **354.1 / 358.3 tok/s** | **+2.9% / +3.4%** |
+| 33,738-token cold HTTP prefill (`Vision`, 8 slots) | 7.66 s (4,403 tok/s) | **6.44 s (5,242 tok/s)** | **+19.1%** |
+| 128K shared-repo new question TTFT (warm prefix cache) | 27.9 s | **0.55–0.59 s** | **47–51× faster** |
+| Concurrent serving, 4 short streams (`--continuous-batch 4`) | 226.7 tok/s · 1,680 ms TTFT | **322.5 tok/s · 72.9 ms TTFT** | **+42.3% · 23× TTFT** |
+| Interleaved agent branches, alternating turns | 831.9 ms TTFT | **39.2 ms TTFT** | **21× faster** |
+| Free VRAM at 320K (`Vision`, `batch=1` / `batch=4`) | 1.42 GiB / — | **1.24 GiB / 1.00 GiB** | fits 16 GiB |
 
-Each live decode rate is the median of three fresh processes with a 327,680-token window and the Engram table in RAM. The [benchmark report](benchmarks/README.md) includes the task breakdown, settings, run-to-run variation and fixed-position measurements.
+![Live speculative decode throughput and 8K-320K prefill scaling on RX 9070 XT](benchmarks/figures/01_overview_decode_and_prefill.png)
 
-| Metric | Baseline `4b94a5a` | Optimized |
-| --- | ---: | ---: |
-| Qwen4 v3 greedy / sampled | 307.7 / 306.1 tok/s | **343.6 / 344.1 tok/s** |
-| Cyber-Frost v2 greedy / sampled | 309.5 / 305.7 tok/s | **346.6 / 344.0 tok/s** |
-| Qwen4 time to first token, 47-token algebra prompt, greedy | 38.5 ms | **31.2 ms** |
-| Qwen4 time to first token, 33,738-token HTTP prompt | 8.32 s | **7.67 s** |
-| Qwen4 single-token decode near 320K | 141.6 tok/s | **154.6 tok/s** |
-| Free VRAM after the 320K HTTP sweep with vision enabled | 1.49 GiB | **1.42 GiB** |
-
-The MTP draft head uses a 60.6 MiB sign index to rank vocabulary blocks, then computes the original EXL3 logits on 128 selected blocks. Sampling uses the draft distribution actually proposed. The target still checks every vocabulary entry. Draft choices and generated text can change, including with a fixed seed. Set `QWEN4_MTP_SHORTLIST=0` to use the full draft head.
-
-Upstream BF16 fidelity for `Qwen4-35B-A3B-EXL3-v3-16GB` (`2.5 bpw`, `12.03 GiB` GPU text weights) measures **0.03576 KL** (`−14.3%` vs EXL3 v2), **94.49% Top-1 agreement**, and **1.9850 vs 1.9880 BF16 PPL** across 128,946 held-out tokens (`Cyber-Frost-35B-EXL3-v2-16GB`: **0.0320 KL**, **94.14% Top-1**). The historical v1 competition suite recorded 90.0% on AIME 2025, 86.0% on GPQA Diamond, and 63.3% on LiveCodeBench v6 at `xhigh`.
-
-See **[benchmarks/README.md](benchmarks/README.md)** for full context sweeps, prompt-processing/TTFT tables, per-workload numbers, VRAM breakdowns, fidelity tables, and reproducibility commands.
+Upstream BF16 fidelity for `Qwen4-35B-A3B-EXL3-v3-16GB` (`2.5 bpw`, `12.03 GiB` GPU weights) measures **0.03576 KL**, **94.49% Top-1 agreement**, and **1.9850 vs. 1.9880 BF16 PPL** across 128,946 held-out tokens (`Cyber-Frost-35B-EXL3-v2-16GB`: **0.0320 KL**, **94.14% Top-1**). The reference v1 competition suite recorded **90.0%** on AIME 2025, **86.0%** on GPQA Diamond, and **63.3%** on LiveCodeBench v6 at `xhigh`.
 
 ---
 
@@ -31,12 +26,13 @@ See **[benchmarks/README.md](benchmarks/README.md)** for full context sweeps, pr
 
 See [DESIGN.md](DESIGN.md) for the full architectural deep dive.
 
-- **RDNA 4 (`gfx1201`) EXL3 v3/v2 Kernels & Mixed-BPW MoE:** Custom Wave32 EXL3 GEMV and `gfx12` `16×16×16` WMMA kernels supporting both `mul1` (`__builtin_amdgcn_sad_u8`) and `mcg` codebooks across `2 / 2.5 / 3 / 4 / 5 / 6 / 8 bpw`, prefill chunks up to 512 tokens, 16- or 32-row routed MoE tiles, and template-pruned decode dispatch.
+- **RDNA 4 (`gfx1201`) EXL3 v3/v2 Kernels & Mixed-BPW MoE:** Custom Wave32 EXL3 GEMV and `gfx12` `16×16×16` WMMA kernels supporting both `mul1` (`__builtin_amdgcn_sad_u8`) and `mcg` codebooks across `2 / 2.5 / 3 / 4 / 5 / 6 / 8 bpw`, prefill chunks up to 2,048 tokens, 16-, 32- or 64-row routed MoE tiles, and template-pruned decode dispatch.
 - **Load-Time INT8 Hyper-Connections (`QWEN4_HC_INT8`):** Quantizes the dense FP16/BF16 Hyper-Connection projections to per-row offset-128 INT8 at load time (`QWEN4_HC_INT8=1` default) with fused RDNA 4 GEMV/WMMA kernels, cutting decode memory traffic and freeing VRAM.
 - **3:1 Hybrid Attention + Exact Dynamic QSA Indexer:**
   - `30` **Gated DeltaNet** linear-attention layers with `O(1)` FP32 recurrent state (`~61 MiB` total across any context length).
   - `10` **Full-Attention + QSA** layers (`16` Q / `2` KV heads, `head_dim=256`, INT4 group-32 paged KV cache) with exact `fdot2` + `11/10/11-bit` warp radix + Wave32 bitonic **Top-512** block selection (`>2K` context).
 - **Fused HIP-Graph MTP Speculative Decoding:** Native `mtp.layers.0` drafting (`K=1..3` / adaptive `auto` via mapped pinned `embed_tokens`), 2-stage multi-block parallel sampling & verification (`[DEVMETA_SPEC] TVD=0.0116`), and partial commits that keep verified tokens on a rejection.
+  - The MTP draft head uses a 60.6 MiB sign index to rank vocabulary blocks, then computes the original EXL3 logits on 128 selected blocks. Sampling uses the draft distribution actually proposed. The target still checks every vocabulary entry. Draft choices and generated text can change, including with a fixed seed. Set `QWEN4_MTP_SHORTLIST=0` to use the full draft head.
 - **100% RAM-Resident GPU-Decoded Trellis Engram:** Loads the compact `9.83 GiB` `ngram_embedding.safetensors` (`160M` rows, `4.2×` smaller than `40.96 GB` BF16 `engram.bin`) into host RAM in `~1.8 s` (`5.7–6.0 GB/s`) via 2-thread 4 MiB `O_DIRECT` preload after releasing uploaded GPU shard pages (`MADV_DONTNEED`), then decodes rows bit-exactly on GPU (`2.26 µs` RDNA 4 kernel, `max_abs=0.000000`) for `100.0%` hit rate and `0` runtime NVMe reads (with automatic `QD=256` `io_uring` + S3-FIFO fallback on smaller-RAM hosts and legacy `engram.bin` support).
 - **Effort-Invariant Prefix Cache:** `32`-slot pre-pooled pinned-RAM snapshot cache supporting mid-conversation thinking-level switches (`off`/`low`/`high`/`xhigh`) without invalidating prior turn KV/recurrent state.
 - **Layer-Streamed Qwen4-VL Vision:** Offloads the `0.83 GiB` BF16 Vision tower (`model.visual.*`) to pinned host RAM and streams weights layer-by-layer (`58.52 MiB` transient VRAM vs. `851.77 MiB` whole-tower, bit-exact parity) with PNG, JPEG, WebP, BMP, PPM, and GIF decoding.
@@ -112,6 +108,7 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `--effort <level>` | `high` | Default thinking effort: `off`, `low`, `high`, or `xhigh` |
 | `--no-vision` | off | Skip pinned Vision tower loading (text-only) |
 | `--prefix-cache-slots <N>` | `32` | Number of Tier 1 pinned-RAM prefix snapshots |
+| `--continuous-batch <N>` | `1` | Allow 2–4 concurrent text decoders on one model with HIP graphs. Each enabled row costs about 62 MiB of additional VRAM. |
 | `--extra-model <id=dir>` | — | Register extra checkpoint(s) for HTTP hot-swap |
 | `--no-prefix-cache` / `--no-hip-graph` / `--no-batched-prefill` / `--no-speculative` | enabled | Disable individual runtime subsystems for ablation/debugging |
 | `QWEN4_HC_INT8` | `1` | Load-time per-row INT8 Hyper-Connection projections (`1` enabled, `0` FP16) |
@@ -121,6 +118,21 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `QWEN4_MTP_SHORTLIST` | `128` | Number of 128-token blocks to rescore per draft. Set to `0` for full-vocabulary drafts. The index is skipped with `--no-speculative`, unsupported heads or insufficient VRAM. |
 | `QWEN4_MTP_CASE1_RECOVERY` | `1` | Keep accepted rows after a rejection (`1`, about 4.4 MiB extra VRAM) or roll back and replay them (`0`) |
 | `QWEN4_MTP_ROPE_SHIFT` | `0` | Optional integer RoPE position offset for MTP layer |
+
+For standalone servers handling overlapping text requests, try `--continuous-batch 4`.
+The server admits requests in arrival order when their combined input and output budgets
+fit the paged KV pool. Prompt processing stays serial. A lone request uses speculative
+decoding until a second request fits. The group then shares weight reads and generates
+one token per active request per step. New prompts can fill vacated rows. Prompt
+snapshots remain usable, while grouped decode skips saving generated continuations.
+Vision and compaction take exclusive access to the engine.
+
+Use `timings.batched_decode_tokens` in non-streaming Chat responses and
+`engine.batched_decode_tokens` in `/v1/metrics` to check actual overlap.
+Two simultaneous streams can have lower combined throughput than one speculative
+stream. Keep the default for one-request leases or for minimum single-request latency.
+Run `python3 tests/test_continuous_batch.py --model-dir /path/to/model` to check
+the HTTP adapters, late arrivals and disconnects on a checkpoint.
 
 ---
 
@@ -135,6 +147,14 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | **Anthropic Messages** | `POST /v1/messages` · `POST /v1/messages/count_tokens` |
 
 All streaming endpoints support SSE (`text/event-stream`), tool calling, structured `reasoning_content` / `<think>` parsing, mid-conversation reasoning-effort switching, and multimodal image inputs.
+
+For uncached or non-speculative measurements, set `"use_prefix_cache": false` or
+`"use_speculative_decode": false` on a Completions, Chat, Responses or Messages
+generation request. Omit either field to use the corresponding server default.
+
+Model discovery lists `none`, `low`, `high` and `xhigh`. For compatibility the
+server accepts `medium` as an alias for `high`. Select `low` explicitly for
+shorter reasoning, or `off` / `none` to disable thinking.
 
 ---
 
@@ -160,11 +180,15 @@ Ten C++ test/benchmark binaries are built alongside `qwen4_server`:
 ```
 
 Python evaluation and integration scripts live in [scripts/](scripts/):
+- [scripts/bench_agent_latency.py](scripts/bench_agent_latency.py) — Interleaved coding prompts, long histories and snapshot counts
+- [scripts/bench_agent_context.py](scripts/bench_agent_context.py) — Branch from a shared report near the context limit and measure page eviction
+- [scripts/bench_omp_tool_paths.py](scripts/bench_omp_tool_paths.py) — Seeded file path accuracy and tool-call latency with an isolated OMP request
 - [scripts/bench_prefix_cache.py](scripts/bench_prefix_cache.py) — Cold prefill and Tier 1 prefix-cache TTFT sweep
 - [scripts/eval_competition_suites.py](scripts/eval_competition_suites.py) — AIME 2025, GPQA Diamond, and LiveCodeBench v6 runner
 - [scripts/eval_thinking_efforts.py](scripts/eval_thinking_efforts.py) — Multi-domain reasoning-effort evaluation suite
+- [scripts/test_omp_effort.py](scripts/test_omp_effort.py) — Verify OMP reasoning controls on all three protocols against a local recorder
 - [scripts/test_omp_integration.py](scripts/test_omp_integration.py) — End-to-end multimodal & multi-protocol HTTP integration tests
-- [scripts/plot_benchmarks.py](scripts/plot_benchmarks.py) — Reproducible generator for the 6 benchmark charts in [benchmarks/](benchmarks/)
+- [scripts/plot_benchmarks.py](scripts/plot_benchmarks.py) — Validate the measurements and render the benchmark figures
 
 ---
 
@@ -175,8 +199,10 @@ Python evaluation and integration scripts live in [scripts/](scripts/):
 ├── CMakeLists.txt           # C++20 + HIP build configuration (default gfx1201)
 ├── DESIGN.md                # Hardware constraints, memory layout, and kernel design spec
 ├── README.md                # Project overview and quick start
-├── benchmarks/              # Benchmark reports, measurements and six PNG charts
-│   └── README.md
+├── benchmarks/              # Single-source benchmark report, data/, and figures/
+│   ├── README.md
+│   ├── data/                # Verified CSV / JSON / JSONL measurements
+│   └── figures/             # Unified report charts rendered by scripts/plot_benchmarks.py
 ├── scripts/                 # Evaluation runners, OMP integration suite, and chart generator
 ├── src/
 │   ├── cache/               # Effort-invariant Tier 0/Tier 1 prefix & CoW KV page cache
@@ -208,3 +234,21 @@ including idle time. Stop the process before switching to a different GPU
 engine. Ordinary standalone installations without the directory are unchanged.
 
 Use `python3 tests/test_host_gpu.py build/qwen4_server` to check the refusal paths.
+
+### Managed prefix reuse
+
+The optional supervisor protocol uses a private socketpair (`QWEN4_LEASE_FD`).
+By default a 64-byte lease key opens a fresh listener. Sending `!` closes it,
+joins the handlers, clears the caches and returns `OK\n`.
+
+A supervisor that authenticates callers may set `QWEN4_LEASE_SCOPED=1` and
+append a 64-character lowercase hexadecimal cache scope to **every** key.
+Only consecutive leases with the same nonzero scope on the same worker can
+reuse prefix snapshots, tokenizer entries and draft state. All zeros request
+an isolated lease. A scope change clears the caches before the next listener
+opens. Each lease still needs a fresh random key and gets a new conversation
+store and vision cache. Never take the scope from a client-controlled field.
+On cancellation or failed reset the supervisor must discard the worker.
+
+Run `python3 tests/test_lease_cache.py --model-dir "$MODEL_DIR"` to check both
+protocols. Omit the model directory for synthetic weights with `build/tokenizer.json`.

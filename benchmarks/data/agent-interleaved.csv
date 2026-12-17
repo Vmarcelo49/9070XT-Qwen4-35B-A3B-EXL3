@@ -1,0 +1,17 @@
+build,case,slots,tokens,cached,prefilled,ttft_ms,elapsed_ms,tier,saved,evicted
+baseline,alpha-0,2,2913,0,2913,756.5,757.75,miss,10,10
+baseline,beta-0,2,2913,0,2913,744.42,745.22,miss,10,10
+baseline,alpha-1,2,2937,0,2937,804.81,805.67,miss,12,12
+baseline,beta-1,2,2937,0,2937,801.46,802.08,miss,12,12
+baseline,alpha-2,2,2961,0,2961,859.07,859.82,miss,14,14
+baseline,beta-2,2,2961,0,2961,859.26,860.1,miss,14,14
+baseline,history,2,1364,0,1364,2960.52,2961.37,miss,99,99
+baseline,follow-up,2,1381,1346,30,51.2,51.8,tier0_live_gpu,3,3
+current,alpha-0,8,2684,0,2684,494.41,495.41,miss,4,0
+current,beta-0,8,2684,2033,651,178.06,178.87,tier1_snapshot,2,0
+current,alpha-1,8,2708,2666,42,34.65,35.31,tier1_snapshot,1,0
+current,beta-1,8,2708,2666,42,37.2,37.92,tier1_snapshot,1,1
+current,alpha-2,8,2732,2666,66,41.24,41.83,tier1_snapshot,1,1
+current,beta-2,8,2732,2666,66,41.51,41.97,tier1_snapshot,1,1
+current,history,8,1364,0,1364,259.24,260.03,miss,3,3
+current,follow-up,8,1381,1346,30,28.56,29.25,tier0_live_gpu,1,1

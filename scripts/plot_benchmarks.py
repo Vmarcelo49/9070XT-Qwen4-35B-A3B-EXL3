@@ -1,1100 +1,410 @@
-#!/usr/bin/env python3
-"""
-Generate 6 publication-grade 2400x1350 (16:9) Inference Speed & Quality benchmark
-cards styled for Hugging Face model cards and X (Twitter).
+#!/usr/bin/env -S uv run --script
+# /// script
+# dependencies = ["matplotlib==3.11.2", "pillow==13.0.0"]
+# ///
+"""Validate checked-in benchmark measurements and render the four report figures."""
 
-Speed and memory measurements come from benchmarks/gfx1201-shortlist.json. The quality
-suites and checkpoint fidelity measurements retain their original provenance.
-
-Usage:
-    uv run --with matplotlib --with pillow python3 scripts/plot_benchmarks.py
-"""
-
-from __future__ import annotations
-
-import json
+import csv
+from math import isclose
 from pathlib import Path
+from statistics import median
+
+from longbench_results import REUSE_SIZES, SIZES, load, load_reuse, matched, summary
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import matplotlib.ticker as mticker
-from matplotlib.patches import FancyBboxPatch
-import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "benchmarks" / "data"
+FIGURES = ROOT / "benchmarks" / "figures"
+
+INK = "#0f172a"
+MUTED = "#475569"
+GRID = "#e2e8f0"
+BASE_COLOR = "#64748b"
+CURR_COLOR = "#0d7c66"
+ACCENT = "#1d4ed8"
+WARN = "#d97706"
+BG_SOFT = "#f8fafc"
 
 
-# ---------------------------------------------------------------------------
-# Output paths
-# ---------------------------------------------------------------------------
-REPO_ROOT = Path(__file__).resolve().parent.parent
-OUT_DIR = REPO_ROOT / "benchmarks"
-DATA = json.loads((OUT_DIR / "gfx1201-shortlist.json").read_text())
-
-# ---------------------------------------------------------------------------
-# Visual Design System
-# ---------------------------------------------------------------------------
-BG_FIG = "#0B101B"
-BG_CARD = "#121A2A"
-BG_CARD_DARK = "#0E1524"
-BG_PILL = "#0E1A2E"
-BORDER_CARD = "#24324A"
-GRID_COLOR = "#1E2B42"
-
-TEXT_PRI = "#F8FAFC"
-TEXT_SEC = "#94A3B8"
-TEXT_MUTED = "#899AB2"
-
-CYAN = "#38BDF8"       # Primary speed / Qwen4 / low effort / FP16 reference
-EMERALD = "#34D399"    # Peak speed / Cyber-Frost / xhigh / Warm Prefix Cache
-VIOLET = "#A78BFA"     # 320K QSA / high effort / KV cache
-AMBER = "#FBBF24"      # 16 GB sweet spot / VRAM limit / highlights
-SLATE = "#52627A"      # Cold prefill / baseline / off effort
-ROSE = "#FB7185"       # OOM FP16 KV comparison
-
-FOOTER_TEXT = (
-    "AMD RX 9070 XT 16 GB (gfx1201) · Core Ultra 5 230F · 22 GiB RAM · ROCm 10.1.0 (HIP 7.16) · "
-    f"Qwen4-HIP · EXL3 v3 / v2 · Baseline {DATA['baseline_commit']}"
-)
-QUALITY_FOOTER = (
-    "Historical quality suites · Qwen4-35B-A3B EXL3-16GB (v1, 550992c508) · "
-    "The latest benchmarks measure inference speed only"
-)
-FIDELITY_FOOTER = (
-    "Upstream BF16 fidelity · Qwen4-35B-A3B-EXL3-v3-16GB (128,946 tok) & "
-    "Cyber-Frost-35B-EXL3-v2-16GB (59,937 tok) · 50-task suite retained from v1"
-)
-BADGE_TEXT = "RX 9070 XT 16 GB · ROCm 10.1.0"
-
-plt.rcParams.update({
-    "font.family": "sans-serif",
-    "font.sans-serif": ["Liberation Sans", "DejaVu Sans", "Arial"],
-    "axes.edgecolor": BORDER_CARD,
-    "axes.labelcolor": TEXT_SEC,
-    "xtick.color": TEXT_SEC,
-    "ytick.color": TEXT_SEC,
-    "text.color": TEXT_PRI,
-    "figure.facecolor": BG_FIG,
-    "savefig.facecolor": BG_FIG,
-    "axes.unicode_minus": False,
-})
+def read_csv(name):
+    with (DATA / name).open(newline="") as stream:
+        return list(csv.DictReader(stream))
 
 
-# ---------------------------------------------------------------------------
-# Verified Live Measured Data
-# ---------------------------------------------------------------------------
-
-# Independent processes for each checkpoint and sampling mode. Compute
-# overall throughput from the reported summaries, never a mean of task rates.
-BEFORE, AFTER = DATA["before"], DATA["after"]
-MODELS = ("Qwen4 v3", "Cyber-Frost v2")
-MODES = ("greedy", "sampled")
-
-
-def eval_median(model, mode, metric="decode_tps", *, build=AFTER):
-    runs = [r[metric] for r in build["eval"] if r["model"] == model and r["mode"] == mode]
-    if len(runs) != 3:
-        raise ValueError(f"Expected three {mode} runs for {model}, got {len(runs)}")
-    return np.median(runs, axis=0)
-
-
-CTX = AFTER["fixed_position"]
-CTX_VALS = [r["tokens"] for r in CTX]
-FIRST, LAST = CTX[0], CTX[-1]
-HTTP = AFTER["http"]
-METRICS = AFTER["http_metrics"]
-for sweep in ("fixed_position", "http"):
-    if [r["tokens"] for r in BEFORE[sweep]] != [r["tokens"] for r in AFTER[sweep]]:
-        raise ValueError(f"Mismatched token counts in the {sweep} comparison")
-HTTP_PROMPT_TOKS = [r["tokens"] for r in HTTP]
-HTTP_PROMPT_LABELS = [f"{n:,} tokens" for n in HTTP_PROMPT_TOKS]
-HTTP_PP_TOKS = [1000 * r["tokens"] / r["cold_ms"] for r in HTTP]
-HTTP_COLD_TTFT_MS = [r["cold_ms"] for r in HTTP]
-HTTP_WARM_TTFT_MS = [r["warm_ms"] for r in HTTP]
-HTTP_CACHE_SPEEDUP = [r["cold_ms"] / r["warm_ms"] for r in HTTP]
-TASKS_5 = [name.replace(" (", "\n(").replace("Multi-step ", "Multi-step\n") for name in DATA["task_names"]]
-
-# 4. Frontier Quality Suites (Qwen4-35B-A3B-EXL3-16GB, commit 550992c508 w/ QSA)
-COMP_SUITES = ["AIME 2025\n(30/30)", "GPQA Diamond\n(50 MCQ)", "LiveCodeBench\nv6 (30)", "Combined\n(110 Tasks)"]
-EFFORTS = ["off", "low", "high", "xhigh"]
-COMP_PCT = {
-    "off":   [43.3, 74.0, 40.0, 56.4],
-    "low":   [56.7, 80.0, 46.7, 64.5],
-    "high":  [73.3, 84.0, 60.0, 74.5],
-    "xhigh": [90.0, 86.0, 63.3, 80.9],
-}
-COMP_FRAC = {
-    "off":   ["13/30", "37/50", "12/30", "62/110"],
-    "low":   ["17/30", "40/50", "14/30", "71/110"],
-    "high":  ["22/30", "42/50", "18/30", "82/110"],
-    "xhigh": ["27/30", "43/50", "19/30", "89/110"],
-}
-COMP_AVG_TOKS = {
-    "aime25": [1583, 3638, 7856, 8501],
-    "gpqa":   [761,  1280, 2706, 3871],
-    "lcb":    [630,  2764, 5701, 11421],
-}
-LCB_EASY = [8, 8, 10, 10]
-LCB_MED  = [4, 5, 6, 7]
-LCB_HARD = [0, 1, 2, 2]
-
-# 5. 50-Task Multi-Domain Suite (eval_efforts_50.jsonl, 200 runs)
-EVAL50_CATS = ["Math\n(18)", "Logic\n(12)", "Code\n(12)", "Tool/JSON\n(8)", "Overall\n(50)"]
-EVAL50_PCT = {
-    "off":   [88.9, 100.0, 83.3, 100.0, 92.0],
-    "low":   [94.4, 100.0, 75.0, 100.0, 92.0],
-    "high":  [100.0, 100.0, 75.0, 100.0, 94.0],
-    "xhigh": [100.0, 100.0, 91.7, 100.0, 98.0],
-}
-
-# 6. EXL3 v3 (Qwen4) & EXL3 v2 (Cyber-Frost) Series Pareto + 11-Domain BF16 Fidelity
-EXL3_QWEN4_BPW  = ["2.0", "2.5", "3.0", "3.5", "4.0"]
-EXL3_QWEN4_VRAM = [10.15, 12.03, 13.90, 15.78, 17.65]
-EXL3_QWEN4_KL   = [0.06111, 0.03576, 0.02274, 0.01751, 0.01375]
-
-EXL3_CYBER_BPW  = ["2.0", "2.5", "4.0"]
-EXL3_CYBER_VRAM = [10.15, 12.03, 17.65]
-EXL3_CYBER_KL   = [0.0556, 0.0320, 0.0118]
-
-DOMAINS_11 = [
-    ("Parallel tools (6.1K)",    0.02083, 97.66),
-    ("Code editing (13.4K)",     0.02507, 96.64),
-    ("Mathematics (26.8K)",      0.02652, 95.65),
-    ("Multi-step tools (9.4K)",  0.02928, 92.68),
-    ("Code gen (23.4K)",         0.02930, 94.16),
-    ("General chat (13.5K)",     0.03921, 92.73),
-    ("Single tools (5.7K)",      0.03975, 97.90),
-    ("Short chat (6.8K)",        0.05209, 93.93),
-    ("Tool abstention (8.6K)",   0.05243, 91.50),
-    ("Agentic coding (5.0K)",    0.05666, 96.21),
-    ("Multi-turn chat (10.1K)",  0.06201, 91.56),
-]
-
-# Each token has 11 layers of KV (2 heads, 256 elements each for K and
-# V) plus a 144-byte QSA index entry per four tokens per layer.
-KV_ELEMENTS = 11 * 2 * 2 * 256
-KV_INT4_BYTES = KV_ELEMENTS // 32 * 18
-QSA_BYTES = 11 * 144 / 4
-TOTAL_GIB = DATA["vram_total_gib"]
-FREE_GIB = AFTER["post_sweep_vram_free_gib"]
-CTX_VRAM_TOTAL_USED = np.array([TOTAL_GIB - r["free_gib"] for r in CTX])
-KV_GIB = np.array(CTX_VALS) * KV_INT4_BYTES / 2**30
-IDX_GIB = np.array(CTX_VALS) * QSA_BYTES / 2**30
-FP16_GIB = CTX_VRAM_TOTAL_USED - KV_GIB + np.array(CTX_VALS) * KV_ELEMENTS * 2 / 2**30
-VRAM_SEGMENTS = [
-    ("Weights, runtime and other use", TOTAL_GIB - FREE_GIB - KV_GIB[-1] - IDX_GIB[-1], CYAN),
-    ("INT4 keys and values", KV_GIB[-1], VIOLET),
-    ("QSA index", IDX_GIB[-1], AMBER),
-    ("Free after HTTP sweep", FREE_GIB, EMERALD),
-]
+def make_figure(title, subtitle, footer, *, nrows=1, ncols=2, height=5.8,
+                left=0.08, right=0.96, bottom=0.17, top=0.76, wspace=0.22, hspace=0.35,
+                gridspec_kw=None):
+    fig, axes = plt.subplots(nrows, ncols, figsize=(12.4, height), dpi=180,
+                             gridspec_kw=gridspec_kw)
+    fig.patch.set_facecolor("white")
+    fig.subplots_adjust(left=left, right=right, bottom=bottom, top=top,
+                        wspace=wspace, hspace=hspace)
+    fig.text(0.04, 1 - 0.38 / height, title, fontsize=19, weight="bold", color=INK)
+    fig.text(0.04, 1 - 0.72 / height, subtitle, fontsize=11.5, color=MUTED)
+    fig.text(0.04, 0.20 / height, footer, fontsize=10, color=MUTED)
+    for ax in (axes.flat if hasattr(axes, "flat") else [axes]):
+        ax.set_facecolor("white")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_color(GRID)
+        ax.spines["bottom"].set_color(GRID)
+        ax.tick_params(length=0, colors=MUTED, labelsize=10.5, pad=6)
+        ax.set_axisbelow(True)
+    return fig, axes
 
 
-# ---------------------------------------------------------------------------
-# Shared Layout & Drawing Helpers
-# ---------------------------------------------------------------------------
-def new_canvas(title: str, subtitle: str, footer: str = FOOTER_TEXT, badge_text: str = BADGE_TEXT) -> plt.Figure:
-    fig = plt.figure(figsize=(16, 9), dpi=150, facecolor=BG_FIG)
-
-    fig.text(0.030, 0.944, title, fontsize=22, fontweight="bold", color=TEXT_PRI, va="top")
-    fig.text(0.030, 0.903, subtitle, fontsize=11.1, color=TEXT_SEC, va="top")
-
-    pill_x, pill_y, pill_w, pill_h = 0.735, 0.904, 0.235, 0.044
-    badge = FancyBboxPatch(
-        (pill_x, pill_y), pill_w, pill_h,
-        boxstyle="round,pad=0.004,rounding_size=0.010",
-        transform=fig.transFigure, facecolor=BG_PILL, edgecolor=CYAN, linewidth=1.3, zorder=2,
-    )
-    fig.patches.append(badge)
-    fig.text(
-        pill_x + pill_w / 2.0, pill_y + pill_h / 2.0,
-        badge_text, fontsize=10.2, fontweight="bold", color=CYAN,
-        ha="center", va="center", family="monospace",
-    )
-
-    line = plt.Line2D(
-        [0.030, 0.970], [0.052, 0.052],
-        transform=fig.transFigure, color=BORDER_CARD, linewidth=0.9,
-    )
-    fig.lines.append(line)
-    fig.text(0.030, 0.029, footer, fontsize=8.6, color=TEXT_MUTED, family="monospace", va="center")
-
-    return fig
-
-
-def add_card(
-    fig: plt.Figure,
-    x: float,
-    y: float,
-    w: float,
-    h: float,
-    title: str = "",
-    subtitle: str = "",
-    accent_top: str | None = None,
-    edgecolor: str = BORDER_CARD,
-    facecolor: str = BG_CARD,
-    lw: float = 1.2,
-) -> None:
-    patch = FancyBboxPatch(
-        (x, y), w, h,
-        boxstyle="round,pad=0.0,rounding_size=0.014",
-        transform=fig.transFigure, facecolor=facecolor, edgecolor=edgecolor, linewidth=lw,
-        zorder=0.5,
-    )
-    fig.patches.append(patch)
-
-    if accent_top:
-        bar_h = 0.0065
-        strip = FancyBboxPatch(
-            (x + 0.008, y + h - bar_h - 0.001), w - 0.016, bar_h,
-            boxstyle="round,pad=0.0,rounding_size=0.003",
-            transform=fig.transFigure, facecolor=accent_top, edgecolor="none",
-            zorder=1.0,
-        )
-        fig.patches.append(strip)
-
-    if title:
-        fig.text(x + 0.016, y + h - 0.022, title, fontsize=13.4, fontweight="bold", color=TEXT_PRI, va="top")
-    if subtitle:
-        fig.text(x + 0.016, y + h - 0.049, subtitle, fontsize=9.6, color=TEXT_SEC, va="top")
-
-
-def add_kpi_card(
-    fig: plt.Figure,
-    x: float,
-    y: float,
-    w: float,
-    h: float,
-    accent: str,
-    value: str,
-    label: str,
-    detail: str,
-) -> None:
-    add_card(fig, x, y, w, h, accent_top=accent)
-    fig.text(x + 0.016, y + h - 0.030, value, fontsize=22, fontweight="bold", color=accent, va="top")
-    fig.text(x + 0.016, y + h - 0.082, label, fontsize=10.6, fontweight="bold", color=TEXT_PRI, va="top")
-    fig.text(x + 0.016, y + 0.020, detail, fontsize=9.0, color=TEXT_SEC, va="bottom")
-
-
-def style_axes(ax: plt.Axes, grid_axis: str = "y") -> None:
-    ax.set_zorder(3)
-    ax.set_facecolor(BG_CARD)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.spines["left"].set_color(BORDER_CARD)
-    ax.spines["bottom"].set_color(BORDER_CARD)
-    ax.tick_params(colors=TEXT_SEC, labelsize=9.5, length=3.5)
-    ax.grid(axis=grid_axis, color=GRID_COLOR, linestyle="--", linewidth=0.75, alpha=0.8)
-    ax.set_axisbelow(True)
-
-
-def save_fig(fig: plt.Figure, filename: str) -> None:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    path = OUT_DIR / filename
-    fig.savefig(path, dpi=150)
+def save_figure(fig, filename, legend_ax=None, legend_ncol=2):
+    FIGURES.mkdir(parents=True, exist_ok=True)
+    if legend_ax is not None:
+        handles, labels = legend_ax.get_legend_handles_labels()
+        fig.legend(handles, labels, loc="upper left",
+                   bbox_to_anchor=(0.04, 1 - 0.94 / fig.get_figheight()),
+                   ncol=legend_ncol, frameon=False, borderaxespad=0, borderpad=0,
+                   fontsize=11, labelcolor=INK)
+    fig.savefig(FIGURES / filename)
     plt.close(fig)
-    size_kb = path.stat().st_size / 1024.0
-    print(f"Generated: {path} ({size_kb:.0f} KiB)")
 
 
-# ---------------------------------------------------------------------------
-# Card 1: Hero Speed & Quality Summary
-# ---------------------------------------------------------------------------
-def build_card_01() -> None:
-    fig = new_canvas(
-        "Qwen4 and Cyber-Frost 35B on one RX 9070 XT",
-        "Five live prompts · Adaptive drafting with full-vocabulary verification · Three runs per model and mode",
+def plot_01_overview():
+    """Hero figure: live decode throughput (left) + 8K-320K prefill & 128K reuse (right)."""
+    live = read_csv("live-decode.csv")
+    cold = matched(load(DATA / "longbench-cold-baseline.jsonl"),
+                   load(DATA / "longbench-cold-current.jsonl"), "sha256")
+    reuse = matched(load_reuse(DATA / "longbench-reuse-baseline.jsonl"),
+                    load_reuse(DATA / "longbench-reuse-current.jsonl"), "question_sha256")
+
+    fig, axes = make_figure(
+        "Qwen4-HIP Performance on AMD Radeon RX 9070 XT (16 GB)",
+        "327,680-token context   /   ROCm 10.1   /   100% RAM-resident GPU-decoded Trellis Engram",
+        "Left: median of 3 fresh --eval runs per model and mode. Right: LongBench v2 cold prefill (12 requests/size) and 128K warm question reuse.",
+        height=6.0, left=0.075, right=0.965, bottom=0.15, top=0.75, wspace=0.26,
+        gridspec_kw={"width_ratios": [1.05, 1.0]},
     )
-    qwen, cyber = MODELS
-    latency = eval_median(qwen, "greedy", "algebra_ttft_ms")
-    old_latency = eval_median(qwen, "greedy", "algebra_ttft_ms", build=BEFORE)
-    kpis = [
-        (CYAN, f"{eval_median(qwen, 'sampled'):.1f} tok/s", "Qwen4 v3 sampled",
-         f"{eval_median(qwen, 'sampled', 'accept_pct'):.1f}% draft acceptance"),
-        (EMERALD, f"{eval_median(cyber, 'sampled'):.1f} tok/s", "Cyber-Frost v2 sampled",
-         f"{eval_median(cyber, 'sampled', 'accept_pct'):.1f}% draft acceptance"),
-        (VIOLET, f"{latency:.1f} ms", "Qwen4 · 47-token prompt",
-         f"Time to first token fell from {old_latency:.1f} ms"),
-        (AMBER, f"{HTTP[-1]['cold_ms'] / 1000:.2f} s", f"Qwen4 · {HTTP[-1]['tokens']:,}-token prompt",
-         f"Time to first token fell from {BEFORE['http'][-1]['cold_ms'] / 1000:.2f} s"),
+
+    # Panel A: Live single-stream decode throughput
+    ax = axes[0]
+    ax.set_title("Live speculative decode  ·  tokens/s", loc="left",
+                 fontsize=12.5, weight="bold", color=INK, pad=12)
+    groups = [
+        ("Qwen4 v3", "sampled", "Qwen4 v3\nSampled"),
+        ("Qwen4 v3", "greedy", "Qwen4 v3\nGreedy"),
+        ("Cyber-Frost v2", "sampled", "Cyber-Frost v2\nSampled"),
+        ("Cyber-Frost v2", "greedy", "Cyber-Frost v2\nGreedy"),
     ]
-    for i, (acc, val, lbl, det) in enumerate(kpis):
-        add_kpi_card(fig, 0.030 + i * 0.2393, 0.715, 0.222, 0.155, acc, val, lbl, det)
+    x = list(range(len(groups)))
+    base_vals, curr_vals = [], []
+    for model, mode, _ in groups:
+        b = [float(r["decode_tps"]) for r in live if r["build"] == "baseline" and r["model"] == model and r["mode"] == mode]
+        c = [float(r["decode_tps"]) for r in live if r["build"] == "current" and r["model"] == model and r["mode"] == mode]
+        if len(b) != 3 or len(c) != 3:
+            raise ValueError(f"live-decode.csv: expected 3 runs for {model} {mode}")
+        base_vals.append(median(b))
+        curr_vals.append(median(c))
 
-    add_card(
-        fig, 0.030, 0.075, 0.460, 0.612,
-        title="Live decode throughput",
-        subtitle="Median of three runs per mode · 320K allocation · Prefix reuse disabled",
+    w = 0.34
+    b_bars = ax.bar([i - w / 2 for i in x], base_vals, width=w, color=BASE_COLOR, label="Baseline (b45135d)")
+    c_bars = ax.bar([i + w / 2 for i in x], curr_vals, width=w, color=CURR_COLOR, label="Current")
+    ax.bar_label(b_bars, fmt="%.1f", padding=4, fontsize=9.5, color=BASE_COLOR, weight="bold")
+    ax.bar_label(c_bars, fmt="%.1f", padding=4, fontsize=9.5, color=CURR_COLOR, weight="bold")
+    for i, (bv, cv) in enumerate(zip(base_vals, curr_vals)):
+        gain = 100.0 * (cv / bv - 1.0)
+        ax.text(i + w / 2, cv + 12.5, f"+{gain:.1f}%", ha="center", va="bottom",
+                fontsize=9, color=CURR_COLOR, weight="bold")
+    ax.set_xticks(x, [g[2] for g in groups])
+    ax.set_ylim(280, 385)
+    ax.set_yticks([280, 300, 320, 340, 360, 380])
+    ax.grid(axis="y", color=GRID)
+
+    # Panel B: Long-context cold prefill 8K..320K + inset annotation for 128K changed-question reuse
+    ax = axes[1]
+    ax.set_title("Long-context cold prefill  ·  tokens/s (8K–320K)", loc="left",
+                 fontsize=12.5, weight="bold", color=INK, pad=12)
+    sx = list(range(len(SIZES)))
+    b_pre = [summary(cold[0], n, "prefill") for n in SIZES]
+    c_pre = [summary(cold[1], n, "prefill") for n in SIZES]
+    ax.plot(sx, b_pre, "s--", color=BASE_COLOR, lw=2.0, ms=6, label="1024-row prefill")
+    ax.plot(sx, c_pre, "o-", color=CURR_COLOR, lw=2.4, ms=6.5, label="2048-row prefill + QSA-96")
+    ax.fill_between(sx, b_pre, c_pre, color=CURR_COLOR, alpha=0.08)
+    for idx in (0, 4, 6):
+        ax.annotate(f"{c_pre[idx]:,.0f}", (idx, c_pre[idx]), xytext=(0, 8),
+                    textcoords="offset points", ha="center", fontsize=9.5,
+                    color=CURR_COLOR, weight="bold")
+        ax.annotate(f"{b_pre[idx]:,.0f}", (idx, b_pre[idx]), xytext=(0, -14),
+                    textcoords="offset points", ha="center", fontsize=9,
+                    color=BASE_COLOR)
+    ax.text(0.98, 0.92, "2048-row prefill + QSA-96", transform=ax.transAxes,
+            ha="right", va="top", fontsize=9.5, color=CURR_COLOR, weight="bold")
+    ax.text(0.98, 0.42, "1024-row prefill", transform=ax.transAxes,
+            ha="right", va="top", fontsize=9, color=BASE_COLOR)
+    ax.set_xticks(sx, [f"{n}K" for n in SIZES])
+    ax.set_ylim(4350, 5450)
+    ax.yaxis.set_major_formatter("{x:,.0f}")
+    ax.grid(axis="y", color=GRID)
+
+    # Callout box for 128K shared-repo question reuse
+    omp_b = reuse[0][128, "omp", "changed"]["ttft_ms"] / 1000
+    omp_c = reuse[1][128, "omp", "changed"]["ttft_ms"] / 1000
+    dsh_b = reuse[0][128, "dsh", "changed"]["ttft_ms"] / 1000
+    dsh_c = reuse[1][128, "dsh", "changed"]["ttft_ms"] / 1000
+    callout = (
+        "Same 128K repo, new question (warm cache):\n"
+        f"Engine TTFT: {omp_b:.1f} s → {omp_c:.2f} s ({omp_b / omp_c:.0f}× faster, 98% cached)\n"
+        f"DSH client:  {dsh_b:.1f} s → {dsh_c:.2f} s ({dsh_b / dsh_c:.0f}× faster)"
     )
-    ax1 = fig.add_axes([0.135, 0.185, 0.337, 0.355])
-    style_axes(ax1, "x")
-    labels = []
-    for model, color in zip(MODELS, (CYAN, EMERALD)):
-        for mode in MODES:
-            y = len(labels)
-            labels.append(f"{model}\n{mode.capitalize()}")
-            before = eval_median(model, mode, build=BEFORE)
-            after = eval_median(model, mode)
-            ax1.barh(y - 0.18, before, height=0.32, color=SLATE)
-            ax1.barh(y + 0.18, after, height=0.32, color=color)
-            ax1.text(before - 6, y - 0.18, f"{before:.1f}", ha="right", va="center",
-                     color=TEXT_PRI, fontsize=9.2, fontweight="bold")
-            ax1.text(after - 6, y + 0.18, f"{after:.1f}", ha="right", va="center",
-                     color=BG_FIG, fontsize=9.2, fontweight="bold")
-            ax1.text(after + 6, y + 0.18, f"{after/before - 1:+.1%}", va="center",
-                     color=color, fontsize=9.2, fontweight="bold")
-    ax1.set_yticks(range(len(labels)), labels, fontsize=9.0)
-    ax1.set_xlim(0, 420)
-    ax1.set_ylim(len(labels) - 0.5, -0.5)
-    ax1.set_xlabel("Decode throughput (tokens per second)", fontsize=9.8)
-    for x, col, label in [(0.135, SLATE, f"Baseline {DATA['baseline_commit']}"),
-                          (0.302, CYAN, "Optimized")]:
-        if col == CYAN:
-            fig.text(x - 0.010, 0.57, "■", va="center", color=EMERALD, fontsize=15)
-        fig.text(x, 0.57, "■", va="center", color=col, fontsize=15)
-        fig.text(x + 0.016, 0.57, label, va="center", color=TEXT_PRI, fontsize=9.5)
-    fig.text(0.046, 0.098, "Each comparison uses the same checkpoint. Decode timing excludes the first token.",
-             fontsize=8.8, color=TEXT_MUTED)
+    ax.text(0.03, 0.06, callout, transform=ax.transAxes, fontsize=9, color=INK,
+            va="bottom", ha="left", linespacing=1.4,
+            bbox=dict(boxstyle="round,pad=0.5", facecolor=BG_SOFT, edgecolor=CURR_COLOR, lw=1.0))
 
-    # Bottom-Right: Frontier Quality Scaling by Reasoning Effort
-    add_card(
-        fig, 0.510, 0.075, 0.460, 0.612,
-        title="Historical quality by reasoning effort",
-        subtitle="Qwen4 EXL3 v1 · Checkpoint 550992c508 · Earlier evaluation",
-    )
-    ax2 = fig.add_axes([0.556, 0.155, 0.398, 0.415])
-    style_axes(ax2, "y")
+    save_figure(fig, "01_overview_decode_and_prefill.png", legend_ax=axes[0], legend_ncol=2)
 
-    q_groups = ["AIME 2025\n(30)", "GPQA\nDiamond (50)", "LiveCodeBench\nv6 (30)", "50-Task\nMulti-Domain"]
-    q_data = {
-        f"{effort} ({budget}K)": COMP_PCT[effort][:3] + [EVAL50_PCT[effort][-1]]
-        for effort, budget in zip(EFFORTS, [2, 6, 16, 32])
-    }
-    q_colors = [SLATE, CYAN, VIOLET, EMERALD]
-    xg = np.arange(len(q_groups))
-    w = 0.195
-    offsets = [-1.5 * w, -0.5 * w, 0.5 * w, 1.5 * w]
 
-    for idx, (lbl, vals) in enumerate(q_data.items()):
-        bars = ax2.bar(xg + offsets[idx], vals, w * 0.92, color=q_colors[idx], label=lbl, edgecolor="none")
-        for b in bars:
-            h = b.get_height()
-            is_top = idx == 3
-            ax2.text(
-                b.get_x() + b.get_width() / 2, h + 1.8,
-                f"{h:.1f}", ha="center", va="bottom",
-                fontsize=8.3 if not is_top else 8.8,
-                fontweight="bold" if is_top else "normal",
-                color=EMERALD if is_top else TEXT_SEC,
-            )
+def plot_02_context_and_vram():
+    """Context scaling 4K-320K (left) + 16 GB VRAM budget across serving modes (right)."""
+    ctx = read_csv("context-scaling.csv")
+    vram = read_csv("vram-modes.csv")
 
-    ax2.set_xticks(xg)
-    ax2.set_xticklabels(q_groups, fontsize=9.6, color=TEXT_PRI)
-    ax2.set_ylabel("Accuracy / Pass Rate (%)", fontsize=10.0, color=TEXT_SEC)
-    ax2.set_ylim(0, 114)
-    ax2.set_yticks([0, 20, 40, 60, 80, 100])
-
-    leg2 = ax2.legend(
-        loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=4,
-        frameon=True, facecolor=BG_CARD_DARK, edgecolor=BORDER_CARD,
-        fontsize=8.7, labelcolor=TEXT_PRI, columnspacing=0.9, handletextpad=0.4,
-    )
-    leg2.get_frame().set_linewidth(0.9)
-    fig.text(
-        0.526, 0.090,
-        "Each legend entry gives the reasoning effort and maximum output length.",
-        fontsize=8.5, color=TEXT_MUTED,
+    fig, axes = make_figure(
+        "Context Scaling (4K–320K) and 16 GB VRAM Headroom",
+        "Qwen4 EXL3 v3   /   AMD Radeon RX 9070 XT (15.92 GiB)   /   Fixed-position HIP Graph microbenchmark",
+        "Left: M=1 decode and K=3 speculative step time 5 tokens before context limit (--no-vision). Right: 320K VRAM at steady state and with layer-streamed Vision.",
+        height=6.0, left=0.075, right=0.955, bottom=0.16, top=0.74, wspace=0.40,
+        gridspec_kw={"width_ratios": [1.05, 1.0]},
     )
 
-    save_fig(fig, "01_hero_speed_and_quality.png")
+    # Panel A: 4K..320K M=1 tok/s and K=3 step ms
+    ax = axes[0]
+    ax.set_title("Decode rate & K=3 step latency vs. context window", loc="left",
+                 fontsize=12.5, weight="bold", color=INK, pad=12)
+    curr = [r for r in ctx if r["build"] == "current"]
+    base = [r for r in ctx if r["build"] == "baseline"]
+    if len(curr) != 7 or len(base) != 7:
+        raise ValueError("context-scaling.csv: expected 7 context sizes per build")
+
+    x = list(range(len(curr)))
+    labels = [f"{int(r['context_tokens']) // 1024}K" for r in curr]
+    c_tps = [float(r["decode_tps"]) for r in curr]
+    b_tps = [float(r["decode_tps"]) for r in base]
+    c_step = [float(r["step3_ms"]) for r in curr]
+
+    l1, = ax.plot(x, c_tps, "o-", color=CURR_COLOR, lw=2.4, ms=6.5, label="M=1 decode, current (tok/s)")
+    l2, = ax.plot(x, b_tps, "s--", color=BASE_COLOR, lw=1.8, ms=5.5, label="M=1 decode, b45135d (tok/s)")
+    for idx in (0, 4, 6):
+        ax.annotate(f"{c_tps[idx]:.1f}", (idx, c_tps[idx]), xytext=(0, 8),
+                    textcoords="offset points", ha="center", fontsize=9.5,
+                    color=CURR_COLOR, weight="bold")
+    ax.set_xticks(x, labels)
+    ax.set_ylim(142, 172)
+    ax.set_ylabel("M=1 decode (tok/s)", color=CURR_COLOR, weight="bold", fontsize=10.5)
+    ax.grid(axis="y", color=GRID)
+
+    ax2 = ax.twinx()
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["left"].set_visible(False)
+    ax2.spines["right"].set_color(GRID)
+    ax2.spines["bottom"].set_visible(False)
+    ax2.tick_params(length=0, colors=ACCENT, labelsize=10, pad=6)
+    l3, = ax2.plot(x, c_step, "^:", color=ACCENT, lw=2.0, ms=6, label="K=3 spec step, current (ms)")
+    ax2.set_ylim(7.2, 9.8)
+    ax2.set_ylabel("K=3 step (ms)", color=ACCENT, weight="bold", fontsize=10.5)
+    ax2.annotate(f"{c_step[0]:.2f} ms", (0, c_step[0]), xytext=(4, -15),
+                 textcoords="offset points", ha="left", fontsize=9,
+                 color=ACCENT, weight="bold")
+    ax2.annotate(f"{c_step[6]:.2f} ms", (6, c_step[6]), xytext=(-4, 9),
+                 textcoords="offset points", ha="right", fontsize=9,
+                 color=ACCENT, weight="bold")
+
+    # Panel B: 320K VRAM breakdown stacked horizontal bars
+    ax = axes[1]
+    ax.set_title("320K VRAM footprint & free headroom (15.92 GiB)", loc="left",
+                 fontsize=12, weight="bold", color=INK, pad=12)
+    y = list(range(len(vram)))
+    used = [float(r["used_loaded_gib"]) for r in vram]
+    vis_t = [float(r["vision_stream_transient_gib"]) for r in vram]
+    free_rt = [float(r["free_runtime_gib"]) for r in vram]
+    short_labels = ["Text-only\n(batch=1)", "Vision\n(batch=1)", "Vision\n(batch=4)"]
+
+    ax.barh(y, used, height=0.46, color=BASE_COLOR, label="Weights + 320K KV + buffers")
+    ax.barh(y, vis_t, left=used, height=0.46, color=WARN, label="Vision layer-stream (0.06 GiB)")
+    ax.barh(y, free_rt, left=[u + v for u, v in zip(used, vis_t)], height=0.46,
+            color="#d1fae5", edgecolor=CURR_COLOR, lw=1.2, label="Free VRAM headroom")
+
+    for i, (u, v, fr) in enumerate(zip(used, vis_t, free_rt)):
+        ax.text(u / 2, i, f"{u:.2f} GiB", ha="center", va="center",
+                color="white", fontsize=10, weight="bold")
+        ax.text(16.25, i, f"{fr:.2f} GiB free", ha="left", va="center",
+                color=CURR_COLOR, fontsize=10, weight="bold")
+
+    ax.set_yticks(y, short_labels)
+    ax.invert_yaxis()
+    ax.set_xlim(0, 20.6)
+    ax.set_ylim(2.55, -0.55)
+    ax.set_xticks([0, 4, 8, 12, 16])
+    ax.set_xlabel("GiB", color=MUTED, fontsize=10.5)
+    ax.axvline(15.92, color=INK, lw=1.1, ls="--", alpha=0.6)
+    ax.text(15.65, 2.46, "15.92 GiB cap", ha="right", va="bottom", fontsize=8.8, color=MUTED)
+    ax.grid(axis="x", color=GRID)
+
+    handles = [l1, l2, l3]
+    labels_leg = [h.get_label() for h in handles]
+    fig.legend(handles, labels_leg, loc="upper left",
+               bbox_to_anchor=(0.04, 1 - 0.94 / fig.get_figheight()),
+               ncol=3, frameon=False, borderaxespad=0, borderpad=0,
+               fontsize=10.5, labelcolor=INK)
+    save_figure(fig, "02_context_scaling_and_vram.png")
 
 
-# ---------------------------------------------------------------------------
-# Card 2: Context-Length Scaling: Prefill (pp), Decode (tg) & Prefix-Cache TTFT
-# ---------------------------------------------------------------------------
-def build_card_02() -> None:
-    prior = BEFORE["fixed_position"]
-    fig = new_canvas(
-        "Qwen4 inference speed across context lengths",
-        f"Single-token decode at 320K improved {LAST['decode_tps'] / prior[-1]['decode_tps'] - 1:.1%} · "
-        f"Cached requests reached the first token in {min(HTTP_WARM_TTFT_MS):.1f}–{max(HTTP_WARM_TTFT_MS):.1f} ms",
-    )
-
-    add_card(
-        fig, 0.030, 0.475, 0.460, 0.392,
-        title="Single-token decode",
-        subtitle="Fixed position near the end of each context window · No speculative drafts",
-    )
-    ax1 = fig.add_axes([0.078, 0.538, 0.394, 0.242])
-    style_axes(ax1, "both")
-    x = np.arange(len(CTX))
-    for rows, label, color, line in [(prior, "Baseline", TEXT_SEC, "--"), (CTX, "Optimized", CYAN, "-")]:
-        rates = [r["decode_tps"] for r in rows]
-        ax1.plot(x, rates, color=color, marker="o", markersize=5, linewidth=2.1,
-                 linestyle=line, label=label)
-        for i, rate in enumerate(rates):
-            if rows is prior and i < 3:
-                continue
-            ax1.annotate(f"{rate:.1f}", (i, rate), textcoords="offset points",
-                         xytext=(0, 8 if rows is CTX else -15), ha="center",
-                         fontsize=8.4, fontweight="bold", color=color)
-    ax1.set_xticks(x, [f"{n // 1024}K" for n in CTX_VALS])
-    ax1.set_ylim(133, 171)
-    ax1.set_ylabel("Decode (tok/s)", fontsize=9.3)
-    ax1.legend(loc="lower left", facecolor=BG_CARD_DARK, edgecolor=BORDER_CARD, fontsize=8.3, ncol=2)
-
-    add_card(
-        fig, 0.030, 0.075, 0.460, 0.376,
-        title="Cold prefill throughput",
-        subtitle="Uncached prompt tokens divided by server time to first token · Vision enabled",
-    )
-    ax2 = fig.add_axes([0.078, 0.135, 0.394, 0.228])
-    style_axes(ax2, "both")
-    old_pp = [1000 * r["tokens"] / r["cold_ms"] for r in BEFORE["http"]]
-    x = np.arange(len(HTTP))
-    ax2.plot(x, old_pp, color=TEXT_SEC, marker="o", markersize=5, linewidth=2.1,
-             linestyle="--", label="Baseline")
-    ax2.plot(x, HTTP_PP_TOKS, color=EMERALD, marker="o", markersize=5, linewidth=2.1, label="Optimized")
-    for i, rate in enumerate(HTTP_PP_TOKS):
-        ax2.annotate(f"{rate:,.0f}", (i, rate), textcoords="offset points", xytext=(0, 8),
-                     ha="center", fontsize=8.4, fontweight="bold", color=EMERALD)
-    ax2.set_xticks(x, [f"{n:,}" for n in HTTP_PROMPT_TOKS], fontsize=8.6)
-    ax2.set_ylim(3700, 5690)
-    ax2.set_xlabel("Prompt tokens", fontsize=9.3)
-    ax2.set_ylabel("Prefill (tok/s)", fontsize=9.3)
-    ax2.legend(loc="upper right", facecolor=BG_CARD_DARK, edgecolor=BORDER_CARD, fontsize=8.3, ncol=2)
-
-    # Right Card (full height): Cold Prefill vs Warm Prefix-Cache TTFT
-    add_card(
-        fig, 0.510, 0.075, 0.460, 0.792,
-        title="Time to first token with and without a cached prefix",
-        subtitle="Each follow-up extends the cached prompt by one token · Server timings",
-    )
-    ax3 = fig.add_axes([0.595, 0.195, 0.356, 0.565])
-    style_axes(ax3, "x")
-    ax3.set_xscale("log", base=10)
-
-    y3 = np.arange(len(HTTP_PROMPT_TOKS))
-    h3 = 0.34
-    ax3.barh(y3 - h3 / 2, HTTP_COLD_TTFT_MS, h3, color=SLATE, edgecolor="#64748B", linewidth=0.8, label="Cold prompt")
-    ax3.barh(y3 + h3 / 2, HTTP_WARM_TTFT_MS, h3, color=EMERALD, edgecolor="none", label="Cached prefix + one token")
-
-    for i in range(len(HTTP_PROMPT_TOKS)):
-        c_ms = HTTP_COLD_TTFT_MS[i]
-        w_ms = HTTP_WARM_TTFT_MS[i]
-        sp = HTTP_CACHE_SPEEDUP[i]
-        c_lbl = f"{c_ms:,.0f} ms ({c_ms/1000:.1f}s)" if c_ms >= 1000 else f"{c_ms:.0f} ms"
-        ax3.text(c_ms * 1.15, y3[i] - h3 / 2, c_lbl, va="center", ha="left", fontsize=8.5, fontweight="bold", color=TEXT_PRI)
-        ax3.text(w_ms * 1.15, y3[i] + h3 / 2, f"{w_ms:.1f} ms  ({sp:.1f}× faster)", va="center", ha="left", fontsize=8.5, fontweight="bold", color=EMERALD)
-
-    ax3.set_yticks(y3)
-    ax3.set_yticklabels(HTTP_PROMPT_LABELS, fontsize=9.1, color=TEXT_PRI)
-    ax3.invert_yaxis()
-    ax3.set_xlim(5, 115000)
-    ax3.set_xticks([10, 100, 1000, 10000])
-    ax3.get_xaxis().set_major_formatter(mticker.FixedFormatter(["10 ms", "100 ms", "1 s", "10 s"]))
-    ax3.xaxis.set_minor_formatter(mticker.NullFormatter())
-    ax3.set_xlabel("Time to first token (log scale)", fontsize=9.4, color=TEXT_SEC)
-    leg3 = ax3.legend(
-        loc="lower center", bbox_to_anchor=(0.48, 1.015), ncol=2,
-        frameon=True, facecolor=BG_CARD_DARK, edgecolor=BORDER_CARD,
-        fontsize=8.6, labelcolor=TEXT_PRI, columnspacing=1.0,
-    )
-    leg3.get_frame().set_linewidth(0.8)
-
-    banner = FancyBboxPatch(
-        (0.526, 0.095), 0.428, 0.052,
-        boxstyle="round,pad=0.0,rounding_size=0.009",
-        transform=fig.transFigure, facecolor=BG_CARD_DARK, edgecolor=EMERALD, linewidth=1.0, zorder=2,
-    )
-    fig.patches.append(banner)
-    fig.text(
-        0.740, 0.121,
-        f"{METRICS['restore_ms']:.3f} ms avg restore · {METRICS['engram_hit_pct']:.1f}% Engram RAM hits · All {len(HTTP)} prefixes reused",
-        fontsize=8.5, fontweight="bold", color=EMERALD, ha="center", va="center",
-    )
-
-    save_fig(fig, "02_speed_context_and_prefill.png")
-
-
-# ---------------------------------------------------------------------------
-# Card 3: Real-World Workload Profile & Speculative Scaling (C=1)
-# ---------------------------------------------------------------------------
-def build_card_03() -> None:
-    fig = new_canvas(
-        "Speculative decoding across five tasks",
-        "Qwen4-35B-A3B EXL3 v3 and Cyber-Frost-35B EXL3 v2 · One request at a time · Median of three runs per mode",
-    )
-
-    # Left Card (full height): Per-Task Throughput & Acceptance Rate
-    add_card(
-        fig, 0.030, 0.075, 0.480, 0.792,
-        title="Live decode throughput by task",
-        subtitle="Labels show tokens per second and draft acceptance · Legend includes overall rates",
-    )
-    ax1 = fig.add_axes([0.122, 0.135, 0.370, 0.610])
-    style_axes(ax1, "x")
-
-    y1 = np.arange(len(TASKS_5))
-    h1 = 0.19
-    offs1 = [-1.5 * h1, -0.5 * h1, 0.5 * h1, 1.5 * h1]
-    series1 = [(model, mode) for model in MODELS for mode in MODES]
-    for idx, ((model, mode), col) in enumerate(zip(series1, ("#60A5FA", CYAN, VIOLET, EMERALD))):
-        lbl = f"{model} {mode} ({eval_median(model, mode):.1f})"
-        tps = eval_median(model, mode, "task_tps")
-        acc = eval_median(model, mode, "task_accept_pct")
-        ax1.barh(y1 + offs1[idx], tps, h1 * 0.92, color=col, label=lbl)
-        for j in range(len(TASKS_5)):
-            ax1.text(
-                tps[j] + 3.5, y1[j] + offs1[idx],
-                f"{tps[j]:.1f} ({acc[j]:.1f}%)" if acc[j] < 100.0 else f"{tps[j]:.1f} (100%)",
-                va="center", ha="left", fontsize=8.2, fontweight="bold", color=col,
-            )
-
-    ax1.set_yticks(y1)
-    ax1.set_yticklabels(TASKS_5, fontsize=9.3, color=TEXT_PRI)
-    ax1.invert_yaxis()
-    ax1.set_xlim(0, 500)
-    ax1.set_xticks([0, 100, 200, 300, 400])
-    ax1.set_xlabel("Measured throughput (tokens per second)", fontsize=9.6, color=TEXT_SEC)
-    leg1 = ax1.legend(
-        loc="lower center", bbox_to_anchor=(0.48, 1.015), ncol=2,
-        frameon=True, facecolor=BG_CARD_DARK, edgecolor=BORDER_CARD,
-        fontsize=8.3, labelcolor=TEXT_PRI, columnspacing=0.9,
-    )
-    leg1.get_frame().set_linewidth(0.8)
-
-    # Top-Right Card: Effective Speed vs MTP Acceptance Rate
-    add_card(
-        fig, 0.530, 0.475, 0.440, 0.392,
-        title="Projected throughput for three-token drafts",
-        subtitle="Fixed draft depth · Assumes the same conditional acceptance rate at each step",
-    )
-    ax2 = fig.add_axes([0.580, 0.535, 0.372, 0.245])
-    style_axes(ax2, "both")
-
-    a_pct = np.linspace(0.0, 100.0, 201)
-    a = a_pct / 100.0
-    e_toks = 1.0 + a + a**2 + a**3
-    for r, label, color, style in [(FIRST, "4K", CYAN, "-"), (LAST, "320K", VIOLET, "--")]:
-        ax2.plot(a_pct, 1000.0 * e_toks / r["step3_ms"], color=color, linewidth=2.1,
-                 linestyle=style, label=f"{label} projection ({r['step3_ms']:.2f} ms/step)")
-        ax2.scatter(80, r["tps_80"], color=color, s=38, zorder=5)
-        ax2.annotate(f"{r['tps_80']:.1f} at 80%", (80, r["tps_80"]),
-                     xytext=(-8, 12) if r is FIRST else (8, -14),
-                     ha="right" if r is FIRST else "left", textcoords="offset points",
-                     color=color, fontsize=8.4, fontweight="bold")
-    ax2.axhline(FIRST["decode_tps"], color=TEXT_SEC, linestyle=":", linewidth=1.3,
-                label=f"4K raw decode ({FIRST['decode_tps']:.1f} tok/s)")
-
-    ax2.set_xlim(25, 103)
-    ax2.set_ylim(110, 515)
-    ax2.set_yticks([150, 200, 250, 300, 350, 400, 450, 500])
-    ax2.set_xlabel("Assumed draft acceptance (%)", fontsize=9.2, color=TEXT_SEC)
-    ax2.set_ylabel("Effective tok/s", fontsize=9.2, color=TEXT_SEC)
-    leg2 = ax2.legend(
-        loc="upper left", frameon=True, facecolor=BG_CARD_DARK,
-        edgecolor=BORDER_CARD, fontsize=7.6, labelcolor=TEXT_PRI,
-    )
-    leg2.get_frame().set_linewidth(0.8)
-
-    old = BEFORE["fixed_position"][-1]
-    add_card(
-        fig, 0.530, 0.075, 0.440, 0.376,
-        title="Qwen4 step latency at 320K",
-        subtitle=f"Three drafts plus verification take {1 - LAST['step3_ms'] / old['step3_ms']:.1%} less time",
-    )
-    ax3 = fig.add_axes([0.627, 0.160, 0.321, 0.195])
-    style_axes(ax3, "x")
-    keys = ["step3_ms", "verify4_ms", "decode_ms", "draft_ms"]
-    labels = ["Combined step", "Verify four", "Single token", "One draft"]
-    for row, off, col in [(old, -0.18, SLATE), (LAST, 0.18, CYAN)]:
-        for i, key in enumerate(keys):
-            ms = row[key]
-            ax3.barh(i + off, ms, height=0.32, color=col)
-            ax3.text(ms + 0.18, i + off, f"{ms:.2f}", va="center", fontsize=8.2,
-                     color=TEXT_SEC if row is old else CYAN, fontweight="bold")
-    ax3.set_yticks(range(len(labels)), labels, fontsize=8.7, color=TEXT_PRI)
-    ax3.invert_yaxis()
-    ax3.set_xlim(0, 12.5)
-    ax3.set_xlabel("Latency (ms)", fontsize=9.1)
-    fig.text(0.546, 0.099, "■  Baseline", fontsize=8.8, fontweight="bold", color=TEXT_SEC)
-    fig.text(0.621, 0.099, "■  Optimized", fontsize=8.8, fontweight="bold", color=CYAN)
-    fig.text(0.713, 0.099, "Live generation uses adaptive draft depth.", fontsize=8.5, color=TEXT_MUTED)
-
-    save_fig(fig, "03_speed_workloads_and_speculative.png")
-
-
-# ---------------------------------------------------------------------------
-# Card 4: Single-GPU 16 GB Memory Scaling & System Verification
-# ---------------------------------------------------------------------------
-def build_card_04() -> None:
-    fig = new_canvas(
-        "Memory use and verification on a 16 GB GPU",
-        f"With the 320K window allocated, the server reported {FREE_GIB:.2f} GiB free after the HTTP sweep with vision enabled.",
-    )
-
-    # Left Card (full height): VRAM Footprint vs Context Length (4K -> 320K)
-    add_card(
-        fig, 0.030, 0.075, 0.460, 0.792,
-        title="VRAM use from 4K to 320K",
-        subtitle="After model load with vision disabled · FP16 projection changes only the KV format",
-    )
-    ax1 = fig.add_axes([0.078, 0.155, 0.394, 0.595])
-    style_axes(ax1, "both")
-
-    # Use even categorical positions for clean readable stacked area progression
-    xc = np.arange(len(CTX_VALS))
-    tot_arr = CTX_VRAM_TOTAL_USED
-    ax1.stackplot(
-        xc, tot_arr - KV_GIB - IDX_GIB, KV_GIB + IDX_GIB,
-        labels=["Weights, runtime and other use", "INT4 KV and QSA index"],
-        colors=[CYAN, VIOLET], alpha=0.88, zorder=2,
-    )
-    ax1.plot(xc, tot_arr, color=EMERALD, marker="o", markersize=6.0, linewidth=2.2, zorder=4,
-             label="Measured total")
-    ax1.plot(xc, FP16_GIB, color=ROSE, linestyle="--", marker="x", markersize=6.5,
-             linewidth=2.2, zorder=4, label="Projected total with FP16 KV")
-    ax1.fill_between(xc, 15.92, np.maximum(FP16_GIB, 15.92), color=ROSE, alpha=0.14, zorder=1.5)
-
-    ax1.axhline(15.92, color=AMBER, linestyle="--", linewidth=1.6, zorder=5)
-    ax1.text(0.05, 16.18, "RX 9070 XT 16 GB VRAM Limit (15.92 GiB)", fontsize=8.8, fontweight="bold", color=AMBER)
-
-    ax1.annotate(
-        f"FP16 KV   {FP16_GIB[-1]:.2f} GiB\n{FP16_GIB[-1]-TOTAL_GIB:.2f} GiB over capacity",
-        xy=(6, FP16_GIB[-1]), xytext=(3.60, 19.3),
-        fontsize=8.4, fontweight="bold", color=ROSE,
-        bbox=dict(boxstyle="round,pad=0.3", facecolor=BG_CARD_DARK, edgecolor=ROSE, linewidth=0.9),
-        arrowprops=dict(arrowstyle="->", color=ROSE, lw=1.1),
-        zorder=6,
-    )
-    ax1.annotate(
-        f"INT4 KV   {tot_arr[-1]:.2f} GiB\n{LAST['free_gib']:.2f} GiB free",
-        xy=(6, tot_arr[-1]), xytext=(3.75, 10.6),
-        fontsize=8.4, fontweight="bold", color=EMERALD,
-        bbox=dict(boxstyle="round,pad=0.3", facecolor=BG_CARD_DARK, edgecolor=EMERALD, linewidth=0.9),
-        arrowprops=dict(arrowstyle="->", color=EMERALD, lw=1.1),
-        zorder=6,
-    )
-
-    ax1.set_xticks(xc)
-    ax1.set_xticklabels(["4K", "16K", "32K", "64K", "128K", "256K", "320K"], fontsize=9.6, color=TEXT_PRI)
-    ax1.set_xlim(-0.15, 6.25)
-    ax1.set_ylim(0, 22.0)
-    ax1.set_yticks([0, 4, 8, 12, 15.92, 20])
-    ax1.set_yticklabels(["0", "4", "8", "12", "15.92", "20"])
-    ax1.set_xlabel("Allocated Context Window (Tokens)", fontsize=9.6, color=TEXT_SEC)
-    ax1.set_ylabel("GPU VRAM Footprint (GiB)", fontsize=9.8, color=TEXT_SEC)
-    leg1 = ax1.legend(
-        loc="lower left", frameon=True, facecolor=BG_CARD_DARK,
-        edgecolor=BORDER_CARD, fontsize=7.9, labelcolor=TEXT_PRI,
-    )
-    leg1.get_frame().set_linewidth(0.85)
-    fig.text(
-        0.046, 0.090,
-        "O(1) DeltaNet recurrent state (30 layers) stays ~61 MiB across all context lengths",
-        fontsize=8.5, color=TEXT_MUTED,
-    )
-
-    # Top-Right Card: All-In 16 GB VRAM Snapshot
-    add_card(
-        fig, 0.510, 0.545, 0.460, 0.322,
-        title="320K memory use with vision enabled",
-        subtitle="Server reading after 15 HTTP requests · Cache sizes calculated from tensor dimensions",
-    )
-    ax2 = fig.add_axes([0.528, 0.700, 0.424, 0.072])
-    ax2.set_zorder(3)
-    ax2.set_facecolor(BG_CARD)
-    for sp in ax2.spines.values():
-        sp.set_visible(False)
-    ax2.set_yticks([])
-    ax2.set_xticks([0, 4, 8, 12, 15.92])
-    ax2.set_xticklabels(["0", "4 GiB", "8 GiB", "12 GiB", "15.92 GiB"], fontsize=8.4, color=TEXT_MUTED)
-    ax2.tick_params(axis="x", length=3, pad=2)
-    ax2.set_xlim(0, 15.92)
-    ax2.set_ylim(0, 1.0)
-
-    left = 0.0
-    for lbl, val, col in VRAM_SEGMENTS:
-        ax2.barh(0.5, val, left=left, height=0.68, color=col, edgecolor=BG_CARD, linewidth=1.5)
-        if val >= 2.0:
-            ax2.text(left + val / 2.0, 0.5, f"{val:.2f} GiB", ha="center", va="center",
-                     fontsize=9.3, fontweight="bold", color=BG_FIG)
-        left += val
-
-    row_x = [0.528, 0.748, 0.528, 0.748]
-    row_y = [0.635, 0.635, 0.602, 0.602]
-    for i, (lbl, val, col) in enumerate(VRAM_SEGMENTS):
-        sw = FancyBboxPatch(
-            (row_x[i], row_y[i] - 0.007), 0.011, 0.016,
-            boxstyle="round,pad=0.0,rounding_size=0.002",
-            transform=fig.transFigure, facecolor=col, edgecolor="none", zorder=2,
-        )
-        fig.patches.append(sw)
-        fig.text(row_x[i] + 0.016, row_y[i], f"{lbl}: {val:.2f} GiB",
-                 fontsize=8.6, fontweight="bold", color=TEXT_PRI, va="center")
-
-    fig.text(
-        0.528, 0.567,
-        f"The draft index uses {DATA['shortlist_mib']:.1f} MiB. Free VRAM changed from "
-        f"{BEFORE['post_sweep_vram_free_gib']:.2f} to {FREE_GIB:.2f} GiB after the same sweep.",
-        fontsize=7.8, color=TEXT_SEC, va="center",
-    )
-
-    # Bottom-Right Card: Hardware/Software Spec Sheet & Verification Matrix
-    add_card(
-        fig, 0.510, 0.075, 0.460, 0.450,
-        title="Hardware and verification",
-        subtitle="Engine configuration, numerical parity and API coverage",
-    )
-
-    specs = [
-        ("GPU Hardware", "RX 9070 XT 16 GB · 640 GB/s", "gfx1201 · RDNA 4 · 64 CUs", CYAN),
-        ("ROCm Stack", "ROCm 10.1.0 (HIP 7.16)", "AMD Clang 24 · Linux 7.0", CYAN),
-        ("Quantization", "EXL3 v3 2.5 bpw + 4b MTP", "mul1/mcg · INT8 HC · 12.03 GiB", EMERALD),
-        ("Engram", "9.83 GiB in RAM", "GPU trellis decode · synchronous preload", EMERALD),
-        ("Long Context", "327,680 ctx INT4 + QSA", "Top-512 sparse · Effort-inv cache", VIOLET),
-        ("API & Vision", "OpenAI / Anthropic / ViT", "Pinned host ViT · layer-streamed", AMBER),
+def plot_03_concurrent_serving():
+    """GuideLLM continuous batching (batch=1 vs batch=4) on consolidated HEAD."""
+    rows_raw = read_csv("guidellm-batching.csv")
+    loads = [
+        ("short", 1, "279 tok · 1 stream"),
+        ("short", 2, "279 tok · 2 streams"),
+        ("short", 4, "279 tok · 4 streams"),
+        ("short", 8, "279 tok · 8 streams"),
+        ("long", 1, "2,071 tok · 1 stream"),
+        ("long", 4, "2,071 tok · 4 streams"),
     ]
-    for idx, (name, val, sub, col) in enumerate(specs):
-        col_i = idx % 2
-        row_i = idx // 2
-        bx = 0.525 + col_i * 0.220
-        by = 0.402 - row_i * 0.056
-        bw_box, bh_box = 0.212, 0.048
-        box = FancyBboxPatch(
-            (bx, by), bw_box, bh_box,
-            boxstyle="round,pad=0.0,rounding_size=0.007",
-            transform=fig.transFigure, facecolor=BG_CARD_DARK, edgecolor=BORDER_CARD, linewidth=0.85, zorder=2,
-        )
-        fig.patches.append(box)
-        fig.text(bx + 0.008, by + bh_box - 0.011, name, fontsize=8.3, fontweight="bold", color=col, va="top")
-        fig.text(bx + bw_box - 0.008, by + bh_box - 0.011, val, fontsize=8.1, fontweight="bold", color=TEXT_PRI, va="top", ha="right", family="monospace")
-        fig.text(bx + 0.008, by + 0.008, sub, fontsize=7.9, color=TEXT_SEC, va="bottom")
+    idx_map = {(int(r["max_decode_batch"]), r["workload"], int(r["streams"])): r for r in rows_raw}
+    for b in (1, 4):
+        for wl, s, _ in loads:
+            r = idx_map[b, wl, s]
+            if int(r["errored"]) or int(r["incomplete"]):
+                raise ValueError(f"Failed GuideLLM request in {r}")
+            if not isclose(int(r["output_tokens"]) / float(r["duration_s"]),
+                           float(r["output_tokens_s"]), abs_tol=0.05):
+                raise ValueError(f"Throughput mismatch in {r}")
 
-    vbox = FancyBboxPatch(
-        (0.525, 0.093), 0.432, 0.180,
-        boxstyle="round,pad=0.0,rounding_size=0.010",
-        transform=fig.transFigure, facecolor="#0B1F1C", edgecolor=EMERALD, linewidth=1.2, zorder=2,
+    fig, axes = make_figure(
+        "Standalone Server Concurrent Serving (GuideLLM 0.9.0)",
+        "Qwen4 EXL3 v3   /   RX 9070 XT   /   --continuous-batch 1 vs. 4   /   Prefix cache off, 128-token output cap",
+        "All 768 measured requests completed with zero errors (seed 42, thinking off). Single-stream without MTP: 149.9 tok/s vs. 226.6 tok/s with MTP (+51%).",
+        height=6.3, left=0.175, right=0.96, bottom=0.14, top=0.77, wspace=0.16,
     )
-    fig.patches.append(vbox)
-    fig.text(0.538, 0.256, "10 C++ PROGRAMS PASSED  /  320K HTTP SWEEP COMPLETE",
-             fontsize=9.3, fontweight="bold", color=EMERALD, va="top", family="monospace")
-    vlines = [
-        "• EXL3 parity passed on Qwen4 v3 and Cyber-Frost v2",
-        "• Exact QSA selection passed ties and partial-group tests",
-        "• Draft logits match full EXL3 on retained blocks · HIP graph PASS",
-        "• Speculative sampling max TVD=0.0116 · QSA L2 err=2.652e-04",
-        "• Streamed vision matched whole-tower output (cos=1.0000000)",
-        "• All 7 HTTP follow-ups hit Tier 1 cache (100% Engram RAM hits)",
+
+    positions = [i + (0.45 if wl == "long" else 0.0) for i, (wl, _, _) in enumerate(loads)]
+    panels = [
+        ("output_tokens_s", "Aggregate output throughput  ·  tokens/s", 385, [0, 100, 200, 300], ".1f"),
+        ("latency_p95_s", "End-to-end completion time  ·  p95 (seconds)", 5.2, [0, 1, 2, 3, 4, 5], ".2f"),
     ]
-    for j, vl in enumerate(vlines):
-        fig.text(0.538, 0.228 - j * 0.023, vl, fontsize=8.1, color=TEXT_PRI, va="top", family="monospace")
+    for ax, (metric, title, xmax, xticks, fmt) in zip(axes, panels):
+        ax.set_title(title, loc="left", fontsize=12, weight="bold", color=INK, pad=12)
+        ax.set_xlim(0, xmax)
+        ax.set_ylim(positions[-1] + 0.58, -0.58)
+        ax.set_xticks(xticks)
+        ax.set_yticks([])
+        ax.grid(axis="x", color=GRID)
+        ax.axhline(3.72, color=GRID, lw=1.2)
+        for j, (batch, label, color) in enumerate([(1, "Serial (--continuous-batch 1)", BASE_COLOR),
+                                                   (4, "Continuous batch (--continuous-batch 4)", CURR_COLOR)]):
+            vals = [float(idx_map[batch, wl, s][metric]) for wl, s, _ in loads]
+            bars = ax.barh([p + (j - 0.5) * 0.36 for p in positions], vals, height=0.31,
+                           color=color, label=label)
+            ax.bar_label(bars, fmt=lambda v, f=fmt: format(v, f), padding=5,
+                         fontsize=10, color=color, weight="bold")
 
-    save_fig(fig, "04_memory_scaling_and_specs.png")
+    for p, (_, _, lbl) in zip(positions, loads):
+        axes[0].text(-0.04, p, lbl, transform=axes[0].get_yaxis_transform(),
+                     va="center", ha="right", color=MUTED, fontsize=10.5)
+    axes[0].text(-0.04, -0.76, "Input · Concurrency", transform=axes[0].get_yaxis_transform(),
+                 ha="right", color=INK, weight="bold", fontsize=11)
+
+    save_figure(fig, "03_concurrent_serving.png", legend_ax=axes[0], legend_ncol=2)
 
 
-# ---------------------------------------------------------------------------
-# Card 5: Historical quality by reasoning effort
-# ---------------------------------------------------------------------------
-def build_card_05() -> None:
-    fig = new_canvas(
-        "Historical quality by reasoning effort",
-        "Qwen4 EXL3 v1 · 110 competition tasks · Snapshot 550992c508",
-        footer=QUALITY_FOOTER, badge_text="Historical · Qwen4 EXL3 v1",
+def plot_04_agent_reuse_and_accuracy():
+    """Interleaved agent prefix reuse TTFT (left) + tokenizer tool-path accuracy (right)."""
+    inter = read_csv("agent-interleaved.csv")
+    paths = read_csv("agent-tool-paths.csv")
+
+    fig, axes = make_figure(
+        "Agent Workloads: Prefix Reuse and Tool-Path Tokenization",
+        "Qwen4 EXL3 v3   /   RX 9070 XT   /   Standalone server measurements",
+        "Left: bench_agent_latency.py (2-slot baseline vs. 8-slot current, Vision enabled). Right: 256 seeded OMP read-tool trials per reasoning level (16 paths × 16 seeds).",
+        height=5.9, left=0.075, right=0.96, bottom=0.16, top=0.75, wspace=0.25,
     )
 
-    add_card(
-        fig, 0.030, 0.075, 0.540, 0.792,
-        title="Official Competition Suites Across 4 Reasoning Efforts",
-        subtitle="Official Qwen4 sampling: off (T=0.7, p=0.80, k=20, pen=1.5) · think (T=1.0, p=0.95, k=20)",
-    )
-    ax1 = fig.add_axes([0.075, 0.215, 0.478, 0.525])
-    style_axes(ax1, "y")
+    # Panel A: Interleaved agent TTFT (ms)
+    ax = axes[0]
+    ax.set_title("Interleaved branches & 48-turn history  ·  TTFT (ms)", loc="left",
+                 fontsize=12, weight="bold", color=INK, pad=12)
 
-    eff_labels = ["off (2K)", "low (6K)", "high (16K+QSA)", "xhigh (32K+QSA)"]
-    eff_colors = [SLATE, CYAN, VIOLET, EMERALD]
-    xg = np.arange(len(COMP_SUITES))
-    w = 0.195
-    offsets = [-1.5 * w, -0.5 * w, 0.5 * w, 1.5 * w]
+    def get_ttft(build, case):
+        return [float(r["ttft_ms"]) for r in inter if r["build"] == build and r["case"] == case]
 
-    for idx, eff in enumerate(EFFORTS):
-        vals = COMP_PCT[eff]
-        fracs = COMP_FRAC[eff]
-        bars = ax1.bar(xg + offsets[idx], vals, w * 0.90, color=eff_colors[idx], label=eff_labels[idx])
-        for j, b in enumerate(bars):
-            h = b.get_height()
-            is_top = idx == 3
-            ax1.text(
-                b.get_x() + b.get_width() / 2, h + 1.5,
-                f"{h:.1f}%", ha="center", va="bottom",
-                fontsize=8.6 if not is_top else 9.0,
-                fontweight="bold", color=EMERALD if is_top else TEXT_PRI,
-            )
-            ax1.text(
-                b.get_x() + b.get_width() / 2, h / 2.0,
-                fracs[j], ha="center", va="center", rotation=90,
-                fontsize=8.4, fontweight="bold",
-                color=BG_FIG if idx in (1, 3) else TEXT_PRI,
-            )
-
-    ax1.set_xticks(xg)
-    ax1.set_xticklabels(COMP_SUITES, fontsize=10.0, color=TEXT_PRI)
-    ax1.set_ylabel("Pass Rate / Accuracy (%)", fontsize=10.2, color=TEXT_SEC)
-    ax1.set_ylim(0, 108)
-    ax1.set_yticks([0, 20, 40, 60, 80, 100])
-
-    leg1 = ax1.legend(
-        loc="lower center", bbox_to_anchor=(0.5, 1.02), ncol=4,
-        frameon=True, facecolor=BG_CARD_DARK, edgecolor=BORDER_CARD,
-        fontsize=8.8, labelcolor=TEXT_PRI, columnspacing=0.9, handletextpad=0.4,
-    )
-    leg1.get_frame().set_linewidth(0.9)
-
-    callout = FancyBboxPatch(
-        (0.048, 0.095), 0.504, 0.054,
-        boxstyle="round,pad=0.0,rounding_size=0.009",
-        transform=fig.transFigure, facecolor=BG_CARD_DARK, edgecolor=EMERALD, linewidth=1.0, zorder=2,
-    )
-    fig.patches.append(callout)
-    fig.text(
-        0.300, 0.122,
-        "xhigh Accuracy on Completed (Non-Truncated):   AIME 96.4% (27/28) · GPQA 89.6% (43/48) · LCB v6 76.0% (19/25)",
-        fontsize=9.3, fontweight="bold", color=EMERALD, ha="center", va="center",
-    )
-
-    add_card(
-        fig, 0.590, 0.485, 0.380, 0.382,
-        title="Test-Time Compute Scaling (Avg Tokens)",
-        subtitle="Each point shows the average output length and pass rate for one effort level",
-    )
-    ax2 = fig.add_axes([0.638, 0.542, 0.315, 0.238])
-    style_axes(ax2, "both")
-    ax2.set_xscale("log")
-
-    series_cfg = [
-        ("AIME 2025", COMP_AVG_TOKS["aime25"], [COMP_PCT[e][0] for e in EFFORTS], CYAN, "o",
-         [(8, -11), (-28, 9), (-44, 6), (-18, 9)]),
-        ("GPQA Diamond", COMP_AVG_TOKS["gpqa"], [COMP_PCT[e][1] for e in EFFORTS], EMERALD, "s",
-         [(8, -9), (6, 8), (-6, 9), (8, -5)]),
-        ("LiveCodeBench v6", COMP_AVG_TOKS["lcb"], [COMP_PCT[e][2] for e in EFFORTS], VIOLET, "^",
-         [(-10, -14), (6, -13), (6, -13), (-8, 9)]),
+    categories = [
+        ("Branch 1\n(cold)", "alpha-0"),
+        ("Branch 2\n(same tools)", "beta-0"),
+        ("Alternating\n(med. of 4)", ("alpha-1", "beta-1", "alpha-2", "beta-2")),
+        ("Cold 48-turn\nhistory", "history"),
     ]
-    eff_short = ["off", "low", "high", "xhigh"]
+    b_ms, c_ms = [], []
+    for _, key in categories:
+        if isinstance(key, tuple):
+            b_ms.append(median([get_ttft("baseline", k)[0] for k in key]))
+            c_ms.append(median([get_ttft("current", k)[0] for k in key]))
+        else:
+            b_ms.append(get_ttft("baseline", key)[0])
+            c_ms.append(get_ttft("current", key)[0])
 
-    for name, xs, y_vals, col, mk, offs in series_cfg:
-        ax2.plot(xs, y_vals, color=col, marker=mk, markersize=6.8, linewidth=2.2, label=name)
-        for k in range(4):
-            dx, dy = offs[k]
-            ax2.annotate(
-                f"{eff_short[k]} {y_vals[k]:.0f}%",
-                (xs[k], y_vals[k]),
-                textcoords="offset points", xytext=(dx, dy),
-                fontsize=7.8, fontweight="bold" if k == 3 else "normal",
-                color=col if k == 3 else TEXT_SEC,
-            )
+    x = list(range(len(categories)))
+    w = 0.35
+    bb = ax.bar([i - w / 2 for i in x], b_ms, width=w, color=BASE_COLOR, label="Baseline (b45135d)")
+    cb = ax.bar([i + w / 2 for i in x], c_ms, width=w, color=CURR_COLOR, label="Current")
+    ax.bar_label(bb, fmt="%.0f", padding=4, fontsize=9.5, color=BASE_COLOR, weight="bold")
+    ax.bar_label(cb, fmt="%.0f", padding=4, fontsize=9.5, color=CURR_COLOR, weight="bold")
+    for i, (bv, cv) in enumerate(zip(b_ms, c_ms)):
+        if bv / cv >= 4.0:
+            ax.text(i + w / 2, cv + 235, f"{bv / cv:.0f}×", ha="center", va="bottom",
+                    fontsize=9.5, color=CURR_COLOR, weight="bold")
+    ax.set_xticks(x, [c[0] for c in categories])
+    ax.set_ylim(0, 3350)
+    ax.yaxis.set_major_formatter("{x:,.0f}")
+    ax.grid(axis="y", color=GRID)
 
-    ax2.set_xlim(430, 22000)
-    ax2.set_xticks([500, 1000, 2000, 4000, 8000, 16000])
-    ax2.get_xaxis().set_major_formatter(mticker.FixedFormatter(["0.5K", "1K", "2K", "4K", "8K", "16K"]))
-    ax2.xaxis.set_minor_formatter(mticker.NullFormatter())
-    ax2.set_ylim(30, 104)
-    ax2.set_yticks([40, 60, 80, 100])
-    ax2.set_xlabel("Avg Completion Tokens (log scale)", fontsize=9.2, color=TEXT_SEC)
-    ax2.set_ylabel("Pass Rate (%)", fontsize=9.2, color=TEXT_SEC)
-    leg2 = ax2.legend(
-        loc="lower right", frameon=True, facecolor=BG_CARD_DARK,
-        edgecolor=BORDER_CARD, fontsize=8.3, labelcolor=TEXT_PRI,
-    )
-    leg2.get_frame().set_linewidth(0.8)
+    # Panel B: Tool-path accuracy (%) and median latency annotation
+    ax = axes[1]
+    ax.set_title("OMP read-tool path accuracy  ·  % of 256 trials", loc="left",
+                 fontsize=12, weight="bold", color=INK, pad=12)
+    efforts = ["high", "low", "off"]
+    b_acc, c_acc, b_lat, c_lat = [], [], [], []
+    for eff in efforts:
+        br = [r for r in paths if r["revision"] == "b45135d" and r["effort"] == eff]
+        cr = [r for r in paths if r["revision"] == "17d8c97" and r["effort"] == eff]
+        if len(br) != 16 or len(cr) != 16:
+            raise ValueError(f"agent-tool-paths.csv: expected 16 paths for effort={eff}")
+        b_ok = sum(int(r["correct"]) for r in br)
+        c_ok = sum(int(r["correct"]) for r in cr)
+        b_n = sum(int(r["samples"]) for r in br)
+        c_n = sum(int(r["samples"]) for r in cr)
+        b_acc.append(100.0 * b_ok / b_n)
+        c_acc.append(100.0 * c_ok / c_n)
+        b_lat.append(float(br[0]["overall_median_engine_ms"]))
+        c_lat.append(float(cr[0]["overall_median_engine_ms"]))
 
-    add_card(
-        fig, 0.590, 0.075, 0.380, 0.385,
-        title="LiveCodeBench v6 Difficulty Split (30 Tasks)",
-        subtitle="10 Easy · 10 Medium · 10 Hard — execution-verified public+private tests",
-    )
-    ax3 = fig.add_axes([0.638, 0.132, 0.315, 0.240])
-    style_axes(ax3, "y")
+    xe = list(range(len(efforts)))
+    bb2 = ax.bar([i - w / 2 for i in xe], b_acc, width=w, color=BASE_COLOR)
+    cb2 = ax.bar([i + w / 2 for i in xe], c_acc, width=w, color=CURR_COLOR)
+    ax.bar_label(bb2, fmt="%.1f%%", padding=4, fontsize=9.5, color=BASE_COLOR, weight="bold")
+    ax.bar_label(cb2, fmt="%.1f%%", padding=4, fontsize=9.5, color=CURR_COLOR, weight="bold")
+    for i, (bl, cl) in enumerate(zip(b_lat, c_lat)):
+        ax.text(i, 76.5, f"med. latency\n{bl:.0f} → {cl:.0f} ms", ha="center", va="bottom",
+                fontsize=9, color=MUTED,
+                bbox=dict(boxstyle="round,pad=0.3", facecolor=BG_SOFT, edgecolor=GRID, lw=0.8))
+    ax.set_xticks(xe, [f"Thinking {e}" for e in efforts])
+    ax.set_ylim(75, 105)
+    ax.set_yticks([80, 85, 90, 95, 100])
+    ax.grid(axis="y", color=GRID)
 
-    xl = np.arange(len(EFFORTS))
-    bw3 = 0.52
-    e_arr = np.array(LCB_EASY)
-    m_arr = np.array(LCB_MED)
-    h_arr = np.array(LCB_HARD)
-
-    ax3.bar(xl, e_arr, bw3, color=EMERALD, label="Easy (10)")
-    ax3.bar(xl, m_arr, bw3, bottom=e_arr, color=CYAN, label="Medium (10)")
-    ax3.bar(xl, h_arr, bw3, bottom=e_arr + m_arr, color=VIOLET, label="Hard (10)")
-
-    for i in range(4):
-        ax3.text(xl[i], e_arr[i] / 2.0, f"{e_arr[i]}E", ha="center", va="center", fontsize=8.6, fontweight="bold", color=BG_FIG)
-        ax3.text(xl[i], e_arr[i] + m_arr[i] / 2.0, f"{m_arr[i]}M", ha="center", va="center", fontsize=8.6, fontweight="bold", color=BG_FIG)
-        if h_arr[i] > 0:
-            ax3.text(xl[i], e_arr[i] + m_arr[i] + h_arr[i] / 2.0, f"{h_arr[i]}H", ha="center", va="center",
-                     fontsize=7.4 if h_arr[i] == 1 else 8.0, fontweight="bold", color=BG_FIG)
-        tot = int(e_arr[i] + m_arr[i] + h_arr[i])
-        ax3.text(xl[i], tot + 0.9, f"{tot}/30 ({100*tot/30:.1f}%)", ha="center", va="bottom",
-                 fontsize=8.8, fontweight="bold", color=EMERALD if i == 3 else TEXT_PRI)
-
-    ax3.set_xticks(xl)
-    ax3.set_xticklabels(["off (2K)", "low (6K)", "high (16K)", "xhigh (32K)"], fontsize=9.2, color=TEXT_PRI)
-    ax3.set_ylabel("Problems Solved", fontsize=9.2, color=TEXT_SEC)
-    ax3.set_ylim(0, 27.5)
-    ax3.set_yticks([0, 5, 10, 15, 20, 25])
-    leg3 = ax3.legend(
-        loc="upper left", frameon=True, facecolor=BG_CARD_DARK,
-        edgecolor=BORDER_CARD, fontsize=8.2, labelcolor=TEXT_PRI, ncol=3, columnspacing=0.8,
-    )
-    leg3.get_frame().set_linewidth(0.8)
-
-    save_fig(fig, "05_quality_frontier_efforts.png")
-
-
-# ---------------------------------------------------------------------------
-# Card 6: EXL3 Quantization Fidelity vs. BF16 & 50-Task Domain Accuracy
-# ---------------------------------------------------------------------------
-def build_card_06() -> None:
-    fig = new_canvas(
-        "EXL3 checkpoint fidelity and historical task scores",
-        "Upstream evaluations at 2.5 bits per weight · Qwen4 v3 and Cyber-Frost v2 agree with BF16 on 94.14–94.49% of top predictions",
-        footer=FIDELITY_FOOTER, badge_text="Upstream BF16 · v1 task suite",
-    )
-
-    add_card(
-        fig, 0.030, 0.475, 0.455, 0.392,
-        title="Divergence from BF16 by model size",
-        subtitle="Qwen4 EXL3 v3 (5 tiers) & Cyber-Frost EXL3 v2 (3 tiers) vs. exact BF16",
-    )
-    ax1 = fig.add_axes([0.084, 0.535, 0.382, 0.242])
-    style_axes(ax1, "both")
-
-    ax1.plot(EXL3_QWEN4_VRAM, EXL3_QWEN4_KL, color=CYAN, marker="o", markersize=6.5, linewidth=2.2, label="Qwen4-35B-A3B EXL3 v3")
-    ax1.plot(EXL3_CYBER_VRAM, EXL3_CYBER_KL, color=EMERALD, marker="s", markersize=6.2, linewidth=2.2, label="Cyber-Frost-35B EXL3 v2")
-
-    ax1.axvline(15.92, color=AMBER, linestyle="--", linewidth=1.4, alpha=0.9)
-    ax1.text(16.05, 0.044, "RX 9070 XT\n15.92 GiB", fontsize=8.1, color=AMBER, fontweight="bold", va="center")
-
-    ax1.scatter([12.03, 12.03], [0.03576, 0.0320], s=140, facecolors="none", edgecolors=AMBER, linewidths=2.0, zorder=5)
-    ax1.annotate(
-        "16GB Sweet Spot (2.5 bpw · 12.03 GiB)\nQwen4 v3: 0.0358 KL · 94.49% Top-1\nCyber-Frost v2: 0.0320 KL · 94.14% Top-1",
-        xy=(12.03, 0.03576), xytext=(11.55, 0.049),
-        fontsize=7.7, fontweight="bold", color=TEXT_PRI,
-        bbox=dict(boxstyle="round,pad=0.30", facecolor=BG_CARD_DARK, edgecolor=AMBER, linewidth=1.0),
-        arrowprops=dict(arrowstyle="->", color=AMBER, lw=1.2, connectionstyle="arc3,rad=0.18"),
-    )
-
-    q_offs = [(6, 4), (-10, -16), (4, 6), (-18, 6), (-22, 6)]
-    for i, bpw in enumerate(EXL3_QWEN4_BPW):
-        dx, dy = q_offs[i]
-        y_ref = EXL3_CYBER_KL[1] if bpw == "2.5" else EXL3_QWEN4_KL[i]
-        ax1.annotate(
-            f"{bpw}b", (EXL3_QWEN4_VRAM[i], y_ref),
-            textcoords="offset points", xytext=(dx, dy),
-            fontsize=8.0, color=AMBER if bpw == "2.5" else TEXT_SEC,
-            fontweight="bold" if bpw == "2.5" else "normal",
-        )
-
-    ax1.set_xlim(9.5, 18.6)
-    ax1.set_ylim(0.004, 0.074)
-    ax1.set_xlabel("GPU Text Weights VRAM (GiB)", fontsize=9.2, color=TEXT_SEC)
-    ax1.set_ylabel("Assistant KL vs BF16 ↓", fontsize=9.2, color=TEXT_SEC)
-    leg1 = ax1.legend(
-        loc="upper right", frameon=True, facecolor=BG_CARD_DARK,
-        edgecolor=BORDER_CARD, fontsize=7.9, labelcolor=TEXT_PRI,
-    )
-    leg1.get_frame().set_linewidth(0.8)
-
-    add_card(
-        fig, 0.030, 0.075, 0.455, 0.376,
-        title="50-Task Multi-Domain Effort Suite (200 Runs, v1)",
-        subtitle="Historical v1 suite · Avg tokens: off 382 · low 433 · high 682 · xhigh 672",
-    )
-    ax2 = fig.add_axes([0.084, 0.132, 0.382, 0.232])
-    style_axes(ax2, "y")
-
-    xc = np.arange(len(EVAL50_CATS))
-    w2 = 0.195
-    offs2 = [-1.5 * w2, -0.5 * w2, 0.5 * w2, 1.5 * w2]
-    eff_cols = [SLATE, CYAN, VIOLET, EMERALD]
-    for idx, eff in enumerate(EFFORTS):
-        vals = EVAL50_PCT[eff]
-        bars = ax2.bar(xc + offs2[idx], vals, w2 * 0.88, color=eff_cols[idx], label=eff)
-        for j, b in enumerate(bars):
-            h = b.get_height()
-            is_top = idx == 3
-            ax2.text(
-                b.get_x() + b.get_width() / 2, h + 1.8,
-                f"{h:.0f}" if h == 100.0 else f"{h:.1f}",
-                ha="center", va="bottom",
-                fontsize=6.9 if not is_top else 7.4,
-                fontweight="bold" if is_top else "normal",
-                color=EMERALD if is_top else TEXT_SEC,
-            )
-
-    ax2.set_xticks(xc)
-    ax2.set_xticklabels(EVAL50_CATS, fontsize=9.2, color=TEXT_PRI)
-    ax2.set_ylabel("Pass Rate (%)", fontsize=9.2, color=TEXT_SEC)
-    ax2.set_ylim(0, 136)
-    ax2.set_yticks([0, 25, 50, 75, 100])
-    leg2 = ax2.legend(
-        loc="upper left", frameon=True, facecolor=BG_CARD_DARK,
-        edgecolor=BORDER_CARD, fontsize=8.1, labelcolor=TEXT_PRI, ncol=4, columnspacing=0.9,
-    )
-    leg2.get_frame().set_linewidth(0.8)
-
-    add_card(
-        fig, 0.505, 0.075, 0.465, 0.792,
-        title="EXL3 v3 BF16 Fidelity Across 11 Domains (128,946 Tok)",
-        subtitle="Qwen4-35B-A3B-EXL3-v3-16GB (2.5 bpw) vs. exact Qwen/Qwen4-35B-A3B BF16",
-    )
-    ax3 = fig.add_axes([0.625, 0.195, 0.326, 0.575])
-    style_axes(ax3, "x")
-
-    names = [d[0] for d in DOMAINS_11]
-    kls = [d[1] for d in DOMAINS_11]
-    top1s = [d[2] for d in DOMAINS_11]
-    y_pos = np.arange(len(DOMAINS_11))
-
-    bar_cols = [EMERALD if kl < 0.030 else (CYAN if kl <= 0.045 else (VIOLET if kl < 0.055 else AMBER)) for kl in kls]
-    ax3.barh(y_pos, kls, height=0.62, color=bar_cols, edgecolor="none", zorder=2)
-    ax3.axvline(0.03576, color=AMBER, linestyle="--", linewidth=1.3, alpha=0.85, zorder=2.5)
-    ax3.text(0.0375, -0.58, "Overall KL 0.0358", fontsize=8.5, color=AMBER, fontweight="bold", va="center", zorder=5)
-
-    for i, (kl, t1) in enumerate(zip(kls, top1s)):
-        ax3.text(
-            kl + 0.0018, i, f"{kl:.4f}  ({t1:.1f}% Top-1)",
-            va="center", ha="left", fontsize=8.6, fontweight="bold", color=TEXT_PRI, zorder=5,
-            bbox=dict(facecolor=BG_CARD, edgecolor="none", pad=0.7),
-        )
-
-    ax3.set_yticks(y_pos)
-    ax3.set_yticklabels(names, fontsize=9.0, color=TEXT_PRI, family="monospace")
-    ax3.set_ylim(10.6, -1.0)
-    ax3.set_xlim(0, 0.105)
-    ax3.set_xticks([0.00, 0.02, 0.04, 0.06, 0.08, 0.10])
-    ax3.set_xlabel("KL Divergence vs BF16 (Lower Is Better)", fontsize=9.6, color=TEXT_SEC)
-
-    banner = FancyBboxPatch(
-        (0.522, 0.095), 0.431, 0.052,
-        boxstyle="round,pad=0.0,rounding_size=0.009",
-        transform=fig.transFigure, facecolor=BG_CARD_DARK, edgecolor=CYAN, linewidth=1.0, zorder=2,
-    )
-    fig.patches.append(banner)
-    fig.text(
-        0.7375, 0.121,
-        "Overall (128,946 tok): PPL 1.985 vs BF16 1.988 · KL 0.03576 (−14.3% vs v2) · Top-1 94.49%",
-        fontsize=8.9, fontweight="bold", color=CYAN, ha="center", va="center",
-    )
-
-    save_fig(fig, "06_quality_domains_and_quant_fidelity.png")
-
-
-def main() -> None:
-    build_card_01()
-    build_card_02()
-    build_card_03()
-    build_card_04()
-    build_card_05()
-    build_card_06()
+    save_figure(fig, "04_agent_reuse_and_accuracy.png", legend_ax=axes[0], legend_ncol=2)
 
 
 if __name__ == "__main__":
-    main()
+    plot_01_overview()
+    plot_02_context_and_vram()
+    plot_03_concurrent_serving()
+    plot_04_agent_reuse_and_accuracy()
+    print("Rendered 4 figures in benchmarks/figures/")

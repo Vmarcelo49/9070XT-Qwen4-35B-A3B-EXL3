@@ -1,0 +1,4 @@
+config,vision,max_decode_batch,total_gib,free_loaded_gib,used_loaded_gib,vision_stream_transient_gib,free_runtime_gib
+Text-only (batch=1),False,1,15.92,1.37,14.55,0.0,1.37
+Vision enabled (batch=1),True,1,15.92,1.24,14.68,0.06,1.18
+Vision + batch=4,True,4,15.92,1.0,14.92,0.06,0.94
