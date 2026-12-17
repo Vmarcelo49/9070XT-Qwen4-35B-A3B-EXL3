@@ -67,6 +67,7 @@ struct TokenizerCacheStats {
     uint64_t lookups = 0;
     uint64_t hits = 0;
     size_t entries = 0;
+    size_t chunk_bytes = 0;
 
     double hit_rate() const {
         return lookups ? (100.0 * static_cast<double>(hits) / static_cast<double>(lookups)) : 0.0;
@@ -88,7 +89,7 @@ public:
     void load(const std::string& tokenizer_json_path);
 
     // Encode UTF-8 text (including special tokens) into token IDs
-    std::vector<int32_t> encode(const std::string& text) const;
+    std::vector<int32_t> encode(std::string_view text) const;
 
     // Encode UTF-8 text treating special token strings literally (anti-injection, allow_special=false)
     std::vector<int32_t> encode_plain(std::string_view text) const;
@@ -167,22 +168,45 @@ private:
     static constexpr size_t kPieceCacheMaxEntries = 65536;
     static constexpr size_t kChunkCacheMaxEntries = 4096;
 
+    static constexpr size_t kChunkCacheMaxBytes = 32 * 1024 * 1024;
+    static constexpr size_t kMaxChunkLength = 1024 * 1024;
+
+    enum class ChunkMode { Plain, ChatML };
+    struct CachedChunk {
+        ChunkMode mode;
+        std::string text;
+        std::vector<int32_t> ids;
+
+        size_t bytes() const { return text.capacity() + ids.capacity() * sizeof(int32_t); }
+    };
+
     void init_byte_tables();
-    void encode_bpe_piece(const std::string& piece, std::vector<int32_t>& out) const;
-    std::vector<int32_t> encode_cached_chunk(const std::string& chunk) const;
-    std::vector<int32_t> encode_cached_plain(std::string_view chunk) const;
+    void encode_bpe_piece(std::string_view piece, std::vector<int32_t>& out) const;
+    std::vector<int32_t> merge_piece(std::string_view piece) const;
+    void encode_long_piece(std::string_view piece, std::vector<int32_t>& out) const;
+    void append_cached(std::string_view chunk, ChunkMode mode, std::vector<int32_t>& out) const;
 
     // Vocab & merges
+    bool ignore_merges_ = false;
     std::unordered_map<std::string, int32_t> token_to_id_;
     std::vector<std::string> id_to_token_;
     std::unordered_map<std::string, uint32_t> merge_ranks_;  // key = "tokA\x1f tokB"
 
     // Bounded thread-safe BPE piece & message-chunk caches
     mutable std::mutex cache_mu_;
-    mutable std::unordered_map<std::string, std::vector<int32_t>> piece_cache_;
+    struct TextHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view text) const noexcept {
+            return std::hash<std::string_view>{}(text);
+        }
+    };
+    mutable std::unordered_map<std::string, std::vector<int32_t>, TextHash, std::equal_to<>> piece_cache_;
     mutable std::deque<std::string> piece_cache_fifo_;
-    mutable std::unordered_map<std::string, std::vector<int32_t>> chunk_cache_;
-    mutable std::deque<std::string> chunk_cache_fifo_;
+    // The deque owns both keys and values. Push/pop at either end leave all
+    // other references valid. Erase the index before removing its entry.
+    mutable std::deque<CachedChunk> chunks_;
+    mutable std::unordered_map<std::string_view, const CachedChunk*> chunks_by_mode_[2];
+    mutable size_t chunk_bytes_ = 0;
     mutable std::atomic<uint64_t> cache_lookups_{0};
     mutable std::atomic<uint64_t> cache_hits_{0};
 

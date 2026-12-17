@@ -1,4 +1,5 @@
 #include "tokenizer/bpe_tokenizer.hpp"
+#include "tokenizer/unicode_ranges.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -6,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <queue>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -168,46 +170,110 @@ private:
     size_t pos_ = 0;
 };
 
-// Lightweight pre-tokenizer splitting roughly like Qwen/GPT-4 regex:
-// groups contractions/words, numbers (1-3 digits), whitespace, and punctuation.
-void pretokenize_qwen(std::string_view s, std::vector<std::string>& pieces) {
-    size_t i = 0, n = s.size();
+enum class Kind { Word, Number, Space, Other };
+
+template<size_t N>
+bool in_ranges(uint32_t cp, const uint32_t (&ranges)[N]) {
+    return (std::upper_bound(ranges, ranges + N, cp) - ranges) % 2 != 0;
+}
+
+struct Character {
+    Kind kind;
+    size_t end;
+};
+
+Character character(std::string_view s, size_t i) {
+    const auto b = static_cast<unsigned char>(s[i]);
+    if (b < 128) {
+        const auto lower = b | 32;
+        if (lower >= 'a' && lower <= 'z') return {Kind::Word, i + 1};
+        if (b >= '0' && b <= '9') return {Kind::Number, i + 1};
+        if (b == ' ' || (b >= '\t' && b <= '\r')) return {Kind::Space, i + 1};
+        return {Kind::Other, i + 1};
+    }
+    // Preserve malformed bytes for the byte-level BPE instead of dropping them.
+    const size_t len = b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4;
+    if (b < 0xc2 || b > 0xf4 || i + len > s.size()) return {Kind::Other, i + 1};
+    uint32_t cp = b & (0x7f >> len);
+    for (size_t j = 1; j < len; ++j) {
+        const auto c = static_cast<unsigned char>(s[i + j]);
+        if ((c & 0xc0) != 0x80) return {Kind::Other, i + 1};
+        cp = (cp << 6) | (c & 63);
+    }
+    if (in_ranges(cp, kLettersAndMarks)) return {Kind::Word, i + len};
+    if (in_ranges(cp, kNumbers)) return {Kind::Number, i + len};
+    if (cp == 0x85 || in_ranges(cp, kSeparators)) return {Kind::Space, i + len};
+    return {Kind::Other, i + len};
+}
+
+size_t contraction(std::string_view s) {
+    if (s.size() < 2 || s.front() != '\'') return 0;
+    const int c = s[1] | 32;
+    if (c == 's' || c == 't' || c == 'm' || c == 'd') return 2;
+    if (s.size() < 3) return 0;
+    const int d = s[2] | 32;
+    if (((c == 'r' || c == 'v') && d == 'e') || (c == 'l' && d == 'l')) return 3;
+    return s.starts_with("'ſ") ? 3 : 0;  // Unicode case folding of 's.
+}
+
+// Follow the alternatives in the Qwen4 tokenizer.json Split regex in order.
+// BPE cannot merge across these boundaries, so splitting every punctuation
+// mark separately would turn ".txt" and "_model" into multiple tokens.
+template<class Emit>
+void pretokenize_qwen(std::string_view s, Emit emit) {
+    auto newline = [](char c) { return c == '\r' || c == '\n'; };
+    const size_t n = s.size();
+    size_t i = 0;
     while (i < n) {
-        unsigned char c = static_cast<unsigned char>(s[i]);
-        // Whitespace + optional following letters
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-            if (c == '\n' || c == '\r') {
-                size_t start = i++;
-                while (i < n && (s[i] == '\n' || s[i] == '\r')) ++i;
-                pieces.emplace_back(s.data() + start, i - start);
-            } else {
-                size_t start = i++;
-                // Attach single leading space to following word (GPT-2/Qwen BPE style)
-                if (i < n && std::isalpha(static_cast<unsigned char>(s[i]))) {
-                    while (i < n && std::isalpha(static_cast<unsigned char>(s[i]))) ++i;
-                    pieces.emplace_back(s.data() + start, i - start);
-                } else {
-                    while (i < n && (s[i] == ' ' || s[i] == '\t')) ++i;
-                    pieces.emplace_back(s.data() + start, i - start);
-                }
-            }
-        } else if (std::isalpha(c)) {
-            size_t start = i++;
-            while (i < n && std::isalpha(static_cast<unsigned char>(s[i]))) ++i;
-            pieces.emplace_back(s.data() + start, i - start);
-        } else if (std::isdigit(c)) {
-            // Qwen splits individual digits
-            pieces.emplace_back(s.data() + i, 1);
-            ++i;
-        } else if (c >= 0x80) {
-            // Non-ASCII UTF-8 codepoint
-            size_t start = i++;
-            while (i < n && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) ++i;
-            pieces.emplace_back(s.data() + start, i - start);
-        } else {
-            pieces.emplace_back(s.data() + i, 1);
-            ++i;
+        const size_t start = i;
+        if (const size_t len = contraction(s.substr(i))) {
+            emit(s.substr(i, len));
+            i += len;
+            continue;
         }
+        const auto first = character(s, i);
+        i = first.end;
+        if (first.kind == Kind::Number) {
+            // One Unicode number per piece.
+            emit(s.substr(start, i - start));
+            continue;
+        }
+
+        Kind run = first.kind;
+        if (run != Kind::Word && !newline(s[start]) && i < n) {
+            const auto second = character(s, i);
+            // An optional non-number before letters/marks, or one ASCII
+            // space before punctuation/symbols.
+            if (second.kind == Kind::Word || (s[start] == ' ' && second.kind == Kind::Other)) {
+                run = second.kind;
+                i = second.end;
+            }
+        }
+        if (run == Kind::Space) {
+            // Match through the last CR/LF if present. Otherwise leave one
+            // whitespace character to prefix the next non-space run.
+            size_t last_break = newline(s[start]) ? i : 0;
+            size_t last = start;
+            while (i < n) {
+                const auto c = character(s, i);
+                if (c.kind != Kind::Space) break;
+                last = i;
+                if (newline(s[i])) last_break = c.end;
+                i = c.end;
+            }
+            if (last_break) i = last_break;
+            else if (last != start && i < n) i = last;
+        } else {
+            while (i < n) {
+                const auto c = character(s, i);
+                if (c.kind != run) break;
+                i = c.end;
+            }
+            if (run == Kind::Other) {
+                while (i < n && newline(s[i])) ++i;
+            }
+        }
+        emit(s.substr(start, i - start));
     }
 }
 
@@ -232,6 +298,7 @@ void BpeTokenizer::load(const std::string& tokenizer_json_path) {
     token_to_id_.clear();
     id_to_token_.clear();
     merge_ranks_.clear();
+    ignore_merges_ = false;
     special_tokens_.clear();
     clear_cache();
 
@@ -273,7 +340,6 @@ void BpeTokenizer::load(const std::string& tokenizer_json_path) {
                         js.expect('}');
                         if (st.id >= 0 && !st.content.empty()) {
                             if (st.id > max_id) max_id = st.id;
-                            token_to_id_[st.content] = st.id;
                             special_tokens_.push_back(st);
                         }
                         if (js.peek() == ',') { js.expect(','); continue; }
@@ -301,6 +367,8 @@ void BpeTokenizer::load(const std::string& tokenizer_json_path) {
                                 }
                             }
                             js.expect('}');
+                        } else if (mk == "ignore_merges") {
+                            ignore_merges_ = js.parse_bool();
                         } else if (mk == "merges") {
                             js.expect('[');
                             uint32_t rank = 0;
@@ -364,6 +432,9 @@ void BpeTokenizer::load(const std::string& tokenizer_json_path) {
 
     for (const auto& st : special_tokens_) {
         if (st.id >= 0 && static_cast<size_t>(st.id) < is_special_id_.size()) {
+            // Added tokens are recognized only by encode(), never by a
+            // vocabulary lookup on literal user or tool text.
+            id_to_token_[static_cast<size_t>(st.id)] = st.content;
             is_special_id_[static_cast<size_t>(st.id)] = st.is_special ? 1 : 0;
             // Preserve <think>, </think>, <tool_call>, </tool_call>, <tool_response>, </tool_response>
             // during skip_special_tokens decode so multi-turn assistant messages round-trip losslessly!
@@ -393,18 +464,79 @@ void BpeTokenizer::load(const std::string& tokenizer_json_path) {
               });
 }
 
-void BpeTokenizer::encode_bpe_piece(const std::string& piece, std::vector<int32_t>& out) const {
-    if (piece.empty()) return;
-
-    // Fast path: bounded BPE piece cache (typical 95-99% hit rate on API JSON/code/chat)
-    if (piece.size() <= 128) {
-        cache_lookups_.fetch_add(1, std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lk(cache_mu_);
-        auto cit = piece_cache_.find(piece);
-        if (cit != piece_cache_.end()) {
-            cache_hits_.fetch_add(1, std::memory_order_relaxed);
-            out.insert(out.end(), cit->second.begin(), cit->second.end());
+// Very long identifiers and whitespace runs would otherwise rescan and shift
+// the whole remaining piece for every merge. Track the live spans in a linked
+// list, updating only the pairs touching the newly merged span.
+void BpeTokenizer::encode_long_piece(std::string_view piece, std::vector<int32_t>& out) const {
+    struct Span {
+        size_t start, prev, next;
+        uint32_t rank = UINT32_MAX;
+    };
+    const size_t n = piece.size();
+    std::vector<Span> spans;
+    spans.reserve(n + 1);
+    std::string bytes;
+    bytes.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        spans.push_back({bytes.size(), i ? i - 1 : n, i + 1});
+        bytes += byte_to_utf8_[static_cast<unsigned char>(piece[i])];
+    }
+    if (ignore_merges_) {
+        if (auto it = token_to_id_.find(bytes); it != token_to_id_.end()) {
+            out.push_back(it->second);
             return;
+        }
+    }
+    spans.push_back({bytes.size(), n - 1, n}); // end sentinel
+
+    // The index orders equal ranks left to right, just like the short-piece scan.
+    using Pair = std::pair<uint32_t, size_t>;
+    std::priority_queue<Pair, std::vector<Pair>, std::greater<>> pairs;
+    std::string key;
+    auto refresh = [&](size_t i) {
+        auto& left = spans[i];
+        left.rank = UINT32_MAX;
+        if (left.next == n) return;
+        const auto& right = spans[left.next];
+        key.assign(bytes, left.start, right.start - left.start);
+        key.push_back('\x1f');
+        key.append(bytes, right.start, spans[right.next].start - right.start);
+        auto it = merge_ranks_.find(key);
+        if (it != merge_ranks_.end()) {
+            left.rank = it->second;
+            pairs.emplace(left.rank, i);
+        }
+    };
+    for (size_t i = 0; i + 1 < n; ++i) refresh(i);
+    while (!pairs.empty()) {
+        auto [rank, i] = pairs.top();
+        pairs.pop();
+        auto& left = spans[i];
+        if (left.rank != rank) continue; // a neighbor changed or removed this pair
+        auto& right = spans[left.next];
+        right.rank = UINT32_MAX;
+        left.next = right.next;
+        spans[left.next].prev = i;
+        if (left.prev != n) refresh(left.prev);
+        refresh(i);
+    }
+    for (size_t i = 0; i < n; i = spans[i].next) {
+        const auto& span = spans[i];
+        key.assign(bytes, span.start, spans[span.next].start - span.start);
+        auto it = token_to_id_.find(key);
+        if (it != token_to_id_.end()) out.push_back(it->second);
+    }
+}
+
+std::vector<int32_t> BpeTokenizer::merge_piece(std::string_view piece) const {
+    // With ignore_merges, a whole pre-tokenized piece in the vocabulary
+    // wins even if the pair table contains no way to construct it.
+    std::string key;
+    if (ignore_merges_) {
+        key.reserve(piece.size());
+        for (unsigned char b : piece) key += byte_to_utf8_[b];
+        if (auto it = token_to_id_.find(key); it != token_to_id_.end()) {
+            return {it->second};
         }
     }
 
@@ -416,7 +548,6 @@ void BpeTokenizer::encode_bpe_piece(const std::string& piece, std::vector<int32_
     }
 
     // Iterative lowest-rank BPE merge
-    std::string key;
     while (syms.size() > 1) {
         uint32_t best_rank = UINT32_MAX;
         size_t best_idx = SIZE_MAX;
@@ -446,63 +577,67 @@ void BpeTokenizer::encode_bpe_piece(const std::string& piece, std::vector<int32_
             piece_ids.push_back(it->second);
         }
     }
+    return piece_ids;
+}
+
+void BpeTokenizer::encode_bpe_piece(std::string_view piece, std::vector<int32_t>& out) const {
+    if (piece.empty()) return;
+    if (piece.size() > 128) return encode_long_piece(piece, out);
+
+    // Fast path: bounded BPE piece cache (typical 95-99% hit rate on API JSON/code/chat)
+    {
+        cache_lookups_.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        auto cit = piece_cache_.find(piece);
+        if (cit != piece_cache_.end()) {
+            cache_hits_.fetch_add(1, std::memory_order_relaxed);
+            out.insert(out.end(), cit->second.begin(), cit->second.end());
+            return;
+        }
+    }
+
+    auto piece_ids = merge_piece(piece);
     out.insert(out.end(), piece_ids.begin(), piece_ids.end());
 
-    if (piece.size() <= 128) {
+    {
         std::lock_guard<std::mutex> lk(cache_mu_);
         if (piece_cache_.find(piece) == piece_cache_.end()) {
             if (piece_cache_.size() >= kPieceCacheMaxEntries && !piece_cache_fifo_.empty()) {
                 piece_cache_.erase(piece_cache_fifo_.front());
                 piece_cache_fifo_.pop_front();
             }
-            piece_cache_fifo_.push_back(piece);
+            piece_cache_fifo_.emplace_back(piece);
             piece_cache_.emplace(piece, std::move(piece_ids));
         }
     }
 }
 
-std::vector<int32_t> BpeTokenizer::encode(const std::string& text) const {
+std::vector<int32_t> BpeTokenizer::encode(std::string_view text) const {
     std::vector<int32_t> ids;
-    size_t pos = 0;
-    const size_t n = text.size();
-
-    while (pos < n) {
-        // Check for special token at current position
-        bool matched_special = false;
-        if (text[pos] == '<') {
-            for (const auto& st : special_tokens_) {
-                if (pos + st.content.size() <= n &&
-                    text.compare(pos, st.content.size(), st.content) == 0) {
-                    ids.push_back(st.id);
-                    pos += st.content.size();
-                    matched_special = true;
-                    break;
-                }
+    auto append = [&](std::string_view piece) { encode_bpe_piece(piece, ids); };
+    size_t plain_start = 0;
+    // Only an actual added token splits a plain span. Ordinary '<' in code
+    // or XML can belong to a larger punctuation run, e.g. "</".
+    size_t pos = text.find('<');
+    while (pos != std::string_view::npos) {
+        size_t next = pos + 1;
+        for (const auto& st : special_tokens_) {
+            if (text.substr(pos).starts_with(st.content)) {
+                pretokenize_qwen(text.substr(plain_start, pos - plain_start), append);
+                ids.push_back(st.id);
+                plain_start = next = pos + st.content.size();
+                break;
             }
         }
-        if (matched_special) continue;
-
-        // Scan up to next '<' (potential special token)
-        size_t next_lt = text.find('<', pos + 1);
-        size_t chunk_end = (next_lt == std::string::npos) ? n : next_lt;
-        std::vector<std::string> pieces;
-        pretokenize_qwen(std::string_view(text).substr(pos, chunk_end - pos), pieces);
-        for (const auto& p : pieces) {
-            encode_bpe_piece(p, ids);
-        }
-        pos = chunk_end;
+        pos = text.find('<', next);
     }
+    pretokenize_qwen(text.substr(plain_start), append);
     return ids;
 }
 
 std::vector<int32_t> BpeTokenizer::encode_plain(std::string_view text) const {
     std::vector<int32_t> ids;
-    if (text.empty()) return ids;
-    std::vector<std::string> pieces;
-    pretokenize_qwen(text, pieces);
-    for (const auto& p : pieces) {
-        encode_bpe_piece(p, ids);
-    }
+    pretokenize_qwen(text, [&](std::string_view piece) { encode_bpe_piece(piece, ids); });
     return ids;
 }
 
@@ -639,12 +774,16 @@ std::string format_qwen4_assistant_turn(const ChatMessage& m) {
     return "<|im_start|>assistant\n" + body + "<|im_end|>\n";
 }
 
-std::string trim_ascii_ws(std::string_view sv) {
+std::string_view trim_ascii_view(std::string_view sv) {
     size_t b = 0;
     while (b < sv.size() && std::isspace(static_cast<unsigned char>(sv[b]))) ++b;
     size_t e = sv.size();
     while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1]))) --e;
-    return std::string(sv.substr(b, e - b));
+    return sv.substr(b, e - b);
+}
+
+std::string trim_ascii_ws(std::string_view sv) {
+    return std::string(trim_ascii_view(sv));
 }
 
 void mini_json_escape(std::string_view s, std::string& out) {
@@ -1075,68 +1214,44 @@ std::vector<const ChatMessage*> reorder_qwen4_messages(const std::vector<ChatMes
 
 }  // namespace
 
-std::vector<int32_t> BpeTokenizer::encode_cached_chunk(const std::string& chunk) const {
-    if (chunk.empty()) return {};
-    if (chunk.size() <= 65536) {
-        {
-            std::lock_guard<std::mutex> lk(cache_mu_);
-            auto it = chunk_cache_.find(chunk);
-            if (it != chunk_cache_.end()) {
-                const uint64_t weight = std::max<uint64_t>(1, it->second.size());
-                cache_lookups_.fetch_add(weight, std::memory_order_relaxed);
-                cache_hits_.fetch_add(weight, std::memory_order_relaxed);
-                return it->second;
-            }
+void BpeTokenizer::append_cached(std::string_view chunk, ChunkMode mode,
+                                 std::vector<int32_t>& out) const {
+    if (chunk.empty()) return;
+    // Keep literal user text and trusted ChatML wrappers in separate namespaces.
+    auto& index = chunks_by_mode_[static_cast<size_t>(mode)];
+    const bool cacheable = chunk.size() <= kMaxChunkLength;
+    if (cacheable) {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        auto it = index.find(chunk);
+        if (it != index.end()) {
+            const auto& ids = it->second->ids;
+            const uint64_t weight = std::max<uint64_t>(1, ids.size());
+            cache_lookups_.fetch_add(weight, std::memory_order_relaxed);
+            cache_hits_.fetch_add(weight, std::memory_order_relaxed);
+            out.insert(out.end(), ids.begin(), ids.end());
+            return;
         }
-        auto ids = encode(chunk);
-        {
-            std::lock_guard<std::mutex> lk(cache_mu_);
-            if (chunk_cache_.find(chunk) == chunk_cache_.end()) {
-                if (chunk_cache_.size() >= kChunkCacheMaxEntries && !chunk_cache_fifo_.empty()) {
-                    chunk_cache_.erase(chunk_cache_fifo_.front());
-                    chunk_cache_fifo_.pop_front();
-                }
-                chunk_cache_fifo_.push_back(chunk);
-                chunk_cache_.emplace(chunk, ids);
-            }
-        }
-        return ids;
     }
-    return encode(chunk);
-}
 
-std::vector<int32_t> BpeTokenizer::encode_cached_plain(std::string_view chunk) const {
-    if (chunk.empty()) return {};
-    if (chunk.size() <= 65536) {
-        std::string key;
-        key.reserve(chunk.size() + 1);
-        key.push_back('\x01');
-        key.append(chunk);
-        {
-            std::lock_guard<std::mutex> lk(cache_mu_);
-            auto it = chunk_cache_.find(key);
-            if (it != chunk_cache_.end()) {
-                const uint64_t weight = std::max<uint64_t>(1, it->second.size());
-                cache_lookups_.fetch_add(weight, std::memory_order_relaxed);
-                cache_hits_.fetch_add(weight, std::memory_order_relaxed);
-                return it->second;
-            }
-        }
-        auto ids = encode_plain(chunk);
-        {
-            std::lock_guard<std::mutex> lk(cache_mu_);
-            if (chunk_cache_.find(key) == chunk_cache_.end()) {
-                if (chunk_cache_.size() >= kChunkCacheMaxEntries && !chunk_cache_fifo_.empty()) {
-                    chunk_cache_.erase(chunk_cache_fifo_.front());
-                    chunk_cache_fifo_.pop_front();
-                }
-                chunk_cache_fifo_.push_back(key);
-                chunk_cache_.emplace(std::move(key), ids);
-            }
-        }
-        return ids;
+    auto ids = mode == ChunkMode::Plain ? encode_plain(chunk) : encode(chunk);
+    out.insert(out.end(), ids.begin(), ids.end());
+    if (!cacheable) return;
+
+    std::lock_guard<std::mutex> lk(cache_mu_);
+    if (index.contains(chunk)) return; // Another request filled it during encoding.
+    CachedChunk entry{mode, std::string(chunk), std::move(ids)};
+    if (entry.bytes() > kChunkCacheMaxBytes) return;
+    while (chunks_.size() >= kChunkCacheMaxEntries ||
+           chunk_bytes_ + entry.bytes() > kChunkCacheMaxBytes) {
+        const auto& oldest = chunks_.front();
+        chunks_by_mode_[static_cast<size_t>(oldest.mode)].erase(oldest.text);
+        chunk_bytes_ -= oldest.bytes();
+        chunks_.pop_front();
     }
-    return encode_plain(chunk);
+    chunks_.push_back(std::move(entry));
+    const auto& stored = chunks_.back();
+    chunk_bytes_ += stored.bytes();
+    index.emplace(stored.text, &stored);
 }
 
 std::vector<int32_t> BpeTokenizer::encode_chat_messages(
@@ -1156,8 +1271,7 @@ std::vector<int32_t> BpeTokenizer::encode_chat_messages(
         chunk += "\n";
         chunk += m.content;
         chunk += "<|im_end|>\n";
-        auto msg_ids = encode_cached_chunk(chunk);
-        ids.insert(ids.end(), msg_ids.begin(), msg_ids.end());
+        append_cached(chunk, ChunkMode::ChatML, ids);
 
         // Record exact semantic boundary (system prompt end & each prior turn end)
         // for automatic hybrid prefix-cache checkpointing.
@@ -1167,8 +1281,7 @@ std::vector<int32_t> BpeTokenizer::encode_chat_messages(
     }
 
     if (add_generation_prompt) {
-        auto gen_ids = encode_cached_chunk("<|im_start|>assistant\n");
-        ids.insert(ids.end(), gen_ids.begin(), gen_ids.end());
+        append_cached("<|im_start|>assistant\n", ChunkMode::ChatML, ids);
     }
     return ids;
 }
@@ -1248,8 +1361,7 @@ std::vector<int32_t> BpeTokenizer::encode_qwen4_messages(
     for (size_t i = 0; i < messages.size(); ++i) {
         if (static_cast<ssize_t>(i) == last_user_idx && eff != "off" && !injected_effort) {
             std::string eff_chunk = "<|im_start|>system\nReasoning effort is set to " + eff + ".<|im_end|>\n";
-            auto e_ids = encode_cached_chunk(eff_chunk);
-            ids.insert(ids.end(), e_ids.begin(), e_ids.end());
+            append_cached(eff_chunk, ChunkMode::ChatML, ids);
             injected_effort = true;
         }
         const auto& m = messages[i];
@@ -1268,8 +1380,7 @@ std::vector<int32_t> BpeTokenizer::encode_qwen4_messages(
             chunk = "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
         }
         if (!chunk.empty()) {
-            auto msg_ids = encode_cached_chunk(chunk);
-            ids.insert(ids.end(), msg_ids.begin(), msg_ids.end());
+            append_cached(chunk, ChunkMode::ChatML, ids);
             if (out_boundary_positions && !ids.empty()) {
                 out_boundary_positions->push_back(ids.size());
             }
@@ -1278,16 +1389,14 @@ std::vector<int32_t> BpeTokenizer::encode_qwen4_messages(
 
     if (!injected_effort && eff != "off") {
         std::string eff_chunk = "<|im_start|>system\nReasoning effort is set to " + eff + ".<|im_end|>\n";
-        auto e_ids = encode_cached_chunk(eff_chunk);
-        ids.insert(ids.end(), e_ids.begin(), e_ids.end());
+        append_cached(eff_chunk, ChunkMode::ChatML, ids);
     }
 
     if (add_generation_prompt) {
         const char* gen_pfx = (eff == "off")
             ? "<|im_start|>assistant\n<think></think>"
             : "<|im_start|>assistant\n<think>";
-        auto gen_ids = encode_cached_chunk(gen_pfx);
-        ids.insert(ids.end(), gen_ids.begin(), gen_ids.end());
+        append_cached(gen_pfx, ChunkMode::ChatML, ids);
     }
     return ids;
 }
@@ -1438,19 +1547,16 @@ EncodedPrompt BpeTokenizer::encode_qwen4_prompt(
         }
     }
 
-    auto append_vec = [&](const std::vector<int32_t>& v) {
-        res.token_ids.insert(res.token_ids.end(), v.begin(), v.end());
-    };
     auto append_role_start = [&](std::string_view role_name) {
         res.token_ids.push_back(im_start_id_);
-        append_vec(encode_cached_plain(role_name));
+        append_cached(role_name, ChunkMode::Plain, res.token_ids);
         res.token_ids.push_back(newline_id_);
     };
     auto emit_parts = [&](const ChatMessage& m, bool trim_ends) {
         if (m.parts.empty()) {
-            std::string txt = trim_ends ? trim_ascii_ws(m.content) : m.content;
+            std::string_view txt = trim_ends ? trim_ascii_view(m.content) : m.content;
             if (!txt.empty()) {
-                append_vec(encode_cached_plain(txt));
+                append_cached(txt, ChunkMode::Plain, res.token_ids);
             }
             return;
         }
@@ -1471,7 +1577,7 @@ EncodedPrompt BpeTokenizer::encode_qwen4_prompt(
                     }
                 }
                 if (!tv.empty()) {
-                    append_vec(encode_cached_plain(tv));
+                    append_cached(tv, ChunkMode::Plain, res.token_ids);
                 }
             } else {
                 res.token_ids.push_back(vision_start_id_);
@@ -1490,8 +1596,8 @@ EncodedPrompt BpeTokenizer::encode_qwen4_prompt(
     if (!tools.empty()) {
         auto [pfx, sfx] = render_tools_prefix_and_suffix(tools);
         append_role_start("system");
-        append_vec(encode_cached_plain(pfx));
-        append_vec(encode_cached_chunk(sfx));
+        append_cached(pfx, ChunkMode::Plain, res.token_ids);
+        append_cached(sfx, ChunkMode::ChatML, res.token_ids);
         res.token_ids.push_back(im_end_id_);
         res.token_ids.push_back(newline_id_);
         res.boundaries.push_back(res.token_ids.size());
@@ -1502,7 +1608,7 @@ EncodedPrompt BpeTokenizer::encode_qwen4_prompt(
         if (static_cast<ssize_t>(i) == last_user_idx && !injected_effort) {
             std::string eff_chunk =
                 "<|im_start|>system\nReasoning effort is set to " + active_eff + ".<|im_end|>\n";
-            append_vec(encode_cached_chunk(eff_chunk));
+            append_cached(eff_chunk, ChunkMode::ChatML, res.token_ids);
             injected_effort = true;
         }
         const ChatMessage& m = *ordered[i];
@@ -1512,7 +1618,7 @@ EncodedPrompt BpeTokenizer::encode_qwen4_prompt(
                 std::string clean_sys = strip_leading_effort_directive(m.content);
                 if (!clean_sys.empty()) {
                     append_role_start("system");
-                    append_vec(encode_cached_plain(clean_sys));
+                    append_cached(clean_sys, ChunkMode::Plain, res.token_ids);
                     res.token_ids.push_back(im_end_id_);
                     res.token_ids.push_back(newline_id_);
                     res.boundaries.push_back(res.token_ids.size());
@@ -1538,33 +1644,33 @@ EncodedPrompt BpeTokenizer::encode_qwen4_prompt(
             res.token_ids.push_back(newline_id_);
             res.boundaries.push_back(res.token_ids.size());
         } else if (role == "assistant") {
-            std::string reas = trim_ascii_ws(m.reasoning);
-            std::string content_str;
+            std::string_view reas = trim_ascii_view(m.reasoning);
+            std::string_view content_str;
             bool use_extracted_content = false;
             if (m.parts.empty()) {
-                content_str = trim_ascii_ws(m.content);
+                content_str = trim_ascii_view(m.content);
                 use_extracted_content = true;
                 if (reas.empty() && content_str.compare(0, 7, "<think>") == 0) {
                     size_t close_pos = content_str.find("</think>", 7);
                     if (close_pos != std::string::npos) {
-                        reas = trim_ascii_ws(content_str.substr(7, close_pos - 7));
-                        content_str = trim_ascii_ws(content_str.substr(close_pos + 8));
+                        reas = trim_ascii_view(content_str.substr(7, close_pos - 7));
+                        content_str = trim_ascii_view(content_str.substr(close_pos + 8));
                     }
                 }
             }
             if (!preserve_thinking && static_cast<ssize_t>(i) < last_user_role_idx) {
-                reas.clear();
+                reas = {};
             }
 
             append_role_start("assistant");
             res.token_ids.push_back(think_start_id_);
             if (!reas.empty()) {
-                append_vec(encode_cached_plain(reas));
+                append_cached(reas, ChunkMode::Plain, res.token_ids);
             }
             res.token_ids.push_back(think_end_id_);
             if (use_extracted_content) {
                 if (!content_str.empty()) {
-                    append_vec(encode_cached_plain(content_str));
+                    append_cached(content_str, ChunkMode::Plain, res.token_ids);
                 }
             } else {
                 emit_parts(m, true);
@@ -1572,7 +1678,7 @@ EncodedPrompt BpeTokenizer::encode_qwen4_prompt(
             for (const auto& tc : m.tool_calls) {
                 res.token_ids.push_back(tool_call_start_id_);
                 std::string xml_body = render_tool_call_xml_body(tc);
-                append_vec(encode_cached_plain(xml_body));
+                append_cached(xml_body, ChunkMode::Plain, res.token_ids);
                 res.token_ids.push_back(tool_call_end_id_);
             }
             res.token_ids.push_back(im_end_id_);
@@ -1586,14 +1692,14 @@ EncodedPrompt BpeTokenizer::encode_qwen4_prompt(
     if (!injected_effort) {
         std::string eff_chunk =
             "<|im_start|>system\nReasoning effort is set to " + active_eff + ".<|im_end|>\n";
-        append_vec(encode_cached_chunk(eff_chunk));
+        append_cached(eff_chunk, ChunkMode::ChatML, res.token_ids);
     }
 
     if (add_generation_prompt) {
         const char* gen_pfx = (active_eff == "off")
             ? "<|im_start|>assistant\n<think></think>"
             : "<|im_start|>assistant\n<think>";
-        append_vec(encode_cached_chunk(gen_pfx));
+        append_cached(gen_pfx, ChunkMode::ChatML, res.token_ids);
     }
 
     return res;
@@ -1604,7 +1710,8 @@ TokenizerCacheStats BpeTokenizer::cache_stats() const {
     TokenizerCacheStats s;
     s.lookups = cache_lookups_.load(std::memory_order_relaxed);
     s.hits = cache_hits_.load(std::memory_order_relaxed);
-    s.entries = piece_cache_.size() + chunk_cache_.size();
+    s.entries = piece_cache_.size() + chunks_.size();
+    s.chunk_bytes = chunk_bytes_;
     return s;
 }
 
@@ -1612,8 +1719,9 @@ void BpeTokenizer::clear_cache() const {
     std::lock_guard<std::mutex> lk(cache_mu_);
     piece_cache_.clear();
     piece_cache_fifo_.clear();
-    chunk_cache_.clear();
-    chunk_cache_fifo_.clear();
+    for (auto& index : chunks_by_mode_) index.clear();
+    chunks_.clear();
+    chunk_bytes_ = 0;
     cache_lookups_.store(0, std::memory_order_relaxed);
     cache_hits_.store(0, std::memory_order_relaxed);
 }
