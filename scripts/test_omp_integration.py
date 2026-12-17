@@ -352,8 +352,9 @@ def build_models_yml(root_url: str, v1_url: str, model_id: str) -> str:
         maxTokens: 65536
         thinking:
           mode: effort
-          efforts: [low, medium, high, xhigh]
-          defaultLevel: high
+          efforts: [low, high, xhigh]
+          defaultLevel: low
+          requiresEffort: false
 
   local-oai-resp:
     baseUrl: {v1_url}
@@ -362,6 +363,7 @@ def build_models_yml(root_url: str, v1_url: str, model_id: str) -> str:
     compat:
       supportsReasoningEffort: true
       supportsStore: false
+      reasoningDisableMode: none-effort
     remoteCompaction:
       api: openai-responses
       enabled: true
@@ -376,8 +378,9 @@ def build_models_yml(root_url: str, v1_url: str, model_id: str) -> str:
         maxTokens: 65536
         thinking:
           mode: effort
-          efforts: [low, medium, high, xhigh]
-          defaultLevel: high
+          efforts: [low, high, xhigh]
+          defaultLevel: low
+          requiresEffort: false
 
   local-ant-msg:
     baseUrl: {root_url}
@@ -395,9 +398,10 @@ def build_models_yml(root_url: str, v1_url: str, model_id: str) -> str:
         contextWindow: 327680
         maxTokens: 65536
         thinking:
-          mode: effort
-          efforts: [low, medium, high, xhigh]
-          defaultLevel: high
+          mode: anthropic-budget-effort
+          efforts: [low, high, xhigh]
+          defaultLevel: low
+          requiresEffort: false
 """
 
 
@@ -2067,7 +2071,7 @@ def run_s8_streaming_tools(sandbox: OmpSandbox, protocols: list[str], timeout: f
                 sandbox,
                 prov,
                 sandbox.model_id,
-                thinking="medium",
+                thinking="low",
                 tools="read",
                 system_prompt=(
                     "You are a tool-using test assistant. Always use the `read` tool when asked to read a file, "

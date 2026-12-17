@@ -137,6 +137,7 @@ int main(int argc, char** argv) {
     HttpServerConfig srv_cfg;
     int ctx_len = 327680;  // 320K default (safest max context with layer-streamed Vision on 16 GiB VRAM)
     int max_output_tokens = 65536;
+    int decode_batch = 1;
     bool no_vision = false;
     bool benchmark_only = false;
     bool multimodal_bench = false;
@@ -179,6 +180,15 @@ int main(int argc, char** argv) {
             }
             extra_models.push_back(std::move(ms));
         }
+        else if (arg == "--continuous-batch") {
+            std::string value = i + 1 < argc ? argv[++i] : "";
+            auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), decode_batch);
+            if (ec != std::errc{} || end != value.data() + value.size() ||
+                decode_batch < 1 || decode_batch > Qwen4DecodeEngine::kMaxDecodeM) {
+                std::fprintf(stderr, "Error: --continuous-batch expects an integer in [1,4]\n");
+                return 1;
+            }
+        }
         else if (arg == "--prefix-cache-slots" && i + 1 < argc) {
             prefix_cache_slots = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
         } else if (arg == "--no-prefix-cache") srv_cfg.use_prefix_cache = false;
@@ -201,11 +211,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Shared GPU busy or locks unavailable. Retry after the current job exits.\n");
         return 75;
     }
-    print_device_summary(0);
-
     BpeTokenizer tokenizer;
     Qwen4ModelConfig cfg;
     cfg.max_seq_len = ctx_len;
+    cfg.max_decode_batch = decode_batch;
     cfg.enable_mtp_shortlist = srv_cfg.use_speculative_decode;
     cfg.prefix_cache.enabled = srv_cfg.use_prefix_cache;
     cfg.prefix_cache.max_snapshots = prefix_cache_slots;
@@ -289,6 +298,11 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (decode_batch > 1 && (!srv_cfg.use_hip_graph || srv_cfg.models.size() != 1)) {
+        std::fprintf(stderr, "Error: continuous batching requires a single model and HIP graphs\n");
+        return 1;
+    }
+
     auto try_load_tokenizer_from = [&](const std::string& dir) {
         if (tokenizer.is_loaded() || dir.empty()) return;
         std::string tok_path = (fs::path(dir) / "tokenizer.json").string();
@@ -298,15 +312,14 @@ int main(int argc, char** argv) {
                         tokenizer.vocab_size(), tok_path.c_str());
         }
     };
-    try_load_tokenizer_from(model_dir);
-    for (const auto& m : srv_cfg.models) {
-        try_load_tokenizer_from(m.model_dir);
-    }
-    if (!tokenizer.is_loaded() && fs::exists("build/tokenizer.json")) {
-        tokenizer.load("build/tokenizer.json");
-        std::printf("[TOKENIZER] Loaded %zu tokens from build/tokenizer.json\n",
-                    tokenizer.vocab_size());
-    }
+    // Parsing the vocabulary is CPU-only. Overlap it with the first HIP
+    // context initialization, then join before serving or running benchmarks.
+    auto vocabulary = std::async(std::launch::async | std::launch::deferred, [&] {
+        try_load_tokenizer_from(model_dir);
+        for (const auto& m : srv_cfg.models) try_load_tokenizer_from(m.model_dir);
+        try_load_tokenizer_from("build");
+    });
+    print_device_summary(0);
 
     auto load_model_runtime = [&](const ModelSpec& spec, bool force_vision_for_bench) {
         if (load_weights) {
@@ -392,6 +405,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    vocabulary.get();
     if (multimodal_bench) {
         float stage_ms = vision_streamer.stage_to_gpu();
         size_t free_peak = 0, total_v = 0;
@@ -574,18 +588,38 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // The scheduler owns the other end of this private socketpair. No HTTP
-    // listener exists while idle. Only immutable model resources are shared.
+    // The scheduler owns the other end of this private socketpair. Each lease
+    // still has a new listener, bearer, conversation store and vision cache.
     if (const char* control = std::getenv("QWEN4_LEASE_FD")) {
         const int fd = std::atoi(control);
         if (fd < 3 || srv_cfg.models.size() != 1 || srv_cfg.host != "127.0.0.1") return 1;
         srv_cfg.port = 0;
+        const char* mode = std::getenv("QWEN4_LEASE_SCOPED");
+        const bool scoped = mode && std::string_view(mode) == "1";
+        std::string retained_scope;
+        auto clear_caches = [&] {
+            engine.clear_prefix_cache();
+            engine.reset_prefix_cache_stats();
+            engine.reset_ngram_draft_cache();
+            tokenizer.clear_cache();
+            retained_scope.clear();
+        };
         for (;;) {
             char key[64];
             auto n = ::recv(fd, key, sizeof(key), MSG_WAITALL);
             if (n == 0) return 0;
             if (n != sizeof(key)) return 1;
             srv_cfg.lease_key.assign(key, sizeof(key));
+            // Only the trusted supervisor supplies the scope. Never derive it
+            // from HTTP headers, prompt_cache_key, or conversation identifiers.
+            std::string scope;
+            if (scoped) {
+                scope.resize(64);
+                if (::recv(fd, scope.data(), scope.size(), MSG_WAITALL) != 64 ||
+                    scope.find_first_not_of("0123456789abcdef") != std::string::npos) return 1;
+                if (scope.find_first_not_of('0') == std::string::npos) scope.clear();
+            }
+            if (!retained_scope.empty() && scope != retained_scope) clear_caches();
             {
                 HttpApiServer lease(engine, tokenizer, srv_cfg,
                                     srv_cfg.vision_enabled ? &vision_encoder : nullptr);
@@ -597,10 +631,8 @@ int main(int argc, char** argv) {
                 // Destructor closes the listener and joins all request handlers
                 // before the conversation store and visual cache are destroyed.
             }
-            engine.clear_prefix_cache();
-            engine.reset_prefix_cache_stats();
-            engine.reset_ngram_draft_cache();
-            tokenizer.clear_cache();
+            if (scope.empty()) clear_caches();
+            else retained_scope = std::move(scope);
             if (::write(fd, "OK\n", 3) != 3) return 1;
         }
     }

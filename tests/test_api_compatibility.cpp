@@ -515,7 +515,10 @@ bool test_transport_and_discovery(Qwen4DecodeEngine& eng, const BpeTokenizer& to
                   entry.contains("metadata") && entry.contains("capabilities"));
             CHECK(get_int(at(entry, "limits"), "max_input_tokens") +
                       get_int(at(entry, "limits"), "max_output_tokens") == 2048);
-            CHECK(entry.contains("supported_efforts") && entry.contains("supported_reasoning_levels"));
+            for (const auto* key : {"supported_efforts", "supported_reasoning_levels"}) {
+                CHECK(dump_json(at(entry, key)) == R"(["none","low","high","xhigh"])");
+            }
+            CHECK(normalize_thinking_effort("medium") == "high");
             CHECK(get_string(entry, "default_reasoning_level") == "high");
             CHECK(get_string(entry, "default_effort") == "high");
             CHECK(entry.contains("supported_endpoint_types") && at(entry, "supported_endpoint_types").size() == 3);
@@ -709,6 +712,22 @@ bool test_openai_chat_and_completions(Qwen4DecodeEngine& eng, const BpeTokenizer
         JsonValue jdef;
         CHECK(parse_json(rdef.body, jdef));
         CHECK(get_string(at(jdef, "timings"), "reasoning_effort") == "high");
+        const auto& stats = at(jdef, "timings");
+        const auto& positions = at(stats, "mtp_positions").as_array();
+        CHECK(positions.size() == 3);
+        CHECK(at(stats, "verification_ms").as_double() >= 0);
+        int64_t reached_limit = get_int(stats, "verification_steps");
+        int64_t proposed = 0, accepted = 0;
+        for (const auto& counts : positions) {
+            const auto reached = get_int(counts, "reached");
+            CHECK(reached <= reached_limit && reached <= get_int(counts, "proposed"));
+            reached_limit = get_int(counts, "accepted");
+            CHECK(reached_limit >= 0 && reached_limit <= reached);
+            proposed += get_int(counts, "proposed");
+            accepted += reached_limit;
+        }
+        CHECK(proposed <= get_int(stats, "speculative_drafted"));
+        CHECK(accepted <= get_int(stats, "speculative_accepted"));
 
         // Explicit reasoning_effort="off" suppresses thinking and omits reasoning_content
         const std::string body_off = R"({
@@ -1213,6 +1232,21 @@ bool test_openai_responses_api(Qwen4DecodeEngine& eng, const BpeTokenizer& tok) 
         auto rf = http_call(guard.port, "POST", "/v1/responses", dump_json(follow));
         CHECK(rf.status == 200);
 
+        // A replayed summary has the same prompt as an earlier assistant turn.
+        // System instructions and assistant turns have different framing.
+        JsonValue replay;
+        CHECK(parse_json(rf.body, replay));
+        JsonValue prior = JsonValue::make_object();
+        prior.set("type", "message");
+        prior.set("role", "assistant");
+        prior.set("content", "Previous conversation summary:\n" + get_string(citem, "summary"));
+        follow["input"].as_array_mut().front() = std::move(prior);
+        auto count = http_call(guard.port, "POST", "/v1/responses/input_tokens", dump_json(follow));
+        CHECK(count.status == 200);
+        JsonValue expected;
+        CHECK(parse_json(count.body, expected));
+        CHECK(get_int(at(replay, "usage"), "input_tokens") == get_int(expected, "input_tokens"));
+
         // Long coding-agent system prompt in `instructions` does not drown out key facts on /responses/compact
         const std::string long_inst(1600, 'A');
         JsonValue cmp_req = JsonValue::make_object();
@@ -1439,6 +1473,30 @@ bool test_anthropic_messages_api(Qwen4DecodeEngine& eng, const BpeTokenizer& tok
     return g_failures == before;
 }
 
+bool test_generation_opt_out(Qwen4DecodeEngine& eng, const BpeTokenizer& tok) {
+    const int before = g_failures;
+    HttpServerConfig cfg;
+    cfg.port = 0;
+    cfg.synthetic_mode = true;
+    TestServerGuard guard(eng, tok, cfg);
+    for (std::string path : {"/v1/chat/completions", "/v1/responses", "/v1/messages"}) {
+        const auto stats = eng.prefix_cache_stats();
+        const auto drafts = eng.speculative_drafted_total();
+        const std::string input = path == "/v1/responses"
+            ? R"("input":"List the days of the week.","max_output_tokens":8)"
+            : R"("messages":[{"role":"user","content":"List the days of the week."}],"max_tokens":8)";
+        auto response = http_call(guard.port, "POST", path,
+            R"({"model":"Qwen4-35B-A3B-EXL3-16GB","use_prefix_cache":false,"use_speculative_decode":false,)"
+            + input + "}", {{"anthropic-version", "2023-06-01"}});
+        CHECK(response.status == 200);
+        CHECK(eng.prefix_cache_stats().total_requests == stats.total_requests);
+        CHECK(eng.prefix_cache_stats().snapshots_saved == stats.snapshots_saved);
+        CHECK(eng.speculative_drafted_total() == drafts);
+    }
+    std::printf("[TEST_GENERATION_OPT_OUT] %s\n", g_failures == before ? "PASS" : "FAIL");
+    return g_failures == before;
+}
+
 bool test_multi_model_routing_and_hotswap(Qwen4DecodeEngine& eng, const BpeTokenizer& tok) {
     const int before = g_failures;
 
@@ -1644,6 +1702,7 @@ int main() {
     ok &= test_openai_conversations_api(engine, tok);
     ok &= test_openai_responses_api(engine, tok);
     ok &= test_anthropic_messages_api(engine, tok);
+    ok &= test_generation_opt_out(engine, tok);
     ok &= test_multi_model_routing_and_hotswap(engine, tok);
 
     std::printf("--------------------------------------------------------------------------------\n");

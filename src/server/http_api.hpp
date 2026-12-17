@@ -50,6 +50,7 @@ struct ApiTelemetry {
     uint64_t requests_total = 0;
     uint64_t requests_streaming = 0;
     uint64_t completion_tokens_total = 0;
+    uint64_t batched_decode_tokens = 0;
     double total_ttft_ms = 0.0;
     double total_decode_ms = 0.0;
     uint64_t model_switches = 0;
@@ -92,6 +93,17 @@ public:
     const ConversationStore& conversation_store() const { return conv_store_; }
 
 private:
+    struct EngineMetrics {
+        PrefixCacheStats prefix;
+        EngramStats engram;
+        bool has_engram = false;
+        uint64_t graphs = 0;
+        uint64_t drafted = 0;
+        uint64_t accepted = 0;
+        int context = 0;
+    };
+    EngineMetrics engine_metrics();
+    void refresh_engine_metrics_locked();
     void handle_connection(int client_fd);
     int effective_max_context_tokens() const;
     int effective_max_output_tokens() const;
@@ -101,6 +113,9 @@ private:
                                            std::string& out_model_id,
                                            bool& out_not_found) const;
     bool ensure_model_loaded_locked(const ModelSpec& target, std::string& err_out);
+    GenerateResult generate_request(bool queued, const std::vector<int32_t>& prompt,
+                                    const GenerateOptions& options,
+                                    const std::function<void(int32_t)>& on_token = {});
 
     Qwen4DecodeEngine& engine_;
     const BpeTokenizer& tokenizer_;
@@ -123,9 +138,12 @@ private:
     std::mutex conn_mu_;
     std::condition_variable conn_cv_;
     ApiTelemetry telemetry_{};
+    EngineMetrics metrics_{};
 
     struct VisionCacheImpl;
     std::unique_ptr<VisionCacheImpl> vis_cache_;
+    struct GenerationQueue;
+    std::unique_ptr<GenerationQueue> generation_queue_;
 };
 
 }  // namespace qwen4

@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <list>
 #include <sstream>
 #include <stdexcept>
@@ -693,6 +694,20 @@ void apply_tool_choice(const JsonValue* tc_val,
     }
 }
 
+GenerateOptions generation_options(const HttpServerConfig& cfg, const BpeTokenizer& tokenizer,
+                                   const JsonValue& body, int max_new, const SamplingParams& sampling) {
+    GenerateOptions opts;
+    opts.max_new_tokens = max_new;
+    opts.eos_id = tokenizer.eos_token_id();
+    opts.im_end_id = tokenizer.im_end_token_id();
+    opts.use_hip_graph = cfg.use_hip_graph;
+    opts.use_batched_prefill = cfg.use_batched_prefill;
+    opts.use_prefix_cache = get_bool(body, "use_prefix_cache", cfg.use_prefix_cache);
+    opts.use_speculative_decode = get_bool(body, "use_speculative_decode", cfg.use_speculative_decode);
+    opts.sampling = sampling;
+    return opts;
+}
+
 SamplingParams default_sampling_for_mode(bool thinking_mode, uint64_t seed) {
     SamplingParams sp{};
     sp.top_k = 20;
@@ -1184,7 +1199,9 @@ bool conversation_items_to_chat_messages(const std::vector<ConversationItem>& it
         if (item.type == "compaction" || item.type == "compaction_summary") {
             flush_asst(pending_asst);
             if (!item.content.empty()) {
-                out_msgs.emplace_back("system", "Previous conversation summary:\n" + item.content);
+                // Replay the model's summary as conversation history. Treating
+                // it as a system directive can hide prior facts from recall.
+                out_msgs.emplace_back("assistant", "Previous conversation summary:\n" + item.content);
             }
             continue;
         }
@@ -1533,7 +1550,9 @@ std::string build_model_card_json(const HttpServerConfig& cfg,
     caps.set("streaming", true);
 
     JsonValue efforts = JsonValue::make_array();
-    for (const char* e : {"none", "low", "medium", "high", "xhigh"}) {
+    // "medium" remains an input alias for "high". Advertising it as an
+    // intermediate level would silently opt discovery clients into high.
+    for (const char* e : {"none", "low", "high", "xhigh"}) {
         efforts.push_back(e);
     }
 
@@ -1687,6 +1706,53 @@ std::string run_summarization(Qwen4DecodeEngine& engine,
 // HttpApiServer Implementation
 // ============================================================================
 
+// Only one thread submits HIP work. Connection handlers wait on their own
+// futures, so a completed stream can close while the remaining rows decode.
+struct HttpApiServer::GenerationQueue {
+    std::mutex mu;
+    std::condition_variable_any ready;
+    std::deque<std::shared_ptr<GenerationJob>> pending;
+    std::jthread worker;
+
+    explicit GenerationQueue(HttpApiServer& server)
+        : worker([this, &server](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                std::unique_lock lk(mu);
+                if (!ready.wait(lk, stop, [&] { return !pending.empty(); })) break;
+                lk.unlock();
+                std::lock_guard exclusive(server.engine_mu_);
+                // Periodically release the engine for image and compaction requests.
+                int remaining = server.cfg_.max_concurrent_conns;
+                server.engine_.generate_continuous([&](size_t room) -> std::shared_ptr<GenerationJob> {
+                    std::lock_guard guard(mu);
+                    if (pending.empty() || !remaining) return {};
+                    const auto& job = *pending.front();
+                    const size_t required = job.prompt.size() + job.options.max_new_tokens +
+                                            Qwen4DecodeEngine::kMaxDecodeM;
+                    if (required > room) return {};
+                    --remaining;
+                    auto next = std::move(pending.front());
+                    pending.pop_front();
+                    return next;
+                });
+            }
+        }) {}
+};
+
+GenerateResult HttpApiServer::generate_request(bool queued, const std::vector<int32_t>& prompt,
+                                               const GenerateOptions& options,
+                                               const std::function<void(int32_t)>& on_token) {
+    if (!queued) return engine_.generate_with_stats(prompt, options, on_token);
+    auto job = std::make_shared<GenerationJob>(prompt, options, on_token);
+    auto result = job->result.get_future();
+    {
+        std::lock_guard guard(generation_queue_->mu);
+        generation_queue_->pending.push_back(std::move(job));
+    }
+    generation_queue_->ready.notify_one();
+    return result.get();
+}
+
 HttpApiServer::HttpApiServer(
     Qwen4DecodeEngine& engine,
     const BpeTokenizer& tokenizer,
@@ -1715,6 +1781,10 @@ HttpApiServer::HttpApiServer(
         fallback_vision_encoder_ = std::make_unique<Qwen4VisionEncoder>();
         fallback_vision_encoder_->init_synthetic();
         vision_encoder_ = fallback_vision_encoder_.get();
+    }
+    refresh_engine_metrics_locked();
+    if (engine_.config().max_decode_batch > 1 && models_.size() == 1 && cfg_.use_hip_graph) {
+        generation_queue_ = std::make_unique<GenerationQueue>(*this);
     }
 }
 
@@ -1779,6 +1849,7 @@ bool HttpApiServer::ensure_model_loaded_locked(const ModelSpec& target, std::str
     {
         std::lock_guard<std::mutex> slk(stats_mu_);
         active_model_id_ = target.id;
+        refresh_engine_metrics_locked();
         ++telemetry_.model_switches;
         telemetry_.last_model_switch_ms = ms;
     }
@@ -1794,7 +1865,8 @@ HttpApiServer::~HttpApiServer() {
 }
 
 int HttpApiServer::effective_max_context_tokens() const {
-    const int eng_max = engine_.config().max_seq_len;
+    std::lock_guard lk(stats_mu_);
+    const int eng_max = metrics_.context;
     if (cfg_.max_context_tokens > 0 && eng_max > 0) {
         return std::min(cfg_.max_context_tokens, eng_max);
     }
@@ -1905,8 +1977,10 @@ void HttpApiServer::serve_forever(int control_fd) {
         std::thread([this, cli]() {
             handle_connection(cli);
             ::close(cli);
+            // The destructor can release the last reference as soon as it
+            // observes zero. Finish touching this server under its wait lock.
+            std::lock_guard<std::mutex> clk(conn_mu_);
             if (active_conns_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                std::lock_guard<std::mutex> clk(conn_mu_);
                 conn_cv_.notify_all();
             }
         }).detach();
@@ -1916,6 +1990,25 @@ void HttpApiServer::serve_forever(int control_fd) {
 ApiTelemetry HttpApiServer::telemetry() const {
     std::lock_guard<std::mutex> lk(stats_mu_);
     return telemetry_;
+}
+
+void HttpApiServer::refresh_engine_metrics_locked() {
+    metrics_.prefix = engine_.prefix_cache_stats();
+    metrics_.engram = engine_.engram_stats();
+    metrics_.has_engram = engine_.has_engram();
+    metrics_.graphs = engine_.hip_graph_captures();
+    metrics_.drafted = engine_.speculative_drafted_total();
+    metrics_.accepted = engine_.speculative_accepted_total();
+    metrics_.context = engine_.config().max_seq_len;
+}
+
+HttpApiServer::EngineMetrics HttpApiServer::engine_metrics() {
+    // During generation the worker mutates page vectors and counters. Keep
+    // probes responsive by returning the last coherent snapshot when busy.
+    std::unique_lock engine_lock(engine_mu_, std::try_to_lock);
+    std::lock_guard stats_lock(stats_mu_);
+    if (engine_lock.owns_lock()) refresh_engine_metrics_locked();
+    return metrics_;
 }
 
 void HttpApiServer::handle_connection(int cli) {
@@ -1969,8 +2062,9 @@ void HttpApiServer::handle_connection(int cli) {
         if (req.method == "GET" && path == "/health") {
             size_t free_b = 0, total_b = 0;
             (void)hipMemGetInfo(&free_b, &total_b);
-            auto pcs = engine_.prefix_cache_stats();
-            auto es = engine_.engram_stats();
+            const auto snapshot = engine_metrics();
+            const auto& pcs = snapshot.prefix;
+            const auto& es = snapshot.engram;
             const std::string active_id = active_model_id();
             char head_buf[512];
             std::snprintf(head_buf, sizeof(head_buf),
@@ -2018,8 +2112,9 @@ void HttpApiServer::handle_connection(int cli) {
                 if (!send_http_response(cli, 200, "OK", "application/json", card, req.keep_alive)) break;
             }
         } else if (req.method == "GET" && path == "/v1/metrics") {
-            auto pcs = engine_.prefix_cache_stats();
-            auto es = engine_.engram_stats();
+            const auto snapshot = engine_metrics();
+            const auto& pcs = snapshot.prefix;
+            const auto& es = snapshot.engram;
             auto tcs = tokenizer_.cache_stats();
             auto tel = telemetry();
             const std::string active_id = active_model_id();
@@ -2064,7 +2159,7 @@ void HttpApiServer::handle_connection(int cli) {
                 <<   "\"avg_restore_ms\":" << avg_restore
                 << "},"
                 << "\"engram_cache\":{"
-                <<   "\"enabled\":" << (engine_.has_engram() ? "true" : "false") << ","
+                <<   "\"enabled\":" << (snapshot.has_engram ? "true" : "false") << ","
                 <<   "\"lookups\":" << es.lookups << ","
                 <<   "\"cache_hits\":" << es.cache_hits << ","
                 <<   "\"hit_rate_pct\":" << es.hit_rate() << ","
@@ -2081,12 +2176,14 @@ void HttpApiServer::handle_connection(int cli) {
                 <<   "\"entries\":" << tcs.entries
                 << "},"
                 << "\"engine\":{"
-                <<   "\"hip_graph_captures\":" << engine_.hip_graph_captures() << ","
+                <<   "\"max_decode_batch\":" << (generation_queue_ ? engine_.config().max_decode_batch : 1) << ","
+                <<   "\"batched_decode_tokens\":" << tel.batched_decode_tokens << ","
+                <<   "\"hip_graph_captures\":" << snapshot.graphs << ","
                 <<   "\"use_hip_graph\":" << (cfg_.use_hip_graph ? "true" : "false") << ","
                 <<   "\"use_batched_prefill\":" << (cfg_.use_batched_prefill ? "true" : "false") << ","
                 <<   "\"use_speculative_decode\":" << (cfg_.use_speculative_decode ? "true" : "false") << ","
-                <<   "\"speculative_drafted\":" << engine_.speculative_drafted_total() << ","
-                <<   "\"speculative_accepted\":" << engine_.speculative_accepted_total() << ","
+                <<   "\"speculative_drafted\":" << snapshot.drafted << ","
+                <<   "\"speculative_accepted\":" << snapshot.accepted << ","
                 <<   "\"max_seq_len\":" << effective_max_context_tokens() << ","
                 <<   "\"max_output_tokens\":" << effective_max_output_tokens() << ","
                 <<   "\"vision_enabled\":" << (cfg_.vision_enabled ? "true" : "false") << ","
@@ -2151,19 +2248,6 @@ void HttpApiServer::handle_connection(int cli) {
             bool stream_include_usage = true;
             if (const JsonValue* so = body.find("stream_options"); so && so->is_object()) {
                 stream_include_usage = get_bool(*so, "include_usage", true);
-            }
-
-            bool has_pc_override = false;
-            bool pc_override = true;
-            if (const JsonValue* v = body.find("use_prefix_cache"); v && v->is_bool()) {
-                has_pc_override = true;
-                pc_override = v->as_bool();
-            }
-            bool has_spec_override = false;
-            bool spec_override = true;
-            if (const JsonValue* v = body.find("use_speculative_decode"); v && v->is_bool()) {
-                has_spec_override = true;
-                spec_override = v->as_bool();
             }
 
             std::string raw_effort;
@@ -2377,15 +2461,7 @@ void HttpApiServer::handle_connection(int cli) {
                 eff_max_new = available - 20;
             }
 
-            GenerateOptions gopts;
-            gopts.max_new_tokens = eff_max_new;
-            gopts.eos_id = tokenizer_.eos_token_id();
-            gopts.im_end_id = tokenizer_.im_end_token_id();
-            gopts.use_hip_graph = cfg_.use_hip_graph;
-            gopts.use_prefix_cache = has_pc_override ? pc_override : cfg_.use_prefix_cache;
-            gopts.use_batched_prefill = cfg_.use_batched_prefill;
-            gopts.use_speculative_decode = has_spec_override ? spec_override : cfg_.use_speculative_decode;
-            gopts.sampling = sampling;
+            auto gopts = generation_options(cfg_, tokenizer_, body, eff_max_new, sampling);
             gopts.checkpoint_positions = std::move(boundaries);
 
             ParserConfig pcfg;
@@ -2409,9 +2485,11 @@ void HttpApiServer::handle_connection(int cli) {
 
             bool switch_failed = false;
             try {
-                std::lock_guard<std::mutex> eng_lk(engine_mu_);
+                const bool queued = generation_queue_ && image_spans.empty();
+                std::unique_lock eng_lk(engine_mu_, std::defer_lock);
+                if (!queued) eng_lk.lock();
                 std::string switch_err;
-                if (!ensure_model_loaded_locked(*target_model, switch_err)) {
+                if (!queued && !ensure_model_loaded_locked(*target_model, switch_err)) {
                     switch_failed = true;
                     throw std::runtime_error(switch_err.empty() ? "Failed to switch model" : switch_err);
                 }
@@ -2512,7 +2590,7 @@ void HttpApiServer::handle_connection(int cli) {
                         };
                     }
 
-                    gres = engine_.generate_with_stats(prompt_ids, gopts, [&](int32_t tok_id) {
+                    gres = generate_request(queued, prompt_ids, gopts, [&](int32_t tok_id) {
                         if (!stream_ok || stop_triggered) return;
                         std::string piece = tokenizer_.is_loaded()
                             ? tokenizer_.decode({tok_id}, /*skip_special_tokens=*/true)
@@ -2546,7 +2624,7 @@ void HttpApiServer::handle_connection(int cli) {
                         parser.finish(cbs);
                     }
                 } else {
-                    gres = engine_.generate_with_stats(prompt_ids, gopts);
+                    gres = generate_request(queued, prompt_ids, gopts);
                 }
             } catch (const std::exception& ex) {
                 if (!headers_sent) {
@@ -2577,6 +2655,7 @@ void HttpApiServer::handle_connection(int cli) {
                 ++telemetry_.requests_total;
                 if (stream) ++telemetry_.requests_streaming;
                 telemetry_.completion_tokens_total += gres.tokens.size();
+                telemetry_.batched_decode_tokens += gres.batched_decode_tokens;
                 telemetry_.total_ttft_ms += gres.ttft_ms;
                 telemetry_.total_decode_ms += gres.decode_ms;
             }
@@ -2738,6 +2817,18 @@ void HttpApiServer::handle_connection(int cli) {
                 timings.set("continuation_replayed", gres.continuation_replayed);
                 timings.set("speculative_drafted", static_cast<int64_t>(gres.speculative_drafted));
                 timings.set("speculative_accepted", static_cast<int64_t>(gres.speculative_accepted));
+                timings.set("verification_steps", static_cast<int64_t>(gres.verification_steps));
+                timings.set("verification_ms", gres.verification_ms);
+                JsonValue positions = JsonValue::make_array();
+                for (const auto& counts : gres.mtp_positions) {
+                    JsonValue item = JsonValue::make_object();
+                    item.set("proposed", static_cast<int64_t>(counts.proposed));
+                    item.set("reached", static_cast<int64_t>(counts.reached));
+                    item.set("accepted", static_cast<int64_t>(counts.accepted));
+                    positions.push_back(std::move(item));
+                }
+                timings.set("mtp_positions", std::move(positions));
+                timings.set("batched_decode_tokens", static_cast<int64_t>(gres.batched_decode_tokens));
                 if (use_qwen4_thinking_tpl) {
                     timings.set("reasoning_effort", final_effort);
                 }
@@ -3053,15 +3144,7 @@ void HttpApiServer::handle_connection(int cli) {
             const std::string resp_id = make_id("resp_qwen4_", req_id);
             const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
 
-            GenerateOptions gopts;
-            gopts.max_new_tokens = eff_max_new;
-            gopts.eos_id = tokenizer_.eos_token_id();
-            gopts.im_end_id = tokenizer_.im_end_token_id();
-            gopts.use_hip_graph = cfg_.use_hip_graph;
-            gopts.use_prefix_cache = cfg_.use_prefix_cache;
-            gopts.use_batched_prefill = cfg_.use_batched_prefill;
-            gopts.use_speculative_decode = cfg_.use_speculative_decode;
-            gopts.sampling = sampling;
+            auto gopts = generation_options(cfg_, tokenizer_, body, eff_max_new, sampling);
             gopts.checkpoint_positions = std::move(boundaries);
 
             ParserConfig pcfg;
@@ -3148,9 +3231,11 @@ void HttpApiServer::handle_connection(int cli) {
 
             bool switch_failed = false;
             try {
-                std::lock_guard<std::mutex> eng_lk(engine_mu_);
+                const bool queued = generation_queue_ && image_spans.empty();
+                std::unique_lock eng_lk(engine_mu_, std::defer_lock);
+                if (!queued) eng_lk.lock();
                 std::string switch_err;
-                if (!ensure_model_loaded_locked(*target_model, switch_err)) {
+                if (!queued && !ensure_model_loaded_locked(*target_model, switch_err)) {
                     switch_failed = true;
                     throw std::runtime_error(switch_err.empty() ? "Failed to switch model" : switch_err);
                 }
@@ -3384,7 +3469,7 @@ void HttpApiServer::handle_connection(int cli) {
                         }
                     };
 
-                    gres = engine_.generate_with_stats(prompt_ids, gopts, [&](int32_t tok_id) {
+                    gres = generate_request(queued, prompt_ids, gopts, [&](int32_t tok_id) {
                         if (!stream_ok) return;
                         std::string piece = tokenizer_.is_loaded()
                             ? tokenizer_.decode({tok_id}, /*skip_special_tokens=*/true)
@@ -3400,7 +3485,7 @@ void HttpApiServer::handle_connection(int cli) {
                         }
                     }
                 } else {
-                    gres = engine_.generate_with_stats(prompt_ids, gopts);
+                    gres = generate_request(queued, prompt_ids, gopts);
                 }
             } catch (const std::exception& ex) {
                 if (!headers_sent) {
@@ -3431,6 +3516,7 @@ void HttpApiServer::handle_connection(int cli) {
                 ++telemetry_.requests_total;
                 if (stream) ++telemetry_.requests_streaming;
                 telemetry_.completion_tokens_total += gres.tokens.size();
+                telemetry_.batched_decode_tokens += gres.batched_decode_tokens;
                 telemetry_.total_ttft_ms += gres.ttft_ms;
                 telemetry_.total_decode_ms += gres.decode_ms;
             }
@@ -4541,15 +4627,7 @@ void HttpApiServer::handle_connection(int cli) {
                 eff_max_new = available - 20;
             }
 
-            GenerateOptions gopts;
-            gopts.max_new_tokens = eff_max_new;
-            gopts.eos_id = tokenizer_.eos_token_id();
-            gopts.im_end_id = tokenizer_.im_end_token_id();
-            gopts.use_hip_graph = cfg_.use_hip_graph;
-            gopts.use_prefix_cache = cfg_.use_prefix_cache;
-            gopts.use_batched_prefill = cfg_.use_batched_prefill;
-            gopts.use_speculative_decode = cfg_.use_speculative_decode;
-            gopts.sampling = sampling;
+            auto gopts = generation_options(cfg_, tokenizer_, body, eff_max_new, sampling);
             gopts.checkpoint_positions = std::move(boundaries);
 
             ParserConfig pcfg;
@@ -4582,9 +4660,11 @@ void HttpApiServer::handle_connection(int cli) {
 
             bool switch_failed = false;
             try {
-                std::lock_guard<std::mutex> eng_lk(engine_mu_);
+                const bool queued = generation_queue_ && image_spans.empty();
+                std::unique_lock eng_lk(engine_mu_, std::defer_lock);
+                if (!queued) eng_lk.lock();
                 std::string switch_err;
-                if (!ensure_model_loaded_locked(*target_model, switch_err)) {
+                if (!queued && !ensure_model_loaded_locked(*target_model, switch_err)) {
                     switch_failed = true;
                     throw std::runtime_error(switch_err.empty() ? "Failed to switch model" : switch_err);
                 }
@@ -4715,7 +4795,7 @@ void HttpApiServer::handle_connection(int cli) {
                         }
                     };
 
-                    gres = engine_.generate_with_stats(prompt_ids, gopts, [&](int32_t tok_id) {
+                    gres = generate_request(queued, prompt_ids, gopts, [&](int32_t tok_id) {
                         if (!stream_ok || stop_triggered) return;
                         std::string piece = tokenizer_.is_loaded()
                             ? tokenizer_.decode({tok_id}, /*skip_special_tokens=*/true)
@@ -4744,7 +4824,7 @@ void HttpApiServer::handle_connection(int cli) {
                         }
                     }
                 } else {
-                    gres = engine_.generate_with_stats(prompt_ids, gopts);
+                    gres = generate_request(queued, prompt_ids, gopts);
                 }
             } catch (const std::exception& ex) {
                 if (!headers_sent) {
@@ -4774,6 +4854,7 @@ void HttpApiServer::handle_connection(int cli) {
                 ++telemetry_.requests_total;
                 if (stream) ++telemetry_.requests_streaming;
                 telemetry_.completion_tokens_total += gres.tokens.size();
+                telemetry_.batched_decode_tokens += gres.batched_decode_tokens;
                 telemetry_.total_ttft_ms += gres.ttft_ms;
                 telemetry_.total_decode_ms += gres.decode_ms;
             }
