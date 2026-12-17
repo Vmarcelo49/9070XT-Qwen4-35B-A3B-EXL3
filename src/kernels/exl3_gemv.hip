@@ -1289,9 +1289,11 @@ void launch_gemv_typed(
         const int min_chunks_per_split = chunks_k / k_splits;
         const size_t x_lds_bytes = static_cast<size_t>(M_BATCH) * (max_chunks_per_split << 7) * sizeof(__half);
         const bool stage_x_lds = (x_lds_bytes <= kMaxLdsXBytes);
+        // Keep the reduction tree independent of batch width. Changing it
+        // for a single 5-bit row changed FP16 projections during verification.
         const bool use_kw4 = (min_chunks_per_split >= 4) && (n_blocks * k_splits <= 32);
         const bool use_kw2 = !use_kw4 && (min_chunks_per_split >= 2) &&
-            (n_blocks * k_splits <= ((BITS == 5 && CB == 1 && M_BATCH == 1) ? 64 : 32));
+            (n_blocks * k_splits <= 32);
         const int kw_red_rows = use_kw4 ? 4 : (use_kw2 ? 1 : 0);
         const size_t kred_bytes = static_cast<size_t>(kw_red_rows) * M_BATCH * 128 * sizeof(float);
         const size_t smem_sk = std::max(stage_x_lds ? x_lds_bytes : 0ul, kred_bytes);
@@ -1722,7 +1724,7 @@ __device__ __forceinline__ float gemv_warp_sum_f32(float v) {
     return v;
 }
 
-template <int BITS, int CB, int M_BATCH>
+template <int BITS, int CB, int M_BATCH, bool Independent>
 __global__ __launch_bounds__(512)
 void deltanet_in_proj_fused_kernel(
     const uint16_t* __restrict__ qkv_trellis,
@@ -1740,7 +1742,7 @@ void deltanet_in_proj_fused_kernel(
     __half* __restrict__ z_out,
     __half* __restrict__ a_out,
     __half* __restrict__ b_out,
-    __half* __restrict__ first_qkv)
+    __half* __restrict__ first_qkv, size_t state_stride_bytes)
 {
     constexpr int K = 2048;
     constexpr int K_WARPS = 2;
@@ -1904,11 +1906,17 @@ void deltanet_in_proj_fused_kernel(
             const float w1 = __half2float(cw[1]);
             const float w2 = __half2float(cw[2]);
             const float w3 = __half2float(cw[3]);
-            float s0 = __half2float(st[0]);
-            float s1 = __half2float(st[1]);
-            float s2 = __half2float(st[2]);
+            // The sequential path keeps a single history in registers.
+            // Independent requests each consume and update their own history.
+            float s0, s1, s2;
             #pragma unroll
             for (int m = 0; m < M_BATCH; ++m) {
+                __half* row = st + (Independent ? m * (state_stride_bytes / sizeof(__half)) : 0);
+                if (Independent || m == 0) {
+                    s0 = __half2float(row[0]);
+                    s1 = __half2float(row[1]);
+                    s2 = __half2float(row[2]);
+                }
                 const float xf = __half2float(s_conv[m][tid]);
                 const float acc = fmaf(xf, w3, fmaf(s2, w2, fmaf(s1, w1, s0 * w0)));
                 const float act = acc / (1.0f + exp2f(-acc * kLog2E));
@@ -1916,10 +1924,12 @@ void deltanet_in_proj_fused_kernel(
                 s0 = s1;
                 s1 = s2;
                 s2 = xf;
+                if (Independent || m + 1 == M_BATCH) {
+                    row[0] = __float2half_rn(s0);
+                    row[1] = __float2half_rn(s1);
+                    row[2] = __float2half_rn(s2);
+                }
             }
-            st[0] = __float2half_rn(s0);
-            st[1] = __float2half_rn(s1);
-            st[2] = __float2half_rn(s2);
         }
     }
 }
@@ -2083,31 +2093,35 @@ void exl3_deltanet_in_proj_fused_fp16(
     __half* d_b_out,
     int M,
     hipStream_t stream,
-    __half* d_first_qkv)
+    __half* d_first_qkv, size_t state_stride_bytes)
 {
+    if (state_stride_bytes && (d_first_qkv || state_stride_bytes < 8192 * 3 * sizeof(__half) ||
+                               state_stride_bytes % alignof(__half))) {
+        throw std::invalid_argument("Invalid independent DeltaNet convolution geometry");
+    }
     const size_t x_lds_bytes = static_cast<size_t>(M) * 2048 * sizeof(__half);
     const size_t red_bytes   = static_cast<size_t>(2) * M * 128 * sizeof(float);
     const size_t smem_bytes  = std::max(x_lds_bytes, red_bytes);
     dim3 grid(100);
     dim3 block(512);
     auto launch = [&]<int BITS, int CB>() {
+        auto project = [&]<int Rows, bool Independent>() {
+            deltanet_in_proj_fused_kernel<BITS, CB, Rows, Independent><<<grid, block, smem_bytes, stream>>>(
+                w_qkv.trellis, w_qkv.suh, w_qkv.svh, w_z.trellis, w_z.suh, w_z.svh,
+                d_in_proj_a_w, d_in_proj_b_w, d_conv_w, d_conv_state,
+                d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out, d_first_qkv, state_stride_bytes);
+        };
+        auto dispatch = [&]<int Rows>() {
+            if constexpr (Rows > 1) {
+                if (state_stride_bytes) return project.template operator()<Rows, true>();
+            }
+            project.template operator()<Rows, false>();
+        };
         switch (M) {
-            case 1: deltanet_in_proj_fused_kernel<BITS, CB, 1><<<grid, block, smem_bytes, stream>>>(
-                w_qkv.trellis, w_qkv.suh, w_qkv.svh, w_z.trellis, w_z.suh, w_z.svh,
-                d_in_proj_a_w, d_in_proj_b_w, d_conv_w, d_conv_state,
-                d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out, d_first_qkv); break;
-            case 2: deltanet_in_proj_fused_kernel<BITS, CB, 2><<<grid, block, smem_bytes, stream>>>(
-                w_qkv.trellis, w_qkv.suh, w_qkv.svh, w_z.trellis, w_z.suh, w_z.svh,
-                d_in_proj_a_w, d_in_proj_b_w, d_conv_w, d_conv_state,
-                d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out, d_first_qkv); break;
-            case 3: deltanet_in_proj_fused_kernel<BITS, CB, 3><<<grid, block, smem_bytes, stream>>>(
-                w_qkv.trellis, w_qkv.suh, w_qkv.svh, w_z.trellis, w_z.suh, w_z.svh,
-                d_in_proj_a_w, d_in_proj_b_w, d_conv_w, d_conv_state,
-                d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out, d_first_qkv); break;
-            case 4: deltanet_in_proj_fused_kernel<BITS, CB, 4><<<grid, block, smem_bytes, stream>>>(
-                w_qkv.trellis, w_qkv.suh, w_qkv.svh, w_z.trellis, w_z.suh, w_z.svh,
-                d_in_proj_a_w, d_in_proj_b_w, d_conv_w, d_conv_state,
-                d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out, d_first_qkv); break;
+            case 1: dispatch.template operator()<1>(); break;
+            case 2: dispatch.template operator()<2>(); break;
+            case 3: dispatch.template operator()<3>(); break;
+            case 4: dispatch.template operator()<4>(); break;
             default:
                 throw std::invalid_argument("exl3_deltanet_in_proj_fused_fp16: M must be in [1..4]");
         }

@@ -95,6 +95,7 @@ void deltanet_recurrent_decode_batch(
     float* d_qk_norm_scratch = nullptr,  // optional [M * num_k_heads * 256] FP32 for M > 4 parallel prefill
     float* d_o_scratch = nullptr,        // optional [M * num_v_heads * 128] FP32 for M > 4 parallel prefill
     float* d_ab_scratch = nullptr,       // optional [M * num_v_heads * 2]   FP32 for M > 4 parallel prefill
-    DeltaNetUpdate* d_updates = nullptr); // optional [3, 32] for partial speculative commits
+    DeltaNetUpdate* d_updates = nullptr, // optional [3, 32] for partial speculative commits
+    size_t state_stride_bytes = 0);     // nonzero: independent states, one step per row
 
 }  // namespace qwen4

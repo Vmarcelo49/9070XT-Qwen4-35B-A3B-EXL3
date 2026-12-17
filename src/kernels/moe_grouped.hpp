@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/prefill.hpp"
+
 #include "kernels/exl3_codebook.cuh"
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -92,11 +94,11 @@ struct alignas(16) MoeExpertTile {
     int32_t pad;
 };
 
-// Scratch workspace for Expert-Grouped RDNA 4 (gfx1201) WMMA Prefill MoE (max_M up to 512).
+// Scratch workspace for Expert-Grouped RDNA 4 (gfx1201) WMMA Prefill MoE.
 struct MoePrefillScratch {
-    static constexpr int kMaxPrefillM = 512;
-    static constexpr int kMaxAssign   = kMaxPrefillM * 8;      // 4096
-    static constexpr int kMaxTiles    = 256 + (kMaxAssign / 16); // 512
+    static constexpr int kMaxPrefillM = kPrefillRows;
+    static constexpr int kMaxAssign   = kMaxPrefillM * 8;
+    static constexpr int kMaxTiles    = 256 + (kMaxAssign / 16);
 
     float* router_logits = nullptr;       // [kMaxPrefillM, 256]
     int32_t* topk_ids = nullptr;          // [kMaxPrefillM, 8]
@@ -118,8 +120,8 @@ struct MoePrefillScratch {
     __half* shared_down_out = nullptr;    // [kMaxPrefillM, 2048]
 };
 
-// Grouped WMMA prefill for M in [1..512]. Each expert reuses decoded
-// weights across 16 or 32 routed rows per tile depending on batch size.
+// Grouped WMMA prefill for M in [1..kMaxPrefillM]. Each expert reuses decoded
+// weights across 16, 32 or 64 routed rows per tile depending on batch size.
 void moe_prefill_wmma_exl3(
     const MoeLayerExl3Gpu& layer,
     const __half* d_x,                 // [M, K] FP16

@@ -23,7 +23,7 @@ struct alignas(16) Int8Vec128 {
 static_assert(sizeof(Int8Vec128) == 144, "Int8Vec128 must be 144 bytes (16B aligned)");
 
 struct QsaConfig {
-    static constexpr int kIdxScoreBatch = 32;  // mini-batch width for WMMA QSA indexer scoring
+    static constexpr int kIdxScoreBatch = 96;  // mini-batch width for WMMA QSA indexer scoring
 
     int num_q_heads = 16;
     int num_kv_heads = 2;

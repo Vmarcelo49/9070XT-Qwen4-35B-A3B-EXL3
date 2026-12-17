@@ -470,6 +470,7 @@ void deltanet_proj_ab_general_m_kernel(
 
 // Spill-free single-pass M-token (M in 1..4) FP32 DeltaNet (1024 threads = 32 Wave32s/head):
 // Loads S ONCE (16 floats/thread, 256B coalesced, 0 spills), updates M times in VGPRs, stores ONCE!
+template<bool Independent>
 __global__ __launch_bounds__(1024)
 void deltanet_recurrent_decode_batch_kernel(
     const __half* __restrict__ qkv_conv,  // [M, 8192]
@@ -486,8 +487,18 @@ void deltanet_recurrent_decode_batch_kernel(
     int num_v_heads,
     float rms_eps,
     bool output_gate_sigmoid,
-    DeltaNetUpdate* __restrict__ updates)
+    DeltaNetUpdate* __restrict__ updates,
+    size_t state_stride_bytes)
 {
+    if constexpr (Independent) {
+        const size_t row = blockIdx.y;
+        state += row * (state_stride_bytes / sizeof(float));
+        qkv_conv += row * 8192;
+        z += row * 4096;
+        a += row * num_v_heads;
+        b += row * num_v_heads;
+        out += row * 4096;
+    }
     const int hv = blockIdx.x;
     if (hv >= num_v_heads) return;
     const int hk = (hv * num_k_heads) / num_v_heads;
@@ -872,9 +883,22 @@ void deltanet_recurrent_decode_batch(
     float* d_qk_norm_scratch,
     float* d_o_scratch,
     float* d_ab_scratch,
-    DeltaNetUpdate* d_updates)
+    DeltaNetUpdate* d_updates,
+    size_t state_stride_bytes)
 {
     if (M <= 0) return;
+    if (state_stride_bytes != 0) {
+        if (d_updates || M > 4 || cfg.num_v_heads != 32 || cfg.head_dim != 128 ||
+            state_stride_bytes < 32 * 128 * 128 * sizeof(float) || state_stride_bytes % alignof(float4)) {
+            throw std::invalid_argument("Invalid independent DeltaNet decode geometry");
+        }
+        deltanet_recurrent_decode_batch_kernel<true><<<dim3(cfg.num_v_heads, M), dim3(1024), 0, stream>>>(
+            d_qkv_conv, d_z, d_a, d_b, d_A_log, d_dt_bias, d_norm_w,
+            d_state, d_out, 1, cfg.num_k_heads, cfg.num_v_heads, cfg.rms_eps,
+            cfg.output_gate_sigmoid, nullptr, state_stride_bytes);
+        HIP_CHECK(hipGetLastError());
+        return;
+    }
     if (d_updates && (M > 4 || cfg.num_v_heads != 32)) {
         throw std::invalid_argument("DeltaNet verification log requires M <= 4 and 32 value heads");
     }
@@ -899,9 +923,9 @@ void deltanet_recurrent_decode_batch(
         return;
     }
 
-    deltanet_recurrent_decode_batch_kernel<<<dim3(cfg.num_v_heads), dim3(1024), 0, stream>>>(
+    deltanet_recurrent_decode_batch_kernel<false><<<dim3(cfg.num_v_heads), dim3(1024), 0, stream>>>(
         d_qkv_conv, d_z, d_a, d_b, d_A_log, d_dt_bias, d_norm_w,
-        d_state, d_out, M, cfg.num_k_heads, cfg.num_v_heads, cfg.rms_eps, cfg.output_gate_sigmoid, d_updates);
+        d_state, d_out, M, cfg.num_k_heads, cfg.num_v_heads, cfg.rms_eps, cfg.output_gate_sigmoid, d_updates, 0);
     HIP_CHECK(hipGetLastError());
 }
 

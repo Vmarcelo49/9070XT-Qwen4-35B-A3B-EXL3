@@ -318,6 +318,52 @@ __device__ __forceinline__ void block_argmax_reduce(float& best_v, int32_t& best
     }
 }
 
+// The last radix bin may contain more tied logits than there are slots.
+// Racing atomicAdd calls used to choose an arbitrary subset, so even a
+// fixed RNG seed could produce different tokens. Keep the lowest token IDs
+// in that bin, matching the value/ID ordering used for the final distribution.
+struct TopKGather {
+    uint32_t count;
+    int32_t ties[kSampleStageMaxK];
+
+    __device__ __forceinline__ void begin() {
+        if (threadIdx.x == 0) count = 0;
+        if (threadIdx.x < kSampleStageMaxK) ties[threadIdx.x] = INT32_MAX;
+        samp_lds_barrier();
+    }
+
+    __device__ __forceinline__ void add(
+        uint32_t key, float value, int32_t id, uint32_t threshold, int tie_slots,
+        float* values, int32_t* ids)
+    {
+        if (key < threshold) return;
+        if (key == threshold && tie_slots) {
+            // Each slot retains the smaller ID and passes the larger on.
+            for (int j = 0; j < tie_slots && id != INT32_MAX; ++j) {
+                id = max(id, atomicMin(&ties[j], id));
+            }
+        } else {
+            const unsigned pos = atomicAdd(&count, 1u);
+            values[pos] = value;
+            ids[pos] = id;
+        }
+    }
+
+    __device__ __forceinline__ int finish(
+        uint32_t threshold, int tie_slots, float* values, int32_t* ids)
+    {
+        samp_lds_barrier();
+        const int tid = threadIdx.x;
+        if (tid < tie_slots) {
+            const uint32_t mask = (threshold & 0x80000000u) ? 0x80000000u : 0xffffffffu;
+            values[count + tid] = __uint_as_float(threshold ^ mask);
+            ids[count + tid] = ties[tid];
+        }
+        samp_lds_barrier();
+        return count + tie_slots;
+    }
+};
+
 template <int MAX_C>
 __device__ __forceinline__ int block_radix_topk_regs(
     const float rv[MAX_C],
@@ -335,8 +381,7 @@ __device__ __forceinline__ int block_radix_topk_regs(
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_pmask;
     __shared__ int s_rem_k;
-    __shared__ uint32_t s_out_cnt;
-    __shared__ uint32_t s_eq_cnt;
+    __shared__ TopKGather gather;
 
     if (tid == 0) {
         s_prefix = 0u;
@@ -377,40 +422,15 @@ __device__ __forceinline__ int block_radix_topk_regs(
     }
 
     const uint32_t thresh = s_prefix;
-    if (tid == 0) {
-        s_out_cnt = 0u;
-        s_eq_cnt  = 0u;
-    }
-    samp_lds_barrier();
-
+    const int tie_slots = s_hist[thresh & 0xffu] > static_cast<unsigned>(s_rem_k) ? s_rem_k : 0;
+    gather.begin();
     #pragma unroll
     for (int c = 0; c < MAX_C; ++c) {
-        if (c < cnt && ri[c] >= 0 && rk[c] > thresh) {
-            uint32_t pos = atomicAdd(&s_out_cnt, 1u);
-            if (pos < static_cast<uint32_t>(k_sel)) {
-                out_vals[pos] = rv[c];
-                out_ids[pos]  = ri[c];
-            }
+        if (c < cnt && ri[c] >= 0) {
+            gather.add(rk[c], rv[c], ri[c], thresh, tie_slots, out_vals, out_ids);
         }
     }
-    samp_lds_barrier();
-
-    const uint32_t gt_cnt = min(s_out_cnt, static_cast<uint32_t>(k_sel));
-    if (gt_cnt < static_cast<uint32_t>(k_sel)) {
-        const uint32_t need = static_cast<uint32_t>(k_sel) - gt_cnt;
-        #pragma unroll
-        for (int c = 0; c < MAX_C; ++c) {
-            if (c < cnt && ri[c] >= 0 && rk[c] == thresh) {
-                uint32_t slot = atomicAdd(&s_eq_cnt, 1u);
-                if (slot < need) {
-                    out_vals[gt_cnt + slot] = rv[c];
-                    out_ids[gt_cnt + slot]  = ri[c];
-                }
-            }
-        }
-    }
-    samp_lds_barrier();
-    return min(k_sel, static_cast<int>(gt_cnt + s_eq_cnt));
+    return gather.finish(thresh, tie_slots, out_vals, out_ids);
 }
 
 __device__ __forceinline__ int block_finalize_cand_dist(
@@ -549,8 +569,7 @@ __device__ __forceinline__ int block_build_cand_dist(
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_pmask;
     __shared__ int s_rem_k;
-    __shared__ uint32_t s_out_cnt;
-    __shared__ uint32_t s_eq_cnt;
+    __shared__ TopKGather gather;
     __shared__ float s_cand_val[kMaxK];
 
     if (tid == 0) {
@@ -592,51 +611,20 @@ __device__ __forceinline__ int block_build_cand_dist(
     }
 
     const uint32_t thresh = s_prefix;
-    if (tid == 0) {
-        s_out_cnt = 0u;
-        s_eq_cnt  = 0u;
-    }
-    samp_lds_barrier();
-
+    const int tie_slots = s_hist[thresh & 0xffu] > static_cast<unsigned>(s_rem_k) ? s_rem_k : 0;
+    gather.begin();
     for (int i = tid; i < vocab_size; i += kThreads) {
         float v = eval_logit(logits, i, seen_mask, ec,
                              use_pen, meta.presence_penalty, meta.repetition_penalty,
                              meta.suppress_token);
-        const uint32_t key = float_to_ordered_u32(v);
-        if (key > thresh) {
-            uint32_t pos = atomicAdd(&s_out_cnt, 1u);
-            if (pos < static_cast<uint32_t>(k_sel)) {
-                s_cand_val[pos] = v;
-                s_cand_id[pos]  = i;
-            }
-        }
+        gather.add(float_to_ordered_u32(v), v, i, thresh, tie_slots, s_cand_val, s_cand_id);
     }
-    samp_lds_barrier();
-
-    const uint32_t gt_cnt = min(s_out_cnt, static_cast<uint32_t>(k_sel));
-    if (gt_cnt < static_cast<uint32_t>(k_sel)) {
-        const uint32_t need = static_cast<uint32_t>(k_sel) - gt_cnt;
-        for (int i = tid; i < vocab_size; i += kThreads) {
-            float v = eval_logit(logits, i, seen_mask, ec,
-                                 use_pen, meta.presence_penalty, meta.repetition_penalty,
-                                 meta.suppress_token);
-            const uint32_t key = float_to_ordered_u32(v);
-            if (key == thresh) {
-                uint32_t slot = atomicAdd(&s_eq_cnt, 1u);
-                if (slot < need) {
-                    s_cand_val[gt_cnt + slot] = v;
-                    s_cand_id[gt_cnt + slot]  = i;
-                }
-            }
-        }
-    }
-    samp_lds_barrier();
-
-    const int n = min(k_sel, static_cast<int>(gt_cnt + s_eq_cnt));
+    const int n = gather.finish(thresh, tie_slots, s_cand_val, s_cand_id);
     return block_finalize_cand_dist(meta, n, s_cand_val, s_cand_id, s_cand_prob);
 }
 
 // Stage 1: 128 blocks/row x 256 threads, single coalesced global pass into registers -> top-K per block.
+template<bool Shortlisted>
 __global__ __launch_bounds__(256)
 void topk_stage1_devmeta_kernel(
     const __half* __restrict__ logits_batch,
@@ -645,7 +633,9 @@ void topk_stage1_devmeta_kernel(
     const SamplingStepMeta* __restrict__ d_meta,
     int cand_offset_mode,
     float* __restrict__ stage_vals,
-    int32_t* __restrict__ stage_ids)
+    int32_t* __restrict__ stage_ids,
+    const int32_t* __restrict__ selected_blocks,
+    int num_blocks)
 {
     constexpr int kS1Threads = 256;
     const int b = blockIdx.x;
@@ -661,16 +651,26 @@ void topk_stage1_devmeta_kernel(
     const bool use_pen = (seen_mask != nullptr || extra_cnt > 0) &&
                          (meta.presence_penalty != 0.0f || meta.repetition_penalty != 1.0f);
 
-    const int chunk = (vocab_size + kSampleStageBlocks - 1) / kSampleStageBlocks;
+    // A 128-block shortlist has only 16K live logits. Partition the selected
+    // blocks over the same 128 workgroups, preserving token IDs for penalties,
+    // tie-breaking and verification. The target always uses the full vocabulary.
+    static_assert(kSampleStageBlocks == 128);
+    constexpr int items = Shortlisted ? 1 : 8;
+    const int chunk = Shortlisted ? num_blocks : (vocab_size + kSampleStageBlocks - 1) / kSampleStageBlocks;
     const int start = b * chunk;
-    const int end   = min(vocab_size, start + chunk);
+    const int end = Shortlisted ? start + chunk : min(vocab_size, start + chunk);
+    auto token_id = [&](int i) {
+        if constexpr (Shortlisted) return selected_blocks[i >> 7] * 128 + (i & 127);
+        return i;
+    };
     const int block_len = max(0, end - start);
     const size_t row_base = static_cast<size_t>(m) * kSampleStageBlocks * kSampleStageMaxK;
 
     if (meta.temperature <= 0.0f) {
         float best_v = -FLT_MAX;
         int32_t best_i = INT32_MAX;
-        for (int idx = start + tid; idx < end; idx += kS1Threads) {
+        for (int i = start + tid; i < end; i += kS1Threads) {
+            const int idx = token_id(i);
             float v = eval_logit(logits, idx, seen_mask, ec,
                                  use_pen, meta.presence_penalty, meta.repetition_penalty,
                                  meta.suppress_token);
@@ -692,14 +692,15 @@ void topk_stage1_devmeta_kernel(
     if (k_sel > vocab_size) k_sel = vocab_size;
     if (k_sel <= 0) k_sel = 1;
 
-    float rv[8];
-    int32_t ri[8];
-    uint32_t rk[8];
+    float rv[items];
+    int32_t ri[items];
+    uint32_t rk[items];
     int cnt = 0;
     #pragma unroll
-    for (int c = 0; c < 8; ++c) {
-        const int idx = start + tid + c * kS1Threads;
-        if (idx < end) {
+    for (int c = 0; c < items; ++c) {
+        const int i = start + tid + c * kS1Threads;
+        if (i < end) {
+            const int idx = token_id(i);
             float v = eval_logit(logits, idx, seen_mask, ec,
                                  use_pen, meta.presence_penalty, meta.repetition_penalty,
                                  meta.suppress_token);
@@ -719,7 +720,7 @@ void topk_stage1_devmeta_kernel(
 
     if (block_len <= k_sel) {
         #pragma unroll
-        for (int c = 0; c < 8; ++c) {
+        for (int c = 0; c < items; ++c) {
             if (c < cnt) {
                 int pos = tid + c * kS1Threads;
                 out_v[pos] = rv[c];
@@ -733,7 +734,7 @@ void topk_stage1_devmeta_kernel(
         return;
     }
 
-    (void)block_radix_topk_regs<8>(rv, ri, rk, cnt, k_sel, out_v, out_i);
+    (void)block_radix_topk_regs<items>(rv, ri, rk, cnt, k_sel, out_v, out_i);
 }
 
 // Stage 2: 1 block per row (512 threads) merging Stage 1 outputs in L2 -> normalized candidate dist.
@@ -845,9 +846,7 @@ __device__ __forceinline__ void finish_export_draft_dist(
     if (tid == 0) {
         int chosen = 0;
         if (meta.temperature > 0.0f && valid_n > 1) {
-            // Distinct RNG stream for MTP draft selection (does not alias target RNG salts)
-            const uint64_t draft_salt = meta.rng_salt ^ 0x517cc1b727220a95ULL;
-            const float u = rng_uniform01(meta.seed, draft_salt + static_cast<uint64_t>(max(0, cand_offset)));
+            const float u = rng_uniform01(meta.seed, draft_rng_salt(meta.rng_salt, max(0, cand_offset)));
             chosen = sample_from_probs(s_cand_prob, valid_n, u);
         }
         const int32_t tok = s_cand_id[chosen];
@@ -1189,8 +1188,8 @@ void sample_logits_devmeta_fp16(
 {
     if (d_stage_vals != nullptr && d_stage_ids != nullptr &&
         vocab_size > 0 && vocab_size <= kSampleStageBlocks * 256 * 8) {
-        topk_stage1_devmeta_kernel<<<dim3(kSampleStageBlocks, 1), dim3(256), 0, stream>>>(
-            d_logits, d_seen_mask, vocab_size, d_meta, -1, d_stage_vals, d_stage_ids);
+        topk_stage1_devmeta_kernel<false><<<dim3(kSampleStageBlocks, 1), dim3(256), 0, stream>>>(
+            d_logits, d_seen_mask, vocab_size, d_meta, -1, d_stage_vals, d_stage_ids, nullptr, 0);
         sample_logits_devmeta_stage2_kernel<<<dim3(1), dim3(512), 0, stream>>>(
             vocab_size, d_meta, d_stage_vals, d_stage_ids, d_out_token);
     } else {
@@ -1210,13 +1209,21 @@ void sample_and_export_draft_dist_fp16(
     int32_t* d_out_token,
     hipStream_t stream,
     float* d_stage_vals,
-    int32_t* d_stage_ids)
+    int32_t* d_stage_ids,
+    const int32_t* d_selected_blocks,
+    int num_blocks)
 {
     if (d_stage_vals != nullptr && d_stage_ids != nullptr &&
         vocab_size > 0 && vocab_size <= kSampleStageBlocks * 256 * 8) {
         const int mode = (cand_offset >= 0) ? cand_offset : -1;
-        topk_stage1_devmeta_kernel<<<dim3(kSampleStageBlocks, 1), dim3(256), 0, stream>>>(
-            d_logits, d_seen_mask, vocab_size, d_meta, mode, d_stage_vals, d_stage_ids);
+        if (d_selected_blocks && num_blocks > 0 && num_blocks <= 256 && num_blocks <= vocab_size / 128) {
+            topk_stage1_devmeta_kernel<true><<<dim3(kSampleStageBlocks), dim3(256), 0, stream>>>(
+                d_logits, d_seen_mask, vocab_size, d_meta, mode, d_stage_vals, d_stage_ids,
+                d_selected_blocks, num_blocks);
+        } else {
+            topk_stage1_devmeta_kernel<false><<<dim3(kSampleStageBlocks), dim3(256), 0, stream>>>(
+                d_logits, d_seen_mask, vocab_size, d_meta, mode, d_stage_vals, d_stage_ids, nullptr, 0);
+        }
         sample_and_export_draft_dist_stage2_kernel<<<dim3(1), dim3(512), 0, stream>>>(
             vocab_size, d_meta, cand_offset, d_stage_vals, d_stage_ids, d_out_draft, d_out_token);
     } else {
@@ -1241,8 +1248,8 @@ void spec_verify_batch_fp16(
     if (K <= 0 || K > 3) return;
     if (d_stage_vals != nullptr && d_stage_ids != nullptr &&
         vocab_size > 0 && vocab_size <= kSampleStageBlocks * 256 * 8) {
-        topk_stage1_devmeta_kernel<<<dim3(kSampleStageBlocks, K + 1), dim3(256), 0, stream>>>(
-            d_logits_batch, d_seen_mask, vocab_size, d_meta, -2, d_stage_vals, d_stage_ids);
+        topk_stage1_devmeta_kernel<false><<<dim3(kSampleStageBlocks, K + 1), dim3(256), 0, stream>>>(
+            d_logits_batch, d_seen_mask, vocab_size, d_meta, -2, d_stage_vals, d_stage_ids, nullptr, 0);
         spec_verify_batch_stage2_kernel<<<dim3(K + 1), dim3(512), 0, stream>>>(
             K, vocab_size, d_meta, d_stage_vals, d_stage_ids, d_drafts, d_out_result);
     } else {

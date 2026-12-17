@@ -421,12 +421,12 @@ bool test_qsa_int4_attention() {
     return ok;
 }
 
-// Repeating a small set of inputs forces long runs per expert, so both
-// halves of 32-row tiles and the last partial tile contribute to the result.
+// Repeating a small set of inputs forces long runs per expert, so all
+// four fragments of 64-row tiles and the last partial tile contribute to the result.
 bool test_moe_prefill_tiles(const MoeLayerExl3Gpu& layer) {
-    // 65 and 256 both use split-K in the shared expert, isolating the
-    // tile-height change in the routed projections.
-    constexpr int M = 256, K = 2048, I = 512, A = M * 8;
+    // Exercise both ends of the routed tile dispatch, including the
+    // last assignment in a full prefill chunk.
+    constexpr int M = MoePrefillScratch::kMaxPrefillM, K = 2048, I = 512, A = M * 8;
     std::vector<void*> buffers;
     auto alloc = [&]<typename T>(T*& ptr, size_t n) {
         HIP_CHECK(hipMalloc(&ptr, n * sizeof(T)));
@@ -458,25 +458,29 @@ bool test_moe_prefill_tiles(const MoeLayerExl3Gpu& layer) {
     constexpr int period = 5;
     std::mt19937 rng(405);
     std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
-    std::vector<uint16_t> input(M * K), small(65 * K), large(M * K);
+    std::vector<uint16_t> input(M * K), small(M * K), large(M * K);
     for (int i = 0; i < M * K; ++i) {
         input[i] = i < period * K ? f32_to_fp16_bits(dist(rng)) : input[i - period * K];
     }
     HIP_CHECK(hipMemcpy(x, input.data(), input.size() * 2, hipMemcpyHostToDevice));
-    moe_prefill_wmma_exl3(layer, x, y, sc, 65);
-    HIP_CHECK(hipMemcpy(small.data(), y, small.size() * 2, hipMemcpyDeviceToHost));
-    HIP_CHECK(hipMemset(y, 0xff, large.size() * 2));
-    moe_prefill_wmma_exl3(layer, x, y, sc, M);
-    HIP_CHECK(hipMemcpy(large.data(), y, large.size() * 2, hipMemcpyDeviceToHost));
-    for (auto ptr : buffers) HIP_CHECK(hipFree(ptr));
-    bool ok = true;
-    for (size_t i = 0; i < large.size(); ++i) {
-        if (large[i] != small[i % small.size()] || !std::isfinite(fp16_bits_to_f32(large[i]))) {
-            ok = false;
-            break;
+    // Compare like-for-like reduction orders in the shared expert: 65/256
+    // use split-K, while 512 and a full chunk use the wide projection.
+    auto check = [&](int reference_rows, int rows) {
+        moe_prefill_wmma_exl3(layer, x, y, sc, reference_rows);
+        HIP_CHECK(hipMemcpy(small.data(), y, reference_rows * K * 2, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemset(y, 0xff, large.size() * 2));
+        moe_prefill_wmma_exl3(layer, x, y, sc, rows);
+        HIP_CHECK(hipMemcpy(large.data(), y, rows * K * 2, hipMemcpyDeviceToHost));
+        for (int i = 0; i < rows * K; ++i) {
+            const int ref = (i < reference_rows * K) ? i : i % (period * K);
+            if (large[i] != small[ref] || !std::isfinite(fp16_bits_to_f32(large[i]))) return false;
         }
-    }
-    std::printf("[MOE_PREFILL]   16 vs 32 row tiles, FP16 bit parity %s\n", ok ? "PASS" : "FAIL");
+        return true;
+    };
+    bool ok = check(65, 256) && check(895, 896) && check(512, M);
+    for (auto ptr : buffers) HIP_CHECK(hipFree(ptr));
+    std::printf("[MOE_PREFILL]   16/32/64 row tiles through M=%d, FP16 bit parity %s\n",
+                M, ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -874,6 +878,35 @@ bool test_deltanet_proj_ab_and_batch() {
     HIP_CHECK(hipFree(live)); HIP_CHECK(hipFree(backup)); HIP_CHECK(hipFree(d_logs));
     std::printf("[SPEC_COMMIT]   FP32 recurrence, conv, PLE and QSA tail bit parity %s\n", commit_ok ? "PASS" : "FAIL");
 
+    // Run four independent requests for two steps, then compare the outputs
+    // and every bit of each strided state with individual M=1 launches.
+    constexpr size_t stride = state_bytes + 256;
+    float* d_rows;
+    HIP_CHECK(hipMalloc(&d_rows, M * stride));
+    HIP_CHECK(hipMemset(d_rows, 0, M * stride));
+    for (int step = 0; step < 2; ++step) {
+        deltanet_recurrent_decode_batch(d_qkv, d_z, d_a, d_b, d_Al, d_dt, d_nw,
+                                       d_rows, d_out, M, cfg, nullptr, nullptr, nullptr, nullptr, nullptr, stride);
+    }
+    HIP_CHECK(hipMemcpy(gpu_out.data(), d_out, M * 4096 * 2, hipMemcpyDeviceToHost));
+    std::vector<float> row_state(gpu_state.size());
+    std::vector<uint16_t> row_out(4096);
+    bool rows_ok = true;
+    for (int m = 0; m < M; ++m) {
+        HIP_CHECK(hipMemset(d_st, 0, state_bytes));
+        for (int step = 0; step < 2; ++step) {
+            deltanet_recurrent_decode_batch(d_qkv + m * 8192, d_z + m * 4096, d_a + m * 32,
+                                           d_b + m * 32, d_Al, d_dt, d_nw, d_st, d_out, 1, cfg);
+        }
+        HIP_CHECK(hipMemcpy(row_state.data(), d_st, state_bytes, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(row_out.data(), d_out, 4096 * 2, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(gpu_state.data(), d_rows + m * (stride / sizeof(float)), state_bytes, hipMemcpyDeviceToHost));
+        rows_ok &= !std::memcmp(gpu_state.data(), row_state.data(), state_bytes) &&
+                   std::equal(row_out.begin(), row_out.end(), gpu_out.begin() + m * 4096);
+    }
+    HIP_CHECK(hipFree(d_rows));
+    std::printf("[DN_INDEPENDENT] strided state and output bit parity %s\n", rows_ok ? "PASS" : "FAIL");
+
     HIP_CHECK(hipFree(d_qkv)); HIP_CHECK(hipFree(d_z)); HIP_CHECK(hipFree(d_a));
     HIP_CHECK(hipFree(d_b)); HIP_CHECK(hipFree(d_nw)); HIP_CHECK(hipFree(d_out));
     HIP_CHECK(hipFree(d_Al)); HIP_CHECK(hipFree(d_dt)); HIP_CHECK(hipFree(d_st));
@@ -881,7 +914,38 @@ bool test_deltanet_proj_ab_and_batch() {
     bool ok_batch = (err_out < 1e-3) && (err_st < 1e-5);
     std::printf("[DN_BATCH_M4]   out_err=%.3e state_err=%.3e (per-tok a/b) %s\n",
                 err_out, err_st, ok_batch ? "PASS" : "FAIL");
-    return ok_ab && ok_batch && commit_ok;
+    return ok_ab && ok_batch && commit_ok && rows_ok;
+}
+
+bool test_hc_norm_repeatability() {
+    // The first wave can finish the injection projection before other waves
+    // use the RMS scale. A zero projection makes that race easy to detect.
+    constexpr int M = 512, D = 2048, elements = M * 4 * D;
+    const uint16_t one = f32_to_fp16_bits(1.0f);
+    std::vector<uint16_t> host(elements, one);
+    __half *streams, *norm, *projection, *sub, *out;
+    float* inject;
+    HIP_CHECK(hipMalloc(&streams, elements * 2));
+    HIP_CHECK(hipMalloc(&norm, 4 * D * 2));
+    HIP_CHECK(hipMalloc(&projection, 4 * 4 * D * 2));
+    HIP_CHECK(hipMalloc(&sub, M * D * 2));
+    HIP_CHECK(hipMalloc(&out, elements * 2));
+    HIP_CHECK(hipMalloc(&inject, M * 4 * sizeof(float)));
+    HIP_CHECK(hipMemcpy(streams, host.data(), elements * 2, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemset(norm, 0, 4 * D * 2));
+    HIP_CHECK(hipMemset(projection, 0, 4 * 4 * D * 2));
+    HIP_CHECK(hipMemset(sub, 0, M * D * 2));
+    bool ok = true;
+    for (int pass = 0; pass < 32 && ok; ++pass) {
+        if (pass % 2) hc_inject_add_norm_proj_fp16(streams, sub, norm, projection, out, inject, M, D);
+        else hc_norm_and_inject_proj_fp16(streams, norm, projection, out, inject, M, D);
+        HIP_CHECK(hipMemcpy(host.data(), out, elements * 2, hipMemcpyDeviceToHost));
+        ok = std::all_of(host.begin(), host.end(), [=](uint16_t v) { return v == one; });
+    }
+    HIP_CHECK(hipFree(streams)); HIP_CHECK(hipFree(norm)); HIP_CHECK(hipFree(projection));
+    HIP_CHECK(hipFree(sub)); HIP_CHECK(hipFree(out)); HIP_CHECK(hipFree(inject));
+    std::printf("[HC_RMS] normalized rows stable across waves %s\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 bool test_hyper_conn_dynamic_mix() {
@@ -1372,7 +1436,7 @@ bool test_hc_int8_parity() {
         HIP_CHECK(hipMemcpy(d_w, h_w.data(), h_w.size() * 2, hipMemcpyHostToDevice));
         quantize_fp16_to_u8_per_row(d_w, d_q, d_sc, N, K);
 
-        for (int M : {1, 4, 47, 64, 257, 512}) {
+        for (int M : {1, 4, 47, 64, 257, 512, kPrefillRows}) {
             std::vector<uint16_t> h_x(static_cast<size_t>(M) * K);
             for (auto& v : h_x) v = f32_to_fp16_bits(dist(rng));
             __half *d_x = nullptr, *d_y_fp16 = nullptr, *d_y_u8 = nullptr;
@@ -1566,6 +1630,7 @@ int main() {
     ok &= test_fused_moe();
     ok &= test_deltanet_proj_ab_and_batch();
     ok &= test_hyper_conn_dynamic_mix();
+    ok &= test_hc_norm_repeatability();
     ok &= test_ple_gate_conv_fuse();
     ok &= test_qwen4_exact_ops();
     ok &= test_hc_int8_parity();

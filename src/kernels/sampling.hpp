@@ -6,6 +6,12 @@
 
 namespace qwen4 {
 
+// Reserve a disjoint group of four RNG counters for each verification
+// round. A rejection can advance the base step by just one token.
+__host__ __device__ constexpr uint64_t draft_rng_salt(uint64_t step, unsigned offset) {
+    return 0x517cc1b727220a94ULL + step * 4 + offset;
+}
+
 struct SamplingParams {
     float temperature = 0.0f;         // <= 0.0 => deterministic greedy argmax
     float top_p = 1.0f;               // nucleus probability threshold (0 < top_p <= 1)
@@ -132,6 +138,8 @@ void sample_logits_devmeta_fp16(
 // Sample 1 draft token from d_logits [vocab_size] and export its exact sparse top-K distribution
 // into d_out_draft (device or pinned) for lossless stochastic speculative verification.
 // Also honors d_meta->cand_tokens[0..cand_offset] for transient penalty tracking.
+// Optional device block IDs identify the 128-token groups projected by
+// MtpShortlist. The caller still masks every other logit with -infinity.
 void sample_and_export_draft_dist_fp16(
     const __half* d_logits,
     const uint8_t* d_seen_mask,
@@ -142,7 +150,9 @@ void sample_and_export_draft_dist_fp16(
     int32_t* d_out_token,
     hipStream_t stream = nullptr,
     float* d_stage_vals = nullptr,
-    int32_t* d_stage_ids = nullptr);
+    int32_t* d_stage_ids = nullptr,
+    const int32_t* d_selected_blocks = nullptr,
+    int num_blocks = 0);
 
 // Lossless GPU speculative verification across M = K + 1 parallel target rows d_logits_batch [K+1, vocab_size].
 // Works identically for deterministic greedy (temp <= 0) and stochastic/penalized sampling.

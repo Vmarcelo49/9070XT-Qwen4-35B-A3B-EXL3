@@ -3,6 +3,7 @@
 #include "kernels/qsa_attention.hpp"
 #include "kernels/sampling.hpp"
 #include "core/hip_utils.hpp"
+#include "core/prefill.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -72,8 +73,8 @@ __device__ __forceinline__ float silu_f32(float x) {
 }
 
 constexpr int kHcCounterBanks = 64;
-__device__ float g_hc_inj_part[kHcCounterBanks][512][4][4];
-__device__ uint32_t g_hc_inj_done[kHcCounterBanks][512];
+__device__ float g_hc_inj_part[kHcCounterBanks][kPrefillRows][4][4];
+__device__ uint32_t g_hc_inj_done[kHcCounterBanks][kPrefillRows];
 
 __device__ __forceinline__ int hc_ptr_bank(const void* p) {
     uintptr_t u = reinterpret_cast<uintptr_t>(p);
@@ -1074,7 +1075,7 @@ void hc_block_inject_proj_general_kernel(
     }
 }
 
-// Fused [Optional Prior Inject Add] + Grouped Centered RMSNorm (4 x 2048) + Block Inject Weight Projection (M in 1..512)
+// Fused [Optional Prior Inject Add] + Grouped Centered RMSNorm (4 x 2048) + Block Inject Weight Projection (M in 1..kPrefillRows)
 template <bool FUSE_INJECT>
 __global__ __launch_bounds__(256)
 void hc_norm_and_inject_proj_2k_kernel(
@@ -1089,7 +1090,7 @@ void hc_norm_and_inject_proj_2k_kernel(
     constexpr int D = 2048;
     constexpr int HC_DIM = 8192;
     const int g = blockIdx.x;    // 0..3
-    const int m = blockIdx.y;    // 0..M-1 (M <= 512)
+    const int m = blockIdx.y;    // 0..M-1 (M <= kPrefillRows)
     const int tid = threadIdx.x; // 0..255
     const int lane = tid & 31;
     const int warp = tid >> 5;   // 0..7
@@ -1134,6 +1135,9 @@ void hc_norm_and_inject_proj_2k_kernel(
     }
     sum_sq = warp_reduce_sum(sum_sq);
     __shared__ float s_warp[4][8];
+    // Projection partials reuse s_warp immediately. A fast first wave can
+    // overwrite s_warp[0][0] before another wave has loaded the RMS scale.
+    __shared__ float s_inv_rms;
     if (lane == 0) s_warp[0][warp] = sum_sq;
     hc_lds_barrier();
 
@@ -1142,10 +1146,10 @@ void hc_norm_and_inject_proj_2k_kernel(
         total += hc_lane_xor1_f32(total);
         total += hc_lane_xor2_f32(total);
         total += hc_lane_xor4_f32(total);
-        if (lane == 0) s_warp[0][0] = rsqrtf(total * (1.0f / static_cast<float>(D)) + eps);
+        if (lane == 0) s_inv_rms = rsqrtf(total * (1.0f / static_cast<float>(D)) + eps);
     }
     hc_lds_barrier();
-    const float inv_rms = s_warp[0][0];
+    const float inv_rms = s_inv_rms;
 
     uint4 out_v;
     __half2* out2 = reinterpret_cast<__half2*>(&out_v);
@@ -2731,7 +2735,7 @@ void hc_norm_and_inject_proj_fp16(
     hipStream_t stream)
 {
     if (M <= 0 || D <= 0) return;
-    if (D == 2048 && M <= 512) {
+    if (D == 2048 && M <= kPrefillRows) {
         hc_norm_and_inject_proj_2k_kernel<false><<<dim3(4, M), dim3(256), 0, stream>>>(
             const_cast<__half*>(d_streams), nullptr, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps);
         HIP_CHECK(hipGetLastError());
@@ -2754,7 +2758,7 @@ void hc_inject_add_norm_proj_fp16(
     hipStream_t stream)
 {
     if (M <= 0 || D <= 0) return;
-    if (D == 2048 && M <= 512) {
+    if (D == 2048 && M <= kPrefillRows) {
         hc_norm_and_inject_proj_2k_kernel<true><<<dim3(4, M), dim3(256), 0, stream>>>(
             d_streams, d_sub_out, d_hc_norm_w, d_block_inject_w, d_hc_normed, d_inject_w, eps);
         HIP_CHECK(hipGetLastError());

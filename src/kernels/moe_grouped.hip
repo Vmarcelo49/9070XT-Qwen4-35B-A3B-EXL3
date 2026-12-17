@@ -1177,63 +1177,69 @@ void moe_routed_gate_up_dedup_kernel(
         acc1_lo[t] = 0.0f; acc1_hi[t] = 0.0f;
     }
 
-    TrellisRaw<GU_BPW> raw0_cur = load_trellis_raw<GU_BPW>(ptr0, lane_id);
-    TrellisRaw<GU_BPW> raw1_cur = load_trellis_raw<GU_BPW>(ptr1, lane_id);
-    ptr0 += k_stride_u32;
-    ptr1 += k_stride_u32;
-
-    constexpr int kRoutedGuUnroll = (GU_BPW == kExl3Bpw2_5) ? 4 : 2;
-    #pragma unroll kRoutedGuUnroll
-    for (int kb = 0; kb < tiles_k_half - 1; ++kb) {
-        TrellisRaw<GU_BPW> raw0_nxt = load_trellis_raw<GU_BPW>(ptr0, lane_id);
-        TrellisRaw<GU_BPW> raw1_nxt = load_trellis_raw<GU_BPW>(ptr1, lane_id);
+    // Most experts occur just once in a verification batch. Hoist the
+    // token-count check out of the inner weight decode in that case.
+    auto project = [&]<int Rows>() {
+        TrellisRaw<GU_BPW> raw0_cur = load_trellis_raw<GU_BPW>(ptr0, lane_id);
+        TrellisRaw<GU_BPW> raw1_cur = load_trellis_raw<GU_BPW>(ptr1, lane_id);
         ptr0 += k_stride_u32;
         ptr1 += k_stride_u32;
 
-        __half2 f00, f01, f10, f11, g00, g01, g10, g11;
-        decode_trellis_raw<GU_BPW, CB>(raw0_cur, lane_id, f00, f01, f10, f11);
-        decode_trellis_raw<GU_BPW, CB>(raw1_cur, lane_id, g00, g01, g10, g11);
-        raw0_cur = raw0_nxt;
-        raw1_cur = raw1_nxt;
+        constexpr int kRoutedGuUnroll = (GU_BPW == kExl3Bpw2_5) ? 4 : 2;
+        #pragma unroll kRoutedGuUnroll
+        for (int kb = 0; kb < tiles_k_half - 1; ++kb) {
+            TrellisRaw<GU_BPW> raw0_nxt = load_trellis_raw<GU_BPW>(ptr0, lane_id);
+            TrellisRaw<GU_BPW> raw1_nxt = load_trellis_raw<GU_BPW>(ptr1, lane_id);
+            ptr0 += k_stride_u32;
+            ptr1 += k_stride_u32;
 
-        const int k_off = sx_half_off + (kb << 4);
-        #pragma unroll
-        for (int t = 0; t < M_BATCH; ++t) {
-            if (t < cnt) {
-                const __half2 x0 = *reinterpret_cast<const __half2*>(s_x[t] + k_off);
-                const __half2 x1 = *reinterpret_cast<const __half2*>(s_x[t] + k_off + 8);
-                acc0_lo[t] = fdot2_h2(x0, f00, acc0_lo[t]);
-                acc0_lo[t] = fdot2_h2(x1, f01, acc0_lo[t]);
-                acc0_hi[t] = fdot2_h2(x0, f10, acc0_hi[t]);
-                acc0_hi[t] = fdot2_h2(x1, f11, acc0_hi[t]);
-                acc1_lo[t] = fdot2_h2(x0, g00, acc1_lo[t]);
-                acc1_lo[t] = fdot2_h2(x1, g01, acc1_lo[t]);
-                acc1_hi[t] = fdot2_h2(x0, g10, acc1_hi[t]);
-                acc1_hi[t] = fdot2_h2(x1, g11, acc1_hi[t]);
+            __half2 f00, f01, f10, f11, g00, g01, g10, g11;
+            decode_trellis_raw<GU_BPW, CB>(raw0_cur, lane_id, f00, f01, f10, f11);
+            decode_trellis_raw<GU_BPW, CB>(raw1_cur, lane_id, g00, g01, g10, g11);
+            raw0_cur = raw0_nxt;
+            raw1_cur = raw1_nxt;
+
+            const int k_off = sx_half_off + (kb << 4);
+            #pragma unroll
+            for (int t = 0; t < Rows; ++t) {
+                if (Rows == 1 || t < cnt) {
+                    const __half2 x0 = *reinterpret_cast<const __half2*>(s_x[t] + k_off);
+                    const __half2 x1 = *reinterpret_cast<const __half2*>(s_x[t] + k_off + 8);
+                    acc0_lo[t] = fdot2_h2(x0, f00, acc0_lo[t]);
+                    acc0_lo[t] = fdot2_h2(x1, f01, acc0_lo[t]);
+                    acc0_hi[t] = fdot2_h2(x0, f10, acc0_hi[t]);
+                    acc0_hi[t] = fdot2_h2(x1, f11, acc0_hi[t]);
+                    acc1_lo[t] = fdot2_h2(x0, g00, acc1_lo[t]);
+                    acc1_lo[t] = fdot2_h2(x1, g01, acc1_lo[t]);
+                    acc1_hi[t] = fdot2_h2(x0, g10, acc1_hi[t]);
+                    acc1_hi[t] = fdot2_h2(x1, g11, acc1_hi[t]);
+                }
             }
         }
-    }
-    {
-        __half2 f00, f01, f10, f11, g00, g01, g10, g11;
-        decode_trellis_raw<GU_BPW, CB>(raw0_cur, lane_id, f00, f01, f10, f11);
-        decode_trellis_raw<GU_BPW, CB>(raw1_cur, lane_id, g00, g01, g10, g11);
-        const int k_off = sx_half_off + ((tiles_k_half - 1) << 4);
-        #pragma unroll
-        for (int t = 0; t < M_BATCH; ++t) {
-            if (t < cnt) {
-                const __half2 x0 = *reinterpret_cast<const __half2*>(s_x[t] + k_off);
-                const __half2 x1 = *reinterpret_cast<const __half2*>(s_x[t] + k_off + 8);
-                acc0_lo[t] = fdot2_h2(x0, f00, acc0_lo[t]);
-                acc0_lo[t] = fdot2_h2(x1, f01, acc0_lo[t]);
-                acc0_hi[t] = fdot2_h2(x0, f10, acc0_hi[t]);
-                acc0_hi[t] = fdot2_h2(x1, f11, acc0_hi[t]);
-                acc1_lo[t] = fdot2_h2(x0, g00, acc1_lo[t]);
-                acc1_lo[t] = fdot2_h2(x1, g01, acc1_lo[t]);
-                acc1_hi[t] = fdot2_h2(x0, g10, acc1_hi[t]);
-                acc1_hi[t] = fdot2_h2(x1, g11, acc1_hi[t]);
+        {
+            __half2 f00, f01, f10, f11, g00, g01, g10, g11;
+            decode_trellis_raw<GU_BPW, CB>(raw0_cur, lane_id, f00, f01, f10, f11);
+            decode_trellis_raw<GU_BPW, CB>(raw1_cur, lane_id, g00, g01, g10, g11);
+            const int k_off = sx_half_off + ((tiles_k_half - 1) << 4);
+            #pragma unroll
+            for (int t = 0; t < Rows; ++t) {
+                if (Rows == 1 || t < cnt) {
+                    const __half2 x0 = *reinterpret_cast<const __half2*>(s_x[t] + k_off);
+                    const __half2 x1 = *reinterpret_cast<const __half2*>(s_x[t] + k_off + 8);
+                    acc0_lo[t] = fdot2_h2(x0, f00, acc0_lo[t]);
+                    acc0_lo[t] = fdot2_h2(x1, f01, acc0_lo[t]);
+                    acc0_hi[t] = fdot2_h2(x0, f10, acc0_hi[t]);
+                    acc0_hi[t] = fdot2_h2(x1, f11, acc0_hi[t]);
+                    acc1_lo[t] = fdot2_h2(x0, g00, acc1_lo[t]);
+                    acc1_lo[t] = fdot2_h2(x1, g01, acc1_lo[t]);
+                    acc1_hi[t] = fdot2_h2(x0, g10, acc1_hi[t]);
+                    acc1_hi[t] = fdot2_h2(x1, g11, acc1_hi[t]);
+                }
             }
         }
-    }
+    };
+    if (cnt == 1) project.template operator()<1>();
+    else project.template operator()<M_BATCH>();
 
     __shared__ float s_half[M_BATCH][256];
     const int lcol0 = w_n * 16 + (lane_id >> 2);
@@ -1533,44 +1539,48 @@ void moe_down_reduce_dedup_kernel(
         #pragma unroll
         for (int t = 0; t < M_BATCH; ++t) { acc_lo[t] = 0.0f; acc_hi[t] = 0.0f; }
 
-        TrellisRaw<DOWN_BPW> raw_cur = load_trellis_raw<DOWN_BPW>(ptr, lane_id);
-        ptr += k_stride_u32;
-        #pragma unroll 4
-        for (int kb = 0; kb < tiles_k - 1; ++kb) {
-            TrellisRaw<DOWN_BPW> raw_nxt = load_trellis_raw<DOWN_BPW>(ptr, lane_id);
+        auto project = [&]<int Rows>() {
+            TrellisRaw<DOWN_BPW> raw_cur = load_trellis_raw<DOWN_BPW>(ptr, lane_id);
             ptr += k_stride_u32;
-            __half2 f00, f01, f10, f11;
-            decode_trellis_raw<DOWN_BPW, CB>(raw_cur, lane_id, f00, f01, f10, f11);
-            raw_cur = raw_nxt;
-            const int k_base = (kb << 4) + r_in_tile;
-            #pragma unroll
-            for (int t = 0; t < M_BATCH; ++t) {
-                if (t < cnt) {
-                    const __half2 x0 = *reinterpret_cast<const __half2*>(s_x[t] + k_base);
-                    const __half2 x1 = *reinterpret_cast<const __half2*>(s_x[t] + k_base + 8);
-                    acc_lo[t] = fdot2_h2(x0, f00, acc_lo[t]);
-                    acc_lo[t] = fdot2_h2(x1, f01, acc_lo[t]);
-                    acc_hi[t] = fdot2_h2(x0, f10, acc_hi[t]);
-                    acc_hi[t] = fdot2_h2(x1, f11, acc_hi[t]);
+            #pragma unroll 4
+            for (int kb = 0; kb < tiles_k - 1; ++kb) {
+                TrellisRaw<DOWN_BPW> raw_nxt = load_trellis_raw<DOWN_BPW>(ptr, lane_id);
+                ptr += k_stride_u32;
+                __half2 f00, f01, f10, f11;
+                decode_trellis_raw<DOWN_BPW, CB>(raw_cur, lane_id, f00, f01, f10, f11);
+                raw_cur = raw_nxt;
+                const int k_base = (kb << 4) + r_in_tile;
+                #pragma unroll
+                for (int t = 0; t < Rows; ++t) {
+                    if (Rows == 1 || t < cnt) {
+                        const __half2 x0 = *reinterpret_cast<const __half2*>(s_x[t] + k_base);
+                        const __half2 x1 = *reinterpret_cast<const __half2*>(s_x[t] + k_base + 8);
+                        acc_lo[t] = fdot2_h2(x0, f00, acc_lo[t]);
+                        acc_lo[t] = fdot2_h2(x1, f01, acc_lo[t]);
+                        acc_hi[t] = fdot2_h2(x0, f10, acc_hi[t]);
+                        acc_hi[t] = fdot2_h2(x1, f11, acc_hi[t]);
+                    }
                 }
             }
-        }
-        {
-            __half2 f00, f01, f10, f11;
-            decode_trellis_raw<DOWN_BPW, CB>(raw_cur, lane_id, f00, f01, f10, f11);
-            const int k_last = ((tiles_k - 1) << 4) + r_in_tile;
-            #pragma unroll
-            for (int t = 0; t < M_BATCH; ++t) {
-                if (t < cnt) {
-                    const __half2 x0 = *reinterpret_cast<const __half2*>(s_x[t] + k_last);
-                    const __half2 x1 = *reinterpret_cast<const __half2*>(s_x[t] + k_last + 8);
-                    acc_lo[t] = fdot2_h2(x0, f00, acc_lo[t]);
-                    acc_lo[t] = fdot2_h2(x1, f01, acc_lo[t]);
-                    acc_hi[t] = fdot2_h2(x0, f10, acc_hi[t]);
-                    acc_hi[t] = fdot2_h2(x1, f11, acc_hi[t]);
+            {
+                __half2 f00, f01, f10, f11;
+                decode_trellis_raw<DOWN_BPW, CB>(raw_cur, lane_id, f00, f01, f10, f11);
+                const int k_last = ((tiles_k - 1) << 4) + r_in_tile;
+                #pragma unroll
+                for (int t = 0; t < Rows; ++t) {
+                    if (Rows == 1 || t < cnt) {
+                        const __half2 x0 = *reinterpret_cast<const __half2*>(s_x[t] + k_last);
+                        const __half2 x1 = *reinterpret_cast<const __half2*>(s_x[t] + k_last + 8);
+                        acc_lo[t] = fdot2_h2(x0, f00, acc_lo[t]);
+                        acc_lo[t] = fdot2_h2(x1, f01, acc_lo[t]);
+                        acc_hi[t] = fdot2_h2(x0, f10, acc_hi[t]);
+                        acc_hi[t] = fdot2_h2(x1, f11, acc_hi[t]);
+                    }
                 }
             }
-        }
+        };
+        if (cnt == 1) project.template operator()<1>();
+        else project.template operator()<M_BATCH>();
 
         __shared__ float s_out[M_BATCH][128];
         #pragma unroll
@@ -1997,7 +2007,7 @@ void moe_reduce_partials_generic_kernel(
 }
 
 // ============================================================================
-// Expert-Grouped RDNA 4 (gfx1201) Native WMMA Prefill MoE Kernels (M in 1..256)
+// Expert-Grouped RDNA 4 (gfx1201) Native WMMA Prefill MoE Kernels
 // ============================================================================
 using moe_fp16x8 = _Float16 __attribute__((ext_vector_type(8)));
 using moe_fp32x8 = float __attribute__((ext_vector_type(8)));
@@ -2301,7 +2311,7 @@ void moe_prefill_gather_wht_gu_kernel(
     }
 }
 
-// Each wave reuses its decoded weights across one or two 16-row fragments.
+// Each wave reuses its decoded weights across up to four 16-row fragments.
 // K is 2048 (gate/up) or 512 (down), always a whole number of 32-column steps.
 template <int BITS, int CB, bool IS_GATE_UP, int ROWS>
 __global__ __launch_bounds__(128)
@@ -2363,6 +2373,8 @@ void moe_grouped_wmma_kernel(
         s_B[slot][col_off + 8][r_pair + 4] = *reinterpret_cast<const uint32_t*>(&f11);
     };
 
+    // At 64 rows, two lanes per row each stage both halves of the
+    // K=32 tile. Smaller tiles assign one half per group of lanes.
     const int a_row = tid / (128 / ROWS);
     const int a_sub = (tid / (64 / ROWS)) & 1;
     const bool a_valid = (a_row < cnt);
@@ -2379,13 +2391,17 @@ void moe_grouped_wmma_kernel(
         }
         using Pack = std::conditional_t<ROWS == 16, uint2, uint4>;
         constexpr int elems = sizeof(Pack) / sizeof(__half);
-        const int offset = (tid % (64 / ROWS)) * elems;
-        const int k_base = (kb << 4) + (a_sub << 4) + offset;
-        Pack v{};
-        if (a_valid) {
-            v = *reinterpret_cast<const Pack*>(x_rot + static_cast<size_t>(start_row + a_row) * K + k_base);
+        const int offset = (tid % (16 / elems)) * elems;
+        #pragma unroll
+        for (int half = 0; half < (ROWS == 64 ? 2 : 1); ++half) {
+            const int slot = ROWS == 64 ? half : a_sub;
+            const int k_base = (kb << 4) + (slot << 4) + offset;
+            Pack v{};
+            if (a_valid) {
+                v = *reinterpret_cast<const Pack*>(x_rot + static_cast<size_t>(start_row + a_row) * K + k_base);
+            }
+            *reinterpret_cast<Pack*>(&s_A[slot][a_row][offset / 2]) = v;
         }
-        *reinterpret_cast<Pack*>(&s_A[a_sub][a_row][offset / 2]) = v;
         {
             __half2 f00, f01, f10, f11;
             decode_trellis_raw<BITS, CB>(raw_cur0, lane, f00, f01, f10, f11);
@@ -2700,7 +2716,9 @@ void moe_prefill_wmma_exl3(
     }
 
     const int total_assign = M * 8;
-    const int tile_rows = M >= 256 ? 32 : 16;
+    // Large chunks reuse the dequantized weights across four fragments.
+    // On shorter prompts padding sparsely selected experts to 64 costs more.
+    const int tile_rows = M >= 896 ? 64 : (M >= 256 ? 32 : 16);
 
     // 1. Batched Router GEMM + Shared Gate + Top-8 Softmax + LDS Expert Grouping
     if (M >= 16 && (layer.K & 15) == 0 && (layer.num_experts & 15) == 0) {
@@ -2769,15 +2787,18 @@ void moe_prefill_wmma_exl3(
             else throw std::invalid_argument("moe_prefill_wmma_exl3: unsupported mcg bpw");
         }
     };
-    if (tile_rows == 32) launch.template operator()<32, true>(layer.gate_bpw);
-    else launch.template operator()<16, true>(layer.gate_bpw);
+    auto dispatch = [&]<bool GateUp>(int bpw) {
+        if (tile_rows == 64) launch.template operator()<64, GateUp>(bpw);
+        else if (tile_rows == 32) launch.template operator()<32, GateUp>(bpw);
+        else launch.template operator()<16, GateUp>(bpw);
+    };
+    dispatch.template operator()<true>(layer.gate_bpw);
 
     moe_prefill_silu_wht_inter_kernel<<<dim3(total_assign), dim3(128), 0, stream>>>(
         scratch.sorted_gate_out, scratch.sorted_up_out, scratch.sorted_tok_slot, scratch.topk_ids,
         layer.gate_svh, layer.up_svh, layer.down_suh, sorted_inter_rot);
 
-    if (tile_rows == 32) launch.template operator()<32, false>(layer.down_bpw);
-    else launch.template operator()<16, false>(layer.down_bpw);
+    dispatch.template operator()<false>(layer.down_bpw);
 
     moe_prefill_final_reduce_wht_kernel<<<dim3(16, M), dim3(32), 0, stream>>>(
         sorted_down_rot, scratch.inv_pos, scratch.topk_ids, scratch.topk_weights,
