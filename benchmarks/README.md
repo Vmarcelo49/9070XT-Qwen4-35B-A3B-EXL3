@@ -9,7 +9,7 @@ Single-source benchmark report for `qwen4_server` on **AMD Radeon RX 9070 XT 16 
 | **GPU** | AMD Radeon RX 9070 XT (`gfx1201`, RDNA 4, 64 CUs / 32 WGPs, 15.92 GiB GDDR6, 640 GB/s) |
 | **CPU / Host RAM** | Intel Core Ultra 5 230F (10C) · 22 GiB system RAM |
 | **NVMe Storage** | Samsung SSD 990 EVO Plus 2 TB NVMe (`9.83 GiB` Trellis Engram, `O_DIRECT` RAM preload) |
-| **Software** | Linux 7.0 (`x86_64`) · **ROCm 10.1.0 (`HIP 7.16.26385`)** · AMD Clang 24 |
+| **OS / Software** | Ubuntu 26.04.1 LTS (`x86_64`, Linux `7.0.0-48-generic`) · **ROCm 10.1.0 (`HIP 7.16.26385`)** · AMD Clang 24 |
 | **Checkpoints** | [`Qwen4-35B-A3B-EXL3-v3-16GB`](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-16GB) (`2.5 bpw` `mul1`) & [`Cyber-Frost-35B-EXL3-v2-16GB`](https://huggingface.co/Mia-AiLab/Cyber-Frost-35B-EXL3-v2-16GB) |
 
 | Benchmark | Baseline (`b45135d`) | Current | Change |

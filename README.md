@@ -43,8 +43,11 @@ See [DESIGN.md](DESIGN.md) for the full architectural deep dive.
 ## Requirements & Build
 
 ### Tested Host Environment
-- **GPU:** AMD Radeon RX 9070 XT (`gfx1201`, 16 GiB GDDR6, 640 GB/s)
-- **Software:** **ROCm 10.1.0 (`HIP 7.16.26385`)**, rocPRIM headers, AMD Clang 24, CMake `>= 3.21`, Ninja
+- **OS / Kernel:** Ubuntu 26.04.1 LTS (`x86_64`), Linux `7.0.0-48-generic`
+- **GPU:** AMD Radeon RX 9070 XT (`gfx1201`, RDNA 4, 16 GiB GDDR6, 640 GB/s, PCIe 5.0 x16)
+- **CPU / Host RAM:** Intel Core Ultra 5 230F (10C), 22 GiB system RAM
+- **Storage:** Samsung SSD 990 EVO Plus 2 TB NVMe
+- **Software:** **ROCm 10.1.0 (`HIP 7.16.26385`)**, rocPRIM headers, AMD Clang 24, CMake `>= 3.21` (tested `4.2.3`), Ninja (`1.13.2`)
 - **System Libraries:** `zlib` (`-lz`), `libwebpdecoder` (`-lwebpdecoder`)
 
 ### Build Commands
