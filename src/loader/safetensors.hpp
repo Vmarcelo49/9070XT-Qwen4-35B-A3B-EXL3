@@ -61,7 +61,10 @@ public:
     // Best effort. Only fault in dense language weights, never the sparse Engram table.
     void prefetch_language() const;
 
-    // Release file-backed mmap pages and OS page cache for all mapped shards after GPU upload.
+    // Invalidate data pointers after the last reader has finished uploading.
+    void unmap_shards();
+
+    // Best-effort OS page cache eviction after GPU upload.
     void release_pages() const;
 
     const TensorMeta* find(const std::string& name) const;

@@ -173,6 +173,17 @@ bool test_gemv_parity(int M, int K, int N, int bpw, bool force_splitk, Exl3Codeb
     std::vector<uint16_t> h_y(static_cast<size_t>(M) * N);
     HIP_CHECK(hipMemcpy(h_y.data(), d_y, h_y.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
 
+    bool same_rows = true;
+    if (M > 1 && force_splitk && K == 4096 && N == 2048 && cb == Exl3Codebook::Mul1) {
+        for (int i = 0; i < M; ++i) {
+            exl3_gemv_forward(layer, d_x + i * K, d_y + i * N, d_x_rot, d_partial, 1);
+        }
+        std::vector<uint16_t> serial(h_y.size());
+        HIP_CHECK(hipMemcpy(serial.data(), d_y, serial.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+        same_rows = h_y == serial;
+        std::printf("[GEMV] M=%d vs serial bit parity %s\n", M, same_rows ? "PASS" : "FAIL");
+    }
+
     HIP_CHECK(hipFree(d_trellis));
     HIP_CHECK(hipFree(d_suh));
     HIP_CHECK(hipFree(d_svh));
@@ -191,7 +202,7 @@ bool test_gemv_parity(int M, int K, int N, int bpw, bool force_splitk, Exl3Codeb
         sum_sq_ref += r * r;
     }
     double rel_l2 = std::sqrt(sum_sq_err / (sum_sq_ref + 1e-12));
-    bool ok = (rel_l2 < 2e-3);
+    bool ok = same_rows && (rel_l2 < 2e-3);
     std::printf("[GEMV] cb=%s M=%d bpw=%d [%d x %d] (%s): max_abs=%.6f rel_l2=%.6e %s\n",
                 cb == Exl3Codebook::Mul1 ? "mul1" : "mcg",
                 M, bpw, K, N, force_splitk ? "splitK" : "single",
@@ -246,6 +257,16 @@ bool test_real_checkpoint(const std::string& model_dir) {
         std::printf("    tile[0,0] parity: mismatches=%d %s\n", mism, mism == 0 ? "PASS" : "FAIL");
         if (mism != 0) all_ok = false;
     }
+    const auto* tensor = repo.find(prefixes.front() + ".trellis");
+    if (!tensor) return false;
+    repo.unmap_shards();
+    repo.unmap_shards();
+    try {
+        (void)repo.data_ptr(*tensor);
+        return false;
+    } catch (const std::logic_error&) {
+        std::printf("[CHECKPOINT] Released mappings are inaccessible PASS\n");
+    }
     return all_ok;
 }
 
@@ -282,7 +303,9 @@ int main(int argc, char** argv) {
         all_ok &= test_gemv_parity(1, 512, 512, bpw, true, Exl3Codebook::Mul1);
         all_ok &= test_gemv_parity(4, 512, 512, bpw, true, Exl3Codebook::Mul1);
     }
-    all_ok &= test_gemv_parity(4, 4096, 2048, 5, true, Exl3Codebook::Mul1);
+    for (int m : {2, 3, 4}) {
+        all_ok &= test_gemv_parity(m, 4096, 2048, 5, true, Exl3Codebook::Mul1);
+    }
 
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) == "--model-dir") {

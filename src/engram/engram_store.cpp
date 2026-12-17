@@ -605,15 +605,20 @@ void TieredEngramStore::gather_trellis_full_ram_cold_to_pinned(
     pending.reserve(static_cast<size_t>(M) * static_cast<size_t>(num_heads));
 
     const size_t need_pages = static_cast<size_t>(M) * static_cast<size_t>(num_heads) * 2u;
-    if (cold_page_cap_ < need_pages) {
-        if (cold_page_buf_) std::free(cold_page_buf_);
-        cold_page_cap_ = std::max<size_t>(need_pages, 1024u);
-        if (posix_memalign(reinterpret_cast<void**>(&cold_page_buf_), 4096, cold_page_cap_ * 4096u) != 0) {
-            throw std::runtime_error("TieredEngramStore: posix_memalign failed for cold_page_buf");
-        }
-    }
-
+    // Repeated ngrams and adjacent 66-byte rows frequently share a page.
+    // During preload queue each missing page once, including spanning rows.
+    FlatKeyMap pages;
     int n_miss = 0;
+    auto request_page = [&](uint64_t page) -> uint32_t {
+        if (n_miss == 0) pages.init(need_pages);
+        uint32_t index = pages.find(page);
+        if (index == FlatKeyMap::kNotFound) {
+            index = static_cast<uint32_t>(n_miss++);
+            pages.insert(page, index);
+            scratch_miss_reqs_[index].file_offset = page << 12;
+        }
+        return index;
+    };
     for (int m = 0; m < M; ++m) {
         uint64_t* rows_m = scratch_rows_.data() + static_cast<size_t>(m) * kMaxHeads;
         int& cnt_m = scratch_counts_[static_cast<size_t>(m)];
@@ -631,19 +636,27 @@ void TieredEngramStore::gather_trellis_full_ram_cold_to_pinned(
                 const uint64_t p0 = file_off >> 12;
                 const uint16_t off0 = static_cast<uint16_t>(file_off & 4095ULL);
                 const uint16_t len0 = static_cast<uint16_t>(std::min<uint32_t>(kTrellisRowBytes, 4096u - off0));
-                const uint32_t idx0 = static_cast<uint32_t>(n_miss++);
-                scratch_miss_reqs_[idx0] = {p0 << 12, cold_page_buf_ + static_cast<size_t>(idx0) * 4096u, 4096u};
-                uint32_t idx1 = idx0;
-                if (len0 < kTrellisRowBytes) {
-                    idx1 = static_cast<uint32_t>(n_miss++);
-                    scratch_miss_reqs_[idx1] = {(p0 + 1u) << 12, cold_page_buf_ + static_cast<size_t>(idx1) * 4096u, 4096u};
-                }
+                const uint32_t idx0 = request_page(p0);
+                const uint32_t idx1 = len0 < kTrellisRowBytes ? request_page(p0 + 1) : idx0;
                 pending.push_back({dst_row, idx0, idx1, off0, len0});
             }
         }
     }
 
     if (n_miss > 0) {
+        if (cold_page_cap_ < pages.size()) {
+            void* buffer = nullptr;
+            if (posix_memalign(&buffer, 4096, pages.size() * 4096u) != 0) {
+                throw std::runtime_error("TieredEngramStore: cold page allocation failed");
+            }
+            std::free(cold_page_buf_);
+            cold_page_buf_ = static_cast<uint8_t*>(buffer);
+            cold_page_cap_ = pages.size();
+        }
+        for (size_t i = 0; i < pages.size(); ++i) {
+            scratch_miss_reqs_[i].dst_aligned_buf = cold_page_buf_ + i * 4096u;
+            scratch_miss_reqs_[i].length = 4096u;
+        }
         auto t0 = std::chrono::steady_clock::now();
         reader_.read_batch(scratch_miss_reqs_.data(), n_miss);
         auto t1 = std::chrono::steady_clock::now();
@@ -1258,6 +1271,13 @@ bool TieredEngramStore::try_stage_cached_batch(
         if (trellis_full_ram_) {
             const bool all_ready = all_chunks_ready_.load(std::memory_order_acquire);
             if (all_ready) {
+                // The worker has finished its pending gather and will no longer
+                // need the temporary NVMe staging buffer.
+                if (cold_page_buf_) {
+                    std::free(cold_page_buf_);
+                    cold_page_buf_ = nullptr;
+                    cold_page_cap_ = 0;
+                }
                 uint64_t rows[kMaxHeads];
                 for (int m = 0; m < M; ++m) {
                     int cnt = 0;

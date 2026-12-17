@@ -175,11 +175,17 @@ private:
 
 }  // namespace
 
-SafetensorsRepo::~SafetensorsRepo() {
+void SafetensorsRepo::unmap_shards() {
     for (auto& sh : shards_) {
-        if (sh.addr && sh.addr != MAP_FAILED) {
-            munmap(sh.addr, sh.file_size);
+        if (sh.addr && sh.addr != MAP_FAILED && munmap(sh.addr, sh.file_size) == 0) {
+            sh.addr = nullptr;
         }
+    }
+}
+
+SafetensorsRepo::~SafetensorsRepo() {
+    unmap_shards();
+    for (auto& sh : shards_) {
         if (sh.fd >= 0) {
             close(sh.fd);
         }
@@ -222,7 +228,7 @@ void SafetensorsRepo::prefetch_language() const {
         if (name.find("ngram_embedding") != std::string::npos ||
             name.starts_with("model.visual.") || !t.nbytes) continue;
         const auto& shard = shards_.at(t.shard_idx);
-        if (t.data_offset > shard.file_size || t.nbytes > shard.file_size - t.data_offset)
+        if (!shard.addr || t.data_offset > shard.file_size || t.nbytes > shard.file_size - t.data_offset)
             continue;
         ranges.push_back({t.shard_idx, t.data_offset / page * page, t.data_offset + t.nbytes});
     }
@@ -364,6 +370,7 @@ const TensorMeta* SafetensorsRepo::find(const std::string& name) const {
 
 const void* SafetensorsRepo::data_ptr(const TensorMeta& meta) const {
     const auto& sh = shards_.at(static_cast<size_t>(meta.shard_idx));
+    if (!sh.addr) throw std::logic_error("Checkpoint tensor has been unmapped: " + meta.name);
     return static_cast<const uint8_t*>(sh.addr) + meta.data_offset;
 }
 
