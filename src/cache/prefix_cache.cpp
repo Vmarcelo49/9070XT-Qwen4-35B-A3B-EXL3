@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
+#include <tuple>
 
 namespace qwen4 {
 
@@ -369,59 +370,46 @@ void HybridPrefixCache::retain_pages(const std::vector<int32_t>& pages) {
     }
 }
 
-void HybridPrefixCache::release_pages(const std::vector<int32_t>& pages) {
-    for (int32_t p : pages) {
-        if (p >= 0 && p < max_kv_pages_) {
-            auto& rc = page_refcount_[static_cast<size_t>(p)];
-            if (rc > 0 && --rc == 0) {
-                free_pages_.push_back(p);
-            }
+void HybridPrefixCache::release_page(int32_t p) {
+    if (p >= 0 && p < max_kv_pages_) {
+        auto& rc = page_refcount_[static_cast<size_t>(p)];
+        if (rc > 0 && --rc == 0) {
+            free_pages_.push_back(p);
         }
     }
 }
 
-bool HybridPrefixCache::evict_one_snapshot(int protected_idx) {
+void HybridPrefixCache::release_pages(const std::vector<int32_t>& pages) {
+    for (int32_t p : pages) release_page(p);
+}
+
+bool HybridPrefixCache::evict_one_snapshot() {
     if (snapshots_.empty()) return false;
     wait_pending_snapshot_dma();
 
-    // Priority-aware LRU victim selection:
-    //   Tier A (evict first): non-priority snapshots with hit_count == 0 (one-off leaf tails)
-    //   Tier B (evict second): non-priority snapshots with hit_count > 0
-    //   Tier C (evict last): priority boundaries (system prompts / multi-turn conversation anchors)
-    int victim = -1;
-    int best_tier = 99;
-    uint64_t oldest_tick = UINT64_MAX;
-    uint64_t lowest_hits = UINT64_MAX;
-
-    for (int i = 0; i < static_cast<int>(snapshots_.size()); ++i) {
-        if (i == protected_idx) continue;
-        const auto& s = snapshots_[static_cast<size_t>(i)];
-        int tier = s.is_priority_boundary ? 2 : ((!s.det_continuation.empty() || s.hit_count > 0) ? 1 : 0);
-        if (tier < best_tier ||
-            (tier == best_tier && s.hit_count < lowest_hits) ||
-            (tier == best_tier && s.hit_count == lowest_hits && s.last_used_tick < oldest_tick)) {
-            best_tier = tier;
-            lowest_hits = s.hit_count;
-            oldest_tick = s.last_used_tick;
-            victim = i;
-        }
+    // A fresh turn must survive long enough to be reused, even if earlier
+    // turns have many hits. Each save or restore consumes a tick. A window
+    // of N-1 ticks therefore leaves at least one candidate outside it.
+    const size_t recent_window = snapshots_.size() - 1;
+    auto priority = [&](const Snapshot& s) {
+        const bool recent = tick_ - s.last_used_tick < recent_window;
+        const bool reusable = !s.det_continuation.empty() || s.hit_count > 0;
+        const int tier = s.is_priority_boundary ? 2 : (reusable ? 1 : 0);
+        return std::tuple{recent, tier, s.hit_count, s.last_used_tick};
+    };
+    auto victim = std::ranges::min_element(snapshots_, {}, priority);
+    release_pages(victim->phys_pages);
+    if (victim->pinned_recurrent) {
+        free_pinned_bufs_.push_back(victim->pinned_recurrent);
     }
-    if (victim < 0) return false;
-
-    auto& s = snapshots_[static_cast<size_t>(victim)];
-    release_pages(s.phys_pages);
-    if (s.pinned_recurrent) {
-        free_pinned_bufs_.push_back(s.pinned_recurrent);
-        s.pinned_recurrent = nullptr;
-    }
-    snapshots_.erase(snapshots_.begin() + victim);
+    snapshots_.erase(victim);
     ++stats_.snapshots_evicted;
     return true;
 }
 
 int32_t HybridPrefixCache::alloc_phys_page() {
     while (free_pages_.empty()) {
-        if (!evict_one_snapshot(-1)) {
+        if (!evict_one_snapshot()) {
             throw std::runtime_error("HybridPrefixCache: out of physical KV cache pages");
         }
     }
@@ -429,6 +417,22 @@ int32_t HybridPrefixCache::alloc_phys_page() {
     free_pages_.pop_back();
     page_refcount_[static_cast<size_t>(p)] = 1u;
     return p;
+}
+
+bool HybridPrefixCache::unshare_tail(size_t tokens, hipStream_t stream) {
+    if (tokens % page_tokens_ == 0 || active_pages_.empty()) return false;
+    const int32_t tail = active_pages_.back();
+    // At the context limit every physical page can belong to the live
+    // sequence. Evicting the last reference makes an extra copy unnecessary.
+    while (page_refcount_[tail] > 1 && free_pages_.empty()) {
+        if (!evict_one_snapshot()) throw std::runtime_error("Unaccounted shared KV page");
+    }
+    if (page_refcount_[tail] == 1) return false;
+    const int32_t copy = alloc_phys_page();
+    copy_kv_page_gpu(tail, copy, stream);
+    release_page(tail);
+    active_pages_.back() = copy;
+    return true;
 }
 
 void HybridPrefixCache::copy_kv_page_gpu(int32_t src_phys, int32_t dst_phys, hipStream_t stream) {
@@ -694,11 +698,10 @@ PrefixMatchResult HybridPrefixCache::lookup(
 
     const size_t P = prompt_ids.size();
 
-    // 0. Fast check for Tier 0 live GPU deterministic continuation sub-prefix replay:
-    //    If active_tokens_ extends prompt_ids deterministically and already reached <|im_end|>/EOS,
-    //    we can replay the entire greedy response in ~0.01 ms without touching GPU state!
+    // Only generated tokens are a greedy continuation. A shorter prompt must
+    // never replay the previous request's input as if the model wrote it.
     if (allow_exact_match && allow_continuation_replay &&
-        active_is_deterministic_ && active_tokens_.size() >= P &&
+        active_is_deterministic_ && P >= active_prompt_len_ && active_tokens_.size() >= P &&
         std::memcmp(active_tokens_.data(), prompt_ids.data(), P * sizeof(int32_t)) == 0)
     {
         if (active_tokens_.size() > P && active_has_next_tok_ &&
@@ -723,7 +726,8 @@ PrefixMatchResult HybridPrefixCache::lookup(
     };
 
     // 1. Check Tier 0 (Live GPU state — 0 ms restore!)
-    if (!active_tokens_.empty() && is_prefix_match(active_tokens_, active_has_next_tok_)) {
+    if (!active_tokens_.empty() &&
+        is_prefix_match(active_tokens_, active_has_next_tok_ && active_is_deterministic_)) {
         best.tier = PrefixMatchResult::Tier::Tier0LiveGpu;
         best.matched_tokens = active_tokens_.size();
         best.logical_cached_tokens = best.matched_tokens;
@@ -743,7 +747,7 @@ PrefixMatchResult HybridPrefixCache::lookup(
         if (s.tokens.size() == best.matched_tokens && !(can_replay && best.replay_tokens.empty())) {
             continue;
         }
-        if (is_prefix_match(s.tokens, s.has_next_tok)) {
+        if (is_prefix_match(s.tokens, s.has_next_tok && s.is_deterministic)) {
             // If Tier 0 already matched P tokens, keep Tier 0 (0 ms) while borrowing s.det_continuation!
             if (best.tier == PrefixMatchResult::Tier::Tier0LiveGpu && best.matched_tokens == P) {
                 if (can_replay) {
@@ -815,18 +819,8 @@ void HybridPrefixCache::restore(
         stats_.total_cached_tokens += static_cast<uint64_t>(reported_cached);
         if (reported_cached == logical_prompt_len) ++stats_.exact_prompt_hits;
 
-        // If the partial tail page is ALSO pinned by a saved snapshot (refcount > 1),
-        // Copy-on-Write that single 16-token tail page (<2 us) before appending new tokens!
-        if ((match.matched_tokens % static_cast<size_t>(page_tokens_)) != 0 &&
-            !active_pages_.empty()) {
-            int32_t tail_phys = active_pages_.back();
-            if (page_refcount_[static_cast<size_t>(tail_phys)] > 1u) {
-                int32_t new_tail = alloc_phys_page();
-                copy_kv_page_gpu(tail_phys, new_tail, stream);
-                release_pages({tail_phys});
-                active_pages_.back() = new_tail;
-                upload_active_page_table(d_page_table, stream);
-            }
+        if (unshare_tail(match.matched_tokens, stream)) {
+            upload_active_page_table(d_page_table, stream);
         }
         return;
     }
@@ -856,6 +850,7 @@ void HybridPrefixCache::restore(
         active_has_next_tok_ = snap.has_next_tok;
         active_next_tok_ = snap.next_tok;
         active_is_deterministic_ = snap.is_deterministic;
+        active_prompt_len_ = snap.tokens.size();
 
         // Restore 61.5 MiB contiguous recurrent state slab in ONE PCIe 5.0 H2D burst (~1.2 ms)!
         if (d_recurrent_slab && snap.pinned_recurrent && recurrent_slab_bytes_ > 0) {
@@ -863,18 +858,7 @@ void HybridPrefixCache::restore(
                                      recurrent_slab_bytes_, hipMemcpyHostToDevice, stream));
         }
 
-        // Copy-on-Write partial tail page if extending from a non-16-aligned checkpoint
-        if ((snap.tokens.size() % static_cast<size_t>(page_tokens_)) != 0 &&
-            !active_pages_.empty()) {
-            int32_t tail_phys = active_pages_.back();
-            if (page_refcount_[static_cast<size_t>(tail_phys)] > 1u) {
-                int32_t new_tail = alloc_phys_page();
-                copy_kv_page_gpu(tail_phys, new_tail, stream);
-                release_pages({tail_phys});
-                active_pages_.back() = new_tail;
-            }
-        }
-
+        unshare_tail(active_tokens_.size(), stream);
         upload_active_page_table(d_page_table, stream);
         auto t1 = std::chrono::steady_clock::now();
         stats_.total_restore_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -896,11 +880,27 @@ void HybridPrefixCache::restore(
 }
 
 void HybridPrefixCache::ensure_active_pages(int needed_pages, int32_t* d_page_table, hipStream_t stream) {
-    if (needed_pages <= static_cast<int>(active_pages_.size())) return;
-    while (static_cast<int>(active_pages_.size()) < needed_pages) {
-        active_pages_.push_back(alloc_phys_page());
+    grow_pages(active_pages_, needed_pages, d_page_table, stream);
+}
+
+std::vector<int32_t> HybridPrefixCache::detach_active_pages() {
+    std::vector<int32_t> pages;
+    pages.swap(active_pages_);
+    invalidate_live_state();
+    return pages;
+}
+
+void HybridPrefixCache::grow_pages(std::vector<int32_t>& pages, int needed_pages,
+                                   int32_t* d_page_table, hipStream_t stream) {
+    if (needed_pages <= static_cast<int>(pages.size())) return;
+    if (needed_pages > max_kv_pages_) throw std::runtime_error("KV page table capacity exceeded");
+    while (static_cast<int>(pages.size()) < needed_pages) {
+        pages.push_back(alloc_phys_page());
     }
-    upload_active_page_table(d_page_table, stream);
+    if (d_page_table) {
+        HIP_CHECK(hipMemcpyAsync(d_page_table, pages.data(), pages.size() * sizeof(int32_t),
+                                 hipMemcpyHostToDevice, stream));
+    }
 }
 
 void HybridPrefixCache::save_snapshot(
@@ -927,11 +927,11 @@ void HybridPrefixCache::save_snapshot(
             std::memcmp(s.tokens.data(), tokens, len * sizeof(int32_t)) == 0) {
             s.last_used_tick = ++tick_;
             if (is_priority_boundary) s.is_priority_boundary = true;
-            if (has_next_tok && (!s.has_next_tok || is_deterministic)) {
+            if (has_next_tok && is_deterministic) {
                 s.has_next_tok = true;
                 s.next_tok = next_tok;
+                s.is_deterministic = true;
             }
-            if (is_deterministic) s.is_deterministic = true;
             return;
         }
     }
@@ -941,7 +941,7 @@ void HybridPrefixCache::save_snapshot(
 
     // Ensure capacity (evict cold leaf snapshots before hot shared system prompts / conversation turns)
     while (snapshots_.size() >= cfg_.max_snapshots) {
-        if (!evict_one_snapshot(-1)) return;
+        if (!evict_one_snapshot()) return;
     }
 
     void* pinned_buf = alloc_pinned_recurrent_buf();
@@ -1013,9 +1013,18 @@ void HybridPrefixCache::set_live_state(
     std::vector<int32_t> tokens,
     bool has_next_tok,
     int32_t next_tok,
-    bool is_deterministic)
+    bool is_deterministic,
+    size_t prompt_len)
 {
+    // Generation grows pages in small batches. Keep only the actual
+    // sequence so CoW on the next turn copies the correct partial tail.
+    const size_t used = (tokens.size() + page_tokens_ - 1) / page_tokens_;
+    while (active_pages_.size() > used) {
+        release_page(active_pages_.back());
+        active_pages_.pop_back();
+    }
     active_tokens_ = std::move(tokens);
+    active_prompt_len_ = prompt_len;
     active_canonical_ = build_canonical(active_tokens_.data(), active_tokens_.size());
     active_has_next_tok_ = has_next_tok;
     active_next_tok_ = next_tok;

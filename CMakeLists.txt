@@ -23,6 +23,7 @@ add_library(qwen4_engine STATIC
     src/engram/engram_store.cpp
     src/cache/prefix_cache.cpp
     src/model/qwen4_model.cpp
+    src/model/continuous_batch.cpp
     src/model/mtp_speculative.cpp
     src/vision/image_decoder.cpp
     src/vision/qwen4_vision.cpp

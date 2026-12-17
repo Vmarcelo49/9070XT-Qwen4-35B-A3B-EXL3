@@ -57,7 +57,7 @@ double simulate_clock_hit_rate(const std::vector<uint64_t>& trace, size_t cap) {
 }
 
 bool test_engram_s3fifo_scan_resistance() {
-    const std::string tmp_file = "/home/bobmaster/project/llm-inference/build/test_engram_s3fifo.bin";
+    const std::string tmp_file = "build/test_engram_s3fifo.bin";
     const uint64_t num_rows = 16384;
     const int D = 2048;
     const size_t row_bytes = D * sizeof(uint16_t);
@@ -342,7 +342,34 @@ bool test_hybrid_prefix_cache_parity_and_hitrate(Qwen4DecodeEngine& engine, cons
     const bool p6 = (c_u3_after_flood.tokens == ref_u3.tokens) && (c_u3_after_flood.cached_tokens >= b_u3[0]);
 
     const auto pcs = engine.prefix_cache_stats();
-    const bool all_ok = p1 && p2 && p3 && p4 && p5 && p6;
+    // Bypassing lookup must not overwrite pages that snapshots still own.
+    auto unrelated = p_u1;
+    std::reverse(unrelated.begin(), unrelated.end());
+    const auto bypass = engine.generate_with_stats(unrelated, o_ref);
+    const auto after_bypass = run_cached(p_u3, b_u3);
+    const bool p7 = bypass.cached_tokens == 0 && after_bypass.cached_tokens >= b_u3[0] &&
+                    after_bypass.tokens == ref_u3.tokens;
+    // A nearly context-sized limit must not evict the shared prompt when
+    // a client stops early. Decode far enough to grow the allocation twice.
+    bool budget_ok = true;
+    for (bool spec : {false, true}) {
+        auto wide = o_ref;
+        wide.use_speculative_decode = spec;
+        wide.max_new_tokens = engine.config().max_seq_len - static_cast<int>(unrelated.size()) - 4;
+        wide.eos_id = wide.im_end_id = -1;
+        int emitted = 0;
+        wide.should_abort = [&] { return emitted >= 140; };
+        auto before = engine.prefix_cache_stats();
+        engine.generate_with_stats(unrelated, wide, [&](int32_t) { ++emitted; });
+        auto after = engine.prefix_cache_stats();
+        auto again = run_cached(p_u3, b_u3);
+        budget_ok &= emitted >= 140 && before.snapshots_evicted == after.snapshots_evicted &&
+                     after.kv_pages_used < after.kv_pages_total &&
+                     again.cached_tokens >= b_u3[0] && again.tokens == ref_u3.tokens;
+    }
+    std::printf("[KV_BUDGET]     large output limits preserve short-turn snapshots %s\n",
+                budget_ok ? "PASS" : "FAIL");
+    const bool all_ok = p1 && p2 && p3 && p4 && p5 && p6 && p7 && budget_ok;
 
     std::printf("[PREFIX_CACHE]  sys_boundary=%zu tok (mod16=%zu, CoW=%llu)\n"
                 "                U1 T1 (cold):   TTFT=%6.1f ms | cached=%3zu/%3zu | parity=%s\n"
@@ -567,6 +594,209 @@ std::string extract_json_content_field(const std::string& json) {
     return out;
 }
 
+bool test_long_chat_checkpoint_budget(Qwen4DecodeEngine& engine, const BpeTokenizer& tok) {
+    std::vector<ChatMessage> history = {{"system", "Test a long session."}};
+    for (int i = 0; i < 48; ++i) {
+        history.emplace_back("user", "Status of test " + std::to_string(i) + "?");
+        history.emplace_back("assistant", "Passed.");
+    }
+    history.emplace_back("user", "Reply OK");
+    auto prompt = tok.encode_qwen4_prompt(history, {}, "low");
+    GenerateOptions opts;
+    opts.max_new_tokens = 1;
+    opts.checkpoint_positions = prompt.boundaries;
+    engine.clear_prefix_cache();
+    engine.reset_prefix_cache_stats();
+    auto first = engine.generate_with_stats(prompt.token_ids, opts);
+    auto stats = engine.prefix_cache_stats();
+    history.back().content = "Reply ACK";
+    auto branch = tok.encode_qwen4_prompt(history, {}, "high");
+    opts.checkpoint_positions = branch.boundaries;
+    auto next = engine.generate_with_stats(branch.token_ids, opts);
+    bool ok = first.prefilled_tokens == prompt.token_ids.size() &&
+              stats.snapshots_saved <= 5 && stats.snapshots_evicted == 0 &&
+              next.cached_tokens >= prompt.token_ids.size() - 48;
+    std::printf("[CHAT_CHECKPOINTS] boundaries=%zu saves=%zu cached=%zu/%zu %s\n",
+                prompt.boundaries.size(), static_cast<size_t>(stats.snapshots_saved),
+                next.cached_tokens, next.prompt_tokens, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool test_document_question_reuse(Qwen4DecodeEngine& engine, const BpeTokenizer& tok) {
+    std::string doc;
+    for (int i = 0; i < 1700; ++i) doc += " data";
+    doc += doc;
+    auto request = [&](const std::string& question, bool cache, bool reminder) {
+        std::vector<ChatMessage> history{{"system", "Read the document."}, {"user", doc + question}};
+        if (reminder) history.emplace_back("user", "Workspace reminder.");
+        auto prompt = tok.encode_qwen4_prompt(history, {}, "high");
+        GenerateOptions opts;
+        opts.max_new_tokens = 4;
+        opts.sampling.temperature = 0;
+        opts.use_prefix_cache = cache;
+        opts.checkpoint_positions = prompt.boundaries;
+        return engine.generate_with_stats(prompt.token_ids, opts);
+    };
+    bool ok = true;
+    for (bool reminder : {false, true}) {
+        engine.clear_prefix_cache();
+        engine.reset_prefix_cache_stats();
+        const auto a = request(" Count records.", true, reminder);
+        const auto saved = engine.prefix_cache_stats().snapshots_saved;
+        const auto b = request(" List records.", true, reminder);
+        const auto replay = request(" Count records.", true, reminder);
+        const auto cold = request(" List records.", false, reminder);
+        // The two tails plus their shared prefix exceed the 4096-token KV
+        // pool. Returning to A must retain the prefix even after leaf eviction.
+        ok &= a.cached_tokens == 0 && saved <= 6 && b.cached_tokens >= 2048 &&
+              b.prefilled_tokens > 0 && b.prefilled_tokens < 1600 &&
+              b.tokens == cold.tokens && replay.tokens == a.tokens && replay.cached_tokens >= b.cached_tokens;
+        std::printf("[DOCUMENT_REUSE] reminder=%d saved=%zu cached=%zu prefilled=%zu replay=%zu parity=%d,%d %s\n",
+                    reminder, static_cast<size_t>(saved), b.cached_tokens, b.prefilled_tokens,
+                    replay.prefilled_tokens, a.tokens == replay.tokens, b.tokens == cold.tokens, ok ? "PASS" : "FAIL");
+    }
+    return ok;
+}
+
+bool test_tool_result_retry(Qwen4DecodeEngine& engine, const BpeTokenizer& tok) {
+    engine.clear_prefix_cache();
+    GenerateOptions opts;
+    opts.max_new_tokens = 1;
+    std::vector<ChatMessage> history{{"user", "Read the status file."}};
+    const std::vector<ToolDefinition> tools{{"read", "Read a file.", R"({"type":"object"})", {}}};
+    auto run = [&](const EncodedPrompt& prompt) {
+        opts.checkpoint_positions = prompt.boundaries;
+        return engine.generate_with_stats(prompt.token_ids, opts);
+    };
+
+    run(tok.encode_qwen4_prompt(history, tools, "off"));
+    history.emplace_back("assistant", "");
+    history.back().tool_calls.push_back({"call_1", "read", R"({"path":"status"})"});
+    history.emplace_back("tool", "Pending");
+    history.back().tool_call_id = "call_1";
+    const auto first = tok.encode_qwen4_prompt(history, tools, "off");
+    const auto call_end = first.boundaries.at(first.boundaries.size() - 2);
+    const auto result = run(first);
+    history.back().content = "Complete";
+    const auto retry = run(tok.encode_qwen4_prompt(history, tools, "off"));
+    // The cache carries the effort directive before the original user turn.
+    // The fresh template places it between the call and the result.
+    const auto result_start = call_end +
+        tok.encode("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n").size();
+    const bool ok = result.cached_tokens > 0 && result.cached_tokens < call_end &&
+                    call_end - result.cached_tokens < 64 && retry.cached_tokens == result_start &&
+                    retry.prefilled_tokens == retry.prompt_tokens - result_start;
+    std::printf("[TOOL_RETRY] initial=%zu result_start=%zu retry=%zu %s\n",
+                result.cached_tokens, result_start, retry.cached_tokens, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool test_fresh_tool_sessions(Qwen4DecodeEngine& engine, const BpeTokenizer& tok) {
+    engine.clear_prefix_cache();
+    GenerateOptions opts;
+    opts.max_new_tokens = 8;
+    opts.sampling.temperature = 0.7f;
+    opts.sampling.seed = 42;
+    std::string description;
+    for (int i = 0; i < 80; ++i) description += "Read one file from the current project. ";
+    const std::vector<ToolDefinition> tools{{"read", description, R"({"type":"object"})", {}}};
+    auto run = [&](const EncodedPrompt& prompt) {
+        opts.checkpoint_positions = prompt.boundaries;
+        return engine.generate_with_stats(prompt.token_ids, opts);
+    };
+
+    // A headless client sends a new user prompt plus a workspace reminder,
+    // makes one tool call and starts a fresh session for the next file.
+    size_t shared = 0, min_hit = 0;
+    bool ok = true;
+    for (int i = 0; i < 5; ++i) {
+        const std::string path = "report" + std::to_string(i) + ".txt";
+        std::vector<ChatMessage> history{{"system", "Follow our project conventions."},
+                                         {"user", "Read " + path},
+                                         {"user", "The working directory is the project root."}};
+        const auto first = tok.encode_qwen4_prompt(history, tools, "low");
+        shared = first.boundaries.at(1);
+        const auto fresh = run(first);
+        if (i > 0) min_hit = i == 1 ? fresh.cached_tokens : std::min(min_hit, fresh.cached_tokens);
+
+        history.emplace_back("assistant", "", "I need to read the file.");
+        history.back().tool_calls.push_back({"call", "read", R"({"path":")" + path + R"("})"});
+        history.emplace_back("tool", "All checks passed.");
+        history.back().tool_call_id = "call";
+        const auto reply = run(tok.encode_qwen4_prompt(history, tools, "low"));
+        ok &= reply.cached_tokens >= first.boundaries.back() - 16;
+    }
+    ok &= shared > 512 && min_hit == shared;
+    std::printf("[FRESH_TOOL_CHATS] shared=%zu min_hit=%zu %s\n",
+                shared, min_hit, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool test_alternating_chat_progress(Qwen4DecodeEngine& engine, const BpeTokenizer& tok) {
+    engine.clear_prefix_cache();
+    engine.reset_prefix_cache_stats();
+    GenerateOptions opts;
+    opts.max_new_tokens = 8;
+    opts.sampling.temperature = 0.7f;
+    opts.sampling.seed = 42;
+    std::vector<ChatMessage> histories[2];
+    size_t previous[2]{};
+    std::string report;
+    for (int i = 0; i < 14; ++i) report += "The project tests passed without errors. ";
+    bool ok = true;
+    size_t max_prefill = 0;
+    for (int turn = 0; turn < 12; ++turn) {
+        for (int branch = 0; branch < 2; ++branch) {
+            auto& history = histories[branch];
+            if (!turn) history.emplace_back("system", "Review the latest test results.");
+            history.emplace_back("user", "Project " + std::to_string(branch) + " run " +
+                                 std::to_string(turn) + ": " + report);
+            auto prompt = tok.encode_qwen4_prompt(history, {}, "low");
+            opts.checkpoint_positions = prompt.boundaries;
+            auto result = engine.generate_with_stats(prompt.token_ids, opts);
+            // Simulate a client sending back only the visible answer. A hit
+            // must advance with the branch, even after many cache turnovers.
+            if (turn) {
+                ok &= result.cached_tokens + 32 >= previous[branch];
+                max_prefill = std::max(max_prefill, result.prefilled_tokens);
+            }
+            previous[branch] = prompt.token_ids.size();
+            history.emplace_back("assistant", "OK");
+        }
+    }
+    ok &= engine.prefix_cache_stats().snapshots_evicted > 0;
+    std::printf("[ALTERNATING_CHATS] last_prompt=%zu max_followup_prefill=%zu %s\n",
+                previous[1], max_prefill, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool test_effort_at_context_limit(Qwen4DecodeEngine& engine, const BpeTokenizer& tok) {
+    std::vector<ChatMessage> history{{"system", "Keep the reply short and clear."},
+                                     {"user", "Read this request carefully. Only reply OK."}};
+    const auto first = tok.encode_qwen4_prompt(history, {}, "low");
+    history.emplace_back("assistant", "OK");
+    history.emplace_back("user", "Answer only OK again.");
+    const auto next = tok.encode_qwen4_prompt(history, {}, "high");
+    auto run = [&](int limit) {
+        engine.clear_prefix_cache();
+        GenerateOptions opts;
+        opts.max_new_tokens = 1;
+        opts.checkpoint_positions = first.boundaries;
+        engine.generate_with_stats(first.token_ids, opts);
+        opts.max_new_tokens = limit;
+        opts.checkpoint_positions = next.boundaries;
+        bool enough = false;
+        opts.should_abort = [&] { return enough; };
+        return engine.generate_with_stats(next.token_ids, opts, [&](int32_t) { enough = true; });
+    };
+    const auto normal = run(8);
+    const auto full = run(engine.config().max_seq_len - static_cast<int>(next.token_ids.size()) - 4);
+    bool ok = normal.effort_spliced && !full.effort_spliced && !full.tokens.empty();
+    std::printf("[EFFORT_LIMIT]   normal splice=%d context limit splice=%d %s\n",
+                normal.effort_spliced, full.effort_spliced, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 bool test_mid_conversation_thinking_level_switching(Qwen4DecodeEngine& engine, const BpeTokenizer& tok) {
     const std::string sys =
         "You are Qwen4, an expert systems architect specializing in RDNA 4 HIP kernels, "
@@ -606,13 +836,8 @@ bool test_mid_conversation_thinking_level_switching(Qwen4DecodeEngine& engine, c
         o_cold.use_batched_prefill = true;
         auto ref = engine.generate_with_stats(prompt_ids, o_cold);
 
-        if (t == 0) {
-            // Reset after cold reference before starting live cached conversation?
-            // Wait: o_cold ran with use_prefix_cache=false, which invalidates Tier 0 live GPU state
-            // while leaving Tier 1 snapshots intact! To keep Tier 0+Tier 1 realistic, compute all refs
-            // or rely on Tier 1 snapshots (which also tests Tier 1 snapshot restore!).
-        }
-
+        // The cold reference clears live GPU state but keeps Tier 1 snapshots,
+        // so the next call exercises the snapshot restore path.
         GenerateOptions o_cached;
         o_cached.max_new_tokens = 10;
         o_cached.use_hip_graph = true;
@@ -648,7 +873,14 @@ bool test_mid_conversation_thinking_level_switching(Qwen4DecodeEngine& engine, c
         o6.use_prefix_cache = true;
         o6.use_batched_prefill = true;
         auto r6 = engine.generate_with_stats(p6, o6);
-        if (r6.cached_tokens <= prev_cached) part_a_ok = false;
+        // The last three boundaries are user 5, assistant 5, user 6. Even
+        // after stripping earlier reasoning we should reuse all of user 5.
+        const size_t through_last_user = b6.at(b6.size() - 3);
+        if (r6.cached_tokens <= prev_cached || r6.cached_tokens < through_last_user) {
+            std::printf("[STRIPPED_HISTORY] cached=%zu previous=%zu last_user=%zu FAIL\n",
+                        r6.cached_tokens, prev_cached, through_last_user);
+            part_a_ok = false;
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -770,7 +1002,7 @@ bool test_mid_conversation_thinking_level_switching(Qwen4DecodeEngine& engine, c
 
 bool test_100x_speedup_and_90pct_cache_hitrates(const BpeTokenizer& tok) {
     // Set up realistic 40-layer engine + S3-FIFO TieredEngramStore + 24-slot Effort-Invariant Prefix Cache
-    const std::string tmp_engram = "/home/bobmaster/project/llm-inference/build/test_perf_engram.bin";
+    const std::string tmp_engram = "build/test_perf_engram.bin";
     const uint64_t num_rows = 8192;
     const int D = 2048;
     const size_t row_bytes = D * sizeof(uint16_t);
@@ -988,7 +1220,13 @@ int main() {
     ok &= test_persistent_graph_and_batched_prefill(engine, tok);
     ok &= test_hybrid_prefix_cache_parity_and_hitrate(engine, tok);
     ok &= test_external_http_api_e2e(engine, tok);
+    ok &= test_long_chat_checkpoint_budget(engine, tok);
+    ok &= test_document_question_reuse(engine, tok);
+    ok &= test_tool_result_retry(engine, tok);
+    ok &= test_fresh_tool_sessions(engine, tok);
+    ok &= test_alternating_chat_progress(engine, tok);
     ok &= test_mid_conversation_thinking_level_switching(engine, tok);
+    ok &= test_effort_at_context_limit(engine, tok);
     ok &= test_100x_speedup_and_90pct_cache_hitrates(tok);
 
     std::printf("================================================================================\n");

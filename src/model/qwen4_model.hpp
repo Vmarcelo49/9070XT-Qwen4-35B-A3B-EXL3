@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/prefill.hpp"
+
 #include "cache/prefix_cache.hpp"
 #include "core/hip_graph.hpp"
 #include "core/hip_utils.hpp"
@@ -15,10 +17,13 @@
 #include "kernels/speculative_state.hpp"
 #include "loader/safetensors.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace qwen4 {
@@ -39,6 +44,7 @@ struct Qwen4ModelConfig {
     QsaConfig qsa;
     PrefixCacheConfig prefix_cache;
     bool enable_mtp_shortlist = true;
+    int max_decode_batch = 1;         // 1 keeps the single-request memory footprint
 };
 
 struct LinearAttnWeightsGpu {
@@ -160,12 +166,31 @@ struct GenerateResult {
     size_t prefilled_tokens = 0;
     size_t speculative_drafted = 0;
     size_t speculative_accepted = 0;
+    // Neural proposals only. An earlier rejection can make the rest of a
+    // chain unreachable, even though those rows were drafted and verified.
+    struct DraftPosition {
+        size_t proposed = 0;
+        size_t reached = 0;
+        size_t accepted = 0;
+    } mtp_positions[3];
+    size_t verification_steps = 0;
+    double verification_ms = 0.0;
+    size_t batched_decode_tokens = 0;
     bool effort_spliced = false;
     bool continuation_replayed = false;
     double ttft_ms = 0.0;
     double decode_ms = 0.0;
     double total_ms = 0.0;
     PrefixMatchResult::Tier cache_tier = PrefixMatchResult::Tier::None;
+};
+
+// The submitter keeps prompt, options, and callback targets alive until the
+// future becomes ready. Only the engine thread invokes generation callbacks.
+struct GenerationJob {
+    const std::vector<int32_t>& prompt;
+    const GenerateOptions& options;
+    std::function<void(int32_t)> on_token;
+    std::promise<GenerateResult> result;
 };
 
 // Full 40-layer Qwen4-35B-A3B-EXL3-16GB Inference Engine on AMD Radeon RX 9070 XT (gfx1201):
@@ -178,7 +203,7 @@ struct GenerateResult {
 class Qwen4DecodeEngine {
 public:
     static constexpr int kMaxDecodeM  = 4;
-    static constexpr int kMaxPrefillM = 512;
+    static constexpr int kMaxPrefillM = kPrefillRows;
 
     Qwen4DecodeEngine() = default;
     ~Qwen4DecodeEngine();
@@ -203,6 +228,11 @@ public:
         const std::vector<int32_t>& prompt_ids,
         const GenerateOptions& opts,
         const std::function<void(int32_t)>& on_token = nullptr);
+
+    // Nonblocking FIFO admission. A job must fit its input, output limit and
+    // kMaxDecodeM verification rows in the supplied number of available tokens.
+    using TakeGeneration = std::function<std::shared_ptr<GenerationJob>(size_t)>;
+    void generate_continuous(const TakeGeneration& take);
 
     std::vector<int32_t> generate(
         const std::vector<int32_t>& prompt_ids,
@@ -242,6 +272,24 @@ public:
     int32_t last_rope_delta() const { return active_rope_delta_; }
 
 private:
+    struct BatchLane {
+        std::shared_ptr<GenerationJob> job;
+        std::chrono::steady_clock::time_point started;
+        size_t context_limit = 0;
+        std::function<bool(int)> join_batch;
+        GenerateResult generated;
+        std::vector<int32_t> pages;
+        int reserved_pages = 0;
+        int pos = 0;
+        int32_t prev2 = 0, prev1 = 0;
+        uint64_t rng_step = 0;
+    };
+    GenerateResult generate_impl(const std::vector<int32_t>& prompt_ids,
+                                 const GenerateOptions& opts,
+                                 const std::function<void(int32_t)>& on_token,
+                                 BatchLane* lane);
+    void decode_independent(BatchLane* lanes, int M);
+    void stage_independent_positions(const BatchLane* lanes, int M);
     struct NgramDraftEntry {
         int32_t k2 = -1;
         int32_t k1 = -1;
@@ -284,7 +332,7 @@ private:
     void wait_mtp_pinned_slot(int slot);
     void stage_sampling_meta(const SamplingParams* sampling, uint64_t rng_salt,
                              int32_t suppress_tok, int num_cand_tokens,
-                             const int32_t* cand_tokens, hipStream_t stream);
+                             const int32_t* cand_tokens, hipStream_t stream, int row = 0);
     void restore_identity_page_table();
     void ensure_persistent_graphs_captured();
 
@@ -311,7 +359,7 @@ private:
                          Int4Group32* k_pages, Int4Group32* v_pages,
                          Int8Vec128* idx_k_cache, QsaIndexerTailState* idx_k_tail,
                          hipStream_t stream, bool use_devpos = false,
-                         bool per_tok_qsa = false);
+                         bool per_tok_qsa = false, bool independent = false);
     void run_layer_prefill_wmma(int l, int start_pos, int M, hipStream_t stream, bool use_devpos = false);
     void run_segment_0_1(int M, hipStream_t stream);
     void run_segment_2_39(int M, OutputHeadMode head_mode, hipStream_t stream, bool per_tok_qsa = false);
@@ -336,6 +384,7 @@ private:
     TieredEngramStore* engram_ = nullptr;
     std::unique_ptr<TieredEngramStore> owned_engram_;
     std::unique_ptr<SafetensorsRepo> owned_repo_;
+    std::jthread release_shards_;
     const uint16_t* host_embed_bf16_ = nullptr;  // zero-copy mmap [vocab_size, 2048] BF16
     uint16_t* h_mapped_embed_bf16_ = nullptr;    // hipHostMallocMapped [vocab_size, 2048] BF16
     uint16_t* d_mapped_embed_bf16_ = nullptr;    // GPU-accessible device pointer to mapped embed
@@ -361,6 +410,7 @@ private:
     HipGraphRunner graph_seg1_sparse_nohead_m_[5];  // M=2..4 (>2048): Layers 1..39 per-token QSA
     HipGraphRunner graph_head_argmax_m_[5];  // M=1..4: final_hc_mixer + lm_head + argmax
     HipGraphRunner graph_head_logits_m_[5];  // M=1..4: final_hc_mixer + lm_head (logits only)
+    HipGraphRunner graph_independent_[5];    // M independent requests, one token each
     HipGraphRunner graph_head_samp_m1_;      // M=1:    final_hc_mixer + lm_head + devmeta sampler
     HipGraphRunner graph_verify_m4_;         // benchmark_mtp_decode fixed-pos graph
     HipGraphRunner graph_mtp_draft_;         // benchmark_mtp_decode 1 x mtp.layers.0 + lm_head
@@ -368,11 +418,13 @@ private:
     HipGraphRunner graph_mtp_chain_[4];         // fused K=1..3 chained MTP draft graphs (indices 1..3)
     HipGraphRunner graph_mtp_chain_greedy_[4];  // fused K=1..3 greedy MTP draft graphs (fused argmax, zero logits write!)
     HipGraphRunner graph_mtp_kv_sync_m_[4];     // M=1..3 devpos MTP KV-only sync graphs (12 kernels -> 1 launch!)
-    bool prefill_graph_full_captured_[5]  = {false, false, false, false, false};  // buckets: M = {32, 64, 128, 256, 512}
-    bool prefill_graph_split_captured_[5] = {false, false, false, false, false};
-    HipGraphRunner graph_prefill_full_[5];
-    HipGraphRunner graph_prefill_seg0_[5];
-    HipGraphRunner graph_prefill_seg1_[5];
+    static constexpr int kPrefillBuckets[] = {32, 64, 128, 256, 512, 1024, kMaxPrefillM};
+    static constexpr int kNumPrefillBuckets = std::size(kPrefillBuckets);
+    bool prefill_graph_full_captured_[kNumPrefillBuckets] = {};
+    bool prefill_graph_split_captured_[kNumPrefillBuckets] = {};
+    HipGraphRunner graph_prefill_full_[kNumPrefillBuckets];
+    HipGraphRunner graph_prefill_seg0_[kNumPrefillBuckets];
+    HipGraphRunner graph_prefill_seg1_[kNumPrefillBuckets];
     uint64_t hip_graph_captures_ = 0;
 
     // Speculative decoding telemetry + learned cross-turn trigram table (64K entries = 2 MiB host RAM)
@@ -415,7 +467,7 @@ private:
     MtpShortlist mtp_shortlist_{};
     FinalHyperConnMixerGpu final_hc_mixer_{};
 
-    // Runtime state & activations (sized for kMaxPrefillM = 512, zero malloc per token)
+    // Runtime state & activations (sized for kMaxPrefillM, zero malloc per token)
     __half* d_streams_ = nullptr;       // [kMaxPrefillM, 4, 2048]
     __half* d_hc_normed_ = nullptr;     // [kMaxPrefillM, 8192]
     __half* d_hc_mid_ = nullptr;        // [kMaxPrefillM, 256]
@@ -447,13 +499,16 @@ private:
     __half* d_logits_ = nullptr;        // [kMaxDecodeM, 248320]
     float* d_partial_ = nullptr;        // [kMaxDecodeM, 16 * 8192]
     int32_t* d_pos_ids_ = nullptr;      // [kMaxPrefillM, 3]
-    QsaStepMeta* d_step_meta_ = nullptr;// [1] device-side position metadata
+    QsaStepMeta* d_step_meta_ = nullptr;// One position descriptor per independent sequence
 
     // Contiguous GPU recurrent state slab (~61.5 MiB) + GPU D2D speculative rollback slab (~61.5 MiB)
     uint8_t* d_sublayer_arena_ = nullptr;
     uint8_t* d_recurrent_slab_ = nullptr;
     VerifyLayer* d_verify_layers_ = nullptr;
     uint8_t* d_recurrent_backup_ = nullptr;
+    uint8_t* d_lane_states_ = nullptr;
+    int32_t* d_lane_pages_ = nullptr;
+    uint8_t* d_lane_seen_ = nullptr;
     size_t recurrent_slab_bytes_ = 0;
     size_t recurrent_main_bytes_ = 0;  // bytes before d_mtp_idx_k_tail_ (untouched by MTP draft!)
 

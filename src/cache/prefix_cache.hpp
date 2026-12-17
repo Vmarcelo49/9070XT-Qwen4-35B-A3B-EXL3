@@ -126,6 +126,13 @@ public:
     // and synced to GPU `d_page_table`. Evicts cold snapshots if physical pages run low.
     void ensure_active_pages(int needed_pages, int32_t* d_page_table, hipStream_t stream);
 
+    // A paused decoder holds its own references while the next prompt uses
+    // the live state. Reserve capacity at admission but allocate pages lazily.
+    std::vector<int32_t> detach_active_pages();
+    void grow_pages(std::vector<int32_t>& pages, int needed_pages,
+                    int32_t* d_page_table, hipStream_t stream);
+    void release_pages(const std::vector<int32_t>& pages);
+
     // Save a Tier 1 pinned-host snapshot of the current GPU recurrent state + active KV pages
     // at prefix `tokens[0..len-1]`. When `d_recurrent_backup` and `dma_stream` are provided,
     // stages a ~100 us D2D copy on `stream` and overlaps D2H DMA on `dma_stream` without blocking `stream`.
@@ -153,7 +160,8 @@ public:
     void set_live_state(std::vector<int32_t> tokens,
                         bool has_next_tok,
                         int32_t next_tok,
-                        bool is_deterministic = false);
+                        bool is_deterministic,
+                        size_t prompt_len);
 
     // Invalidate Tier 0 live state.
     void invalidate_live_state();
@@ -196,8 +204,9 @@ private:
     int32_t alloc_phys_page();
     void* alloc_pinned_recurrent_buf();
     void retain_pages(const std::vector<int32_t>& pages);
-    void release_pages(const std::vector<int32_t>& pages);
-    bool evict_one_snapshot(int protected_idx = -1);
+    void release_page(int32_t page);
+    bool evict_one_snapshot();
+    bool unshare_tail(size_t tokens, hipStream_t stream);
     void copy_kv_page_gpu(int32_t src_phys, int32_t dst_phys, hipStream_t stream);
     void upload_active_page_table(int32_t* d_page_table, hipStream_t stream);
 
@@ -228,6 +237,7 @@ private:
     bool active_has_next_tok_ = false;
     int32_t active_next_tok_ = -1;
     bool active_is_deterministic_ = false;
+    size_t active_prompt_len_ = 0;
 
     // Tier 1: pinned host snapshots + reusable pinned buffer pool
     std::vector<Snapshot> snapshots_;

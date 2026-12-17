@@ -103,6 +103,7 @@ void Qwen4DecodeEngine::free_all() {
         sparse_graphs_captured_[m] = false;
         graph_head_argmax_m_[m].reset();
         graph_head_logits_m_[m].reset();
+        graph_independent_[m].reset();
     }
     graph_head_samp_m1_.reset();
     graph_verify_m4_.reset();
@@ -112,7 +113,7 @@ void Qwen4DecodeEngine::free_all() {
     for (int k = 0; k < 4; ++k) graph_mtp_chain_[k].reset();
     for (int k = 0; k < 4; ++k) graph_mtp_chain_greedy_[k].reset();
     for (int m = 0; m < 4; ++m) graph_mtp_kv_sync_m_[m].reset();
-    for (int b = 0; b < 5; ++b) {
+    for (int b = 0; b < kNumPrefillBuckets; ++b) {
         graph_prefill_full_[b].reset();
         graph_prefill_seg0_[b].reset();
         graph_prefill_seg1_[b].reset();
@@ -172,6 +173,9 @@ void Qwen4DecodeEngine::free_all() {
     d_step_meta_ = nullptr;
     d_sublayer_arena_ = nullptr;
     d_recurrent_slab_ = nullptr;
+    d_lane_states_ = nullptr;
+    d_lane_pages_ = nullptr;
+    d_lane_seen_ = nullptr;
     d_recurrent_backup_ = nullptr;
     d_verify_layers_ = nullptr;
     recurrent_slab_bytes_ = 0;
@@ -216,6 +220,7 @@ void Qwen4DecodeEngine::free_all() {
     engram_ = nullptr;
     owned_engram_.reset();
     owned_repo_.reset();
+    if (release_shards_.joinable()) release_shards_.join();
     if (h_mapped_embed_bf16_) { (void)hipHostFree(h_mapped_embed_bf16_); h_mapped_embed_bf16_ = nullptr; }
     d_mapped_embed_bf16_ = nullptr;
     host_embed_bf16_ = nullptr;
@@ -363,6 +368,8 @@ void Qwen4DecodeEngine::update_ngram_draft_table(
 }
 
 void Qwen4DecodeEngine::allocate_runtime_buffers() {
+    const int width = cfg_.max_decode_batch;
+    if (width < 1 || width > kMaxDecodeM) throw std::invalid_argument("Decode batch must be in [1,4]");
     HIP_CHECK(hipStreamCreate(&compute_stream_));
     HIP_CHECK(hipStreamCreate(&dma_stream_));
     HIP_CHECK(hipEventCreateWithFlags(&engram_ready_ev_, hipEventDisableTiming));
@@ -401,7 +408,7 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
 
     const int D = cfg_.hidden_size;
     const size_t hc_dim = static_cast<size_t>(cfg_.hc_count) * D;
-    constexpr size_t PM = static_cast<size_t>(kMaxPrefillM);  // 512
+    constexpr size_t PM = static_cast<size_t>(kMaxPrefillM);
     constexpr size_t DM = static_cast<size_t>(kMaxDecodeM);   // 4
 
     // Paged INT4 KV Cache + QSA Compressed Indexer Cache bounds (needed for arena sizing)
@@ -415,7 +422,6 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     const size_t hc_mix_bytes    = PM * hc_dim * sizeof(__half);
     const size_t idx_score_bytes = static_cast<size_t>(QsaConfig::kIdxScoreBatch) *
                                    static_cast<size_t>(max_compressed_blocks_) * sizeof(float);
-    const bool alias_idx_scores  = (idx_score_bytes <= 16ULL * 1024 * 1024);
 
     const size_t s_buf_bytes     = align_up(static_cast<size_t>(MoePrefillScratch::kMaxAssign) * D * sizeof(__half), 256);
     const size_t s_act_bytes     = align_up(static_cast<size_t>(MoePrefillScratch::kMaxAssign) * 512 * sizeof(__half), 256);
@@ -424,7 +430,9 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     const size_t sub_off_z       = align_up(sub_off_conv + qkv_conv_bytes, 256);
     const size_t sub_off_dn      = align_up(sub_off_z + z_bytes, 256);
     const size_t sub_off_hcm     = align_up(sub_off_dn + dn_out_bytes, 256);
-    const size_t tail_bytes      = alias_idx_scores ? std::max(hc_mix_bytes, idx_score_bytes) : hc_mix_bytes;
+    // Scoring runs between HC mixing operations. The MoE arena already
+    // reserves 64 MiB beyond the attention tensors at a 2048-row prefill.
+    const size_t tail_bytes      = std::max(hc_mix_bytes, idx_score_bytes);
     const size_t arena_bytes     = std::max(moe_arena_bytes, sub_off_hcm + tail_bytes);
     d_sublayer_arena_            = gpu_alloc<uint8_t>(arena_bytes);
 
@@ -463,7 +471,7 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     d_logits_        = gpu_alloc<__half>(DM * cfg_.vocab_size);
     d_partial_       = gpu_alloc<float>(DM * 16 * 8192);
     d_pos_ids_       = gpu_alloc<int32_t>(PM * 3);
-    d_step_meta_     = gpu_alloc<QsaStepMeta>(1);
+    d_step_meta_     = gpu_alloc<QsaStepMeta>(width);
     d_mtp_pos_ids_   = gpu_alloc<int32_t>(PM * 3);
     d_mtp_step_meta_ = gpu_alloc<QsaStepMeta>(1);
     d_mtp_chain_hid_ = gpu_alloc<__half>(hc_dim);
@@ -476,17 +484,17 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     d_samp_stage_ids_  = gpu_alloc<int32_t>(DM * kSampleStageBlocks * kSampleStageMaxK);
     d_seen_mask_   = gpu_alloc<uint8_t>(cfg_.vocab_size);
     HIP_CHECK(hipMemset(d_seen_mask_, 0, cfg_.vocab_size));
-    d_samp_meta_   = gpu_alloc<SamplingStepMeta>(1);
+    d_samp_meta_   = gpu_alloc<SamplingStepMeta>(width);
     d_draft_dists_ = gpu_alloc<SpecDraftDist>(3);
     d_verify_res_  = gpu_alloc<SpecVerifyResult>(1);
     HIP_CHECK(hipHostMalloc(&h_pinned_out_tok_, DM * sizeof(int32_t), hipHostMallocDefault));
-    HIP_CHECK(hipHostMalloc(&h_pinned_samp_meta_, sizeof(SamplingStepMeta), hipHostMallocDefault));
+    HIP_CHECK(hipHostMalloc(&h_pinned_samp_meta_, width * sizeof(SamplingStepMeta), hipHostMallocDefault));
     HIP_CHECK(hipHostMalloc(&h_pinned_draft_dists_, 3 * sizeof(SpecDraftDist), hipHostMallocDefault));
     HIP_CHECK(hipHostMalloc(&h_pinned_verify_res_, sizeof(SpecVerifyResult), hipHostMallocDefault));
     for (int s = 0; s < 2; ++s) {
         HIP_CHECK(hipHostMalloc(&h_pinned_embed_[s], PM * D * sizeof(__half), hipHostMallocDefault));
         HIP_CHECK(hipHostMalloc(&h_pinned_pos_ids_[s], PM * 3 * sizeof(int32_t), hipHostMallocDefault));
-        HIP_CHECK(hipHostMalloc(&h_pinned_step_meta_[s], sizeof(QsaStepMeta), hipHostMallocDefault));
+        HIP_CHECK(hipHostMalloc(&h_pinned_step_meta_[s], width * sizeof(QsaStepMeta), hipHostMallocDefault));
         HIP_CHECK(hipHostMalloc(&h_pinned_mtp_pos_ids_[s], PM * 3 * sizeof(int32_t), hipHostMallocDefault));
         HIP_CHECK(hipHostMalloc(&h_pinned_mtp_step_meta_[s], sizeof(QsaStepMeta), hipHostMallocDefault));
     }
@@ -535,9 +543,7 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     for (int i = 0; i < single_sel_cap; ++i) sel[static_cast<size_t>(i)] = i;
     HIP_CHECK(hipMemcpy(d_selected_blocks_, sel.data(),
                         static_cast<size_t>(single_sel_cap) * sizeof(int32_t), hipMemcpyHostToDevice));
-    d_idx_scores_ = alias_idx_scores
-        ? reinterpret_cast<float*>(d_sublayer_arena_ + sub_off_hcm)
-        : gpu_alloc<float>(static_cast<size_t>(QsaConfig::kIdxScoreBatch) * max_compressed_blocks_);
+    d_idx_scores_ = reinterpret_cast<float*>(d_sublayer_arena_ + sub_off_hcm);
 
     d_qsa_split_o_  = gpu_alloc<float>(DM * cfg_.qsa.num_q_heads * 32 * 256);
     d_qsa_split_ml_ = gpu_alloc<float>(DM * cfg_.qsa.num_q_heads * 32 * 2);
@@ -592,6 +598,11 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     recurrent_slab_bytes_ = slab_off;
     d_recurrent_slab_   = gpu_alloc<uint8_t>(recurrent_slab_bytes_);
     d_recurrent_backup_ = gpu_alloc<uint8_t>(recurrent_slab_bytes_);
+    if (width > 1) {
+        d_lane_states_ = gpu_alloc<uint8_t>(width * recurrent_slab_bytes_);
+        d_lane_pages_ = gpu_alloc<int32_t>(width * max_kv_pages_);
+        d_lane_seen_ = gpu_alloc<uint8_t>(width * cfg_.vocab_size);
+    }
     HIP_CHECK(hipMemset(d_recurrent_slab_, 0, recurrent_slab_bytes_));
 
     d_ple_conv_state_ = reinterpret_cast<__half*>(d_recurrent_slab_ + ple_conv_off);
@@ -1044,6 +1055,18 @@ inline void fill_meta_and_pos_3d(
 }
 }  // namespace
 
+void Qwen4DecodeEngine::stage_independent_positions(const BatchLane* lanes, int M) {
+    auto* positions = h_pinned_pos_ids_[0];
+    auto* meta = h_pinned_step_meta_[0];
+    for (int i = 0; i < M; ++i) {
+        fill_meta_and_pos_3d(positions + 3 * i, meta + i, lanes[i].pos, 1, 0, {}, 0, cfg_.qsa);
+    }
+    HIP_CHECK(hipMemcpyAsync(d_pos_ids_, positions, M * 3 * sizeof(int32_t),
+                             hipMemcpyHostToDevice, compute_stream_));
+    HIP_CHECK(hipMemcpyAsync(d_step_meta_, meta, M * sizeof(QsaStepMeta),
+                             hipMemcpyHostToDevice, compute_stream_));
+}
+
 void Qwen4DecodeEngine::stage_step_meta_and_pos(
     int start_pos, int M, hipStream_t stream, int slot, int rope_shift)
 {
@@ -1086,9 +1109,9 @@ void Qwen4DecodeEngine::stage_sampling_meta(
     int32_t suppress_tok,
     int num_cand_tokens,
     const int32_t* cand_tokens,
-    hipStream_t stream)
+    hipStream_t stream, int row)
 {
-    SamplingStepMeta& meta = *h_pinned_samp_meta_;
+    SamplingStepMeta& meta = h_pinned_samp_meta_[row];
     if (sampling != nullptr) {
         meta.temperature        = sampling->temperature;
         meta.top_p              = sampling->top_p;
@@ -1115,7 +1138,7 @@ void Qwen4DecodeEngine::stage_sampling_meta(
     for (int i = 0; i < 4; ++i) {
         meta.cand_tokens[i] = (i < n_cand && cand_tokens != nullptr) ? cand_tokens[i] : -1;
     }
-    HIP_CHECK(hipMemcpyAsync(d_samp_meta_, h_pinned_samp_meta_,
+    HIP_CHECK(hipMemcpyAsync(d_samp_meta_ + row, &meta,
                              sizeof(SamplingStepMeta), hipMemcpyHostToDevice, stream));
 }
 
@@ -1641,11 +1664,18 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         }
     }
 
-    // Release uploaded language/vision shard pages (~14.6 GiB) BEFORE mounting Engram
-    // so full-table RAM Engram never overlaps with dead language shard mappings!
+    // Unmap all uploaded tensors before mounting the RAM Engram table.
+    // The clean file pages are now reclaimable. Evicting them from the OS
+    // cache can overlap startup without retaining the 14 GiB mapping.
     if (h_mapped_embed_bf16_ != nullptr) {
-        owned_repo_->release_pages();
-        owned_repo_.reset();
+        owned_repo_->unmap_shards();
+        try {
+            release_shards_ = std::jthread([old = std::move(owned_repo_)] {
+                old->release_pages();
+            });
+        } catch (const std::system_error&) {
+            // No thread available. The kernel can reclaim the unmapped pages.
+        }
     }
 
     if (engram_total_rows > 0) {
@@ -1846,9 +1876,19 @@ void Qwen4DecodeEngine::run_layer_batch(
     float* dn_state, __half* conv_state,
     Int4Group32* k_pages, Int4Group32* v_pages,
     Int8Vec128* idx_k_cache, QsaIndexerTailState* idx_k_tail,
-    hipStream_t stream, bool use_devpos, bool per_tok_qsa)
+    hipStream_t stream, bool use_devpos, bool per_tok_qsa, bool independent)
 {
     const int D = cfg_.hidden_size;
+    // Projections and experts can always share weights. Recurrent kernels must
+    // distinguish M consecutive tokens from M single-token requests.
+    const size_t stride = independent ? recurrent_slab_bytes_ : 0;
+    const int sequences = independent ? M : 1;
+    const int rows = independent ? 1 : M;
+    auto state = [&]<typename T>(T* ptr, int i = 0) -> T* {
+        if (!independent || !ptr) return ptr;
+        const size_t offset = reinterpret_cast<uint8_t*>(ptr) - d_recurrent_slab_;
+        return reinterpret_cast<T*>(d_lane_states_ + stride * i + offset);
+    };
 
     if (l == cfg_.ple_layer_id && engram_ != nullptr && ple_.loaded) {
         if (ple_.key_proj_fp16 != nullptr) {
@@ -1858,11 +1898,14 @@ void Qwen4DecodeEngine::run_layer_batch(
             exl3_gemv_forward(ple_.key_proj,   d_engram_vec_, d_ple_key_, d_x_rot_, d_partial_, M, stream);
             exl3_gemv_forward(ple_.value_proj, d_engram_vec_, d_ple_val_, d_x_rot_, d_partial_, M, stream);
         }
-        ple_qwen4_fuse_fp16(
-            d_streams_, d_ple_key_, d_ple_val_,
-            ple_.norm_query_w, ple_.norm_key_w, ple_.norm_conv_w,
-            ple_.conv1d_w, d_ple_conv_state_,
-            M, cfg_.hc_count, D, cfg_.rms_eps, stream);
+        for (int i = 0; i < sequences; ++i) {
+            const int offset = i * cfg_.hc_count * D;
+            ple_qwen4_fuse_fp16(
+                d_streams_ + offset, d_ple_key_ + offset, d_ple_val_ + i * D,
+                ple_.norm_query_w, ple_.norm_key_w, ple_.norm_conv_w,
+                ple_.conv1d_w, state(d_ple_conv_state_, i),
+                rows, cfg_.hc_count, D, cfg_.rms_eps, stream);
+        }
     }
 
     const bool fuse_entry_inject = (l > 0) && (l != cfg_.ple_layer_id);
@@ -1871,7 +1914,7 @@ void Qwen4DecodeEngine::run_layer_batch(
 
     if (!lw.is_full_attn) {
         const auto& la = lw.linear_attn;
-        VerifyLayer* log = (d_verify_layers_ && use_devpos && l >= 0 && M > 1 && M <= kMaxDecodeM)
+        VerifyLayer* log = (!independent && d_verify_layers_ && use_devpos && l >= 0 && M > 1 && M <= kMaxDecodeM)
             ? d_verify_layers_ + l : nullptr;
         if (M <= kMaxDecodeM && (la.in_proj_qkv.bpw == 6 || la.in_proj_qkv.bpw == 5) &&
             la.in_proj_z.bpw == la.in_proj_qkv.bpw &&
@@ -1881,27 +1924,30 @@ void Qwen4DecodeEngine::run_layer_batch(
             cfg_.deltanet.num_v_heads == 32) {
             exl3_deltanet_in_proj_fused_fp16(
                 la.in_proj_qkv, la.in_proj_z, la.in_proj_a_w, la.in_proj_b_w,
-                la.conv1d_w, conv_state, d_x_norm_,
-                d_qkv_conv_, d_z_, d_a_, d_b_, M, stream, log ? log->first_qkv : nullptr);
+                la.conv1d_w, state(conv_state), d_x_norm_,
+                d_qkv_conv_, d_z_, d_a_, d_b_, M, stream, log ? log->first_qkv : nullptr, stride);
         } else {
             exl3_gemv_forward(la.in_proj_qkv, d_x_norm_, d_qkv_, d_x_rot_, d_partial_, M, stream);
             exl3_gemv_forward(la.in_proj_z,   d_x_norm_, d_z_,   d_x_rot_, d_partial_, M, stream);
             if (log && M == 4) {
                 HIP_CHECK(hipMemcpyAsync(log->first_qkv, d_qkv_, 8192 * sizeof(__half), hipMemcpyDeviceToDevice, stream));
             }
-            deltanet_conv1d_silu_batch(d_qkv_, la.conv1d_w, conv_state, d_qkv_conv_, M, 8192, stream);
+            for (int i = 0; i < sequences; ++i) {
+                deltanet_conv1d_silu_batch(d_qkv_ + i * 8192, la.conv1d_w, state(conv_state, i),
+                                           d_qkv_conv_ + i * 8192, rows, 8192, stream);
+            }
             deltanet_proj_ab_fp16(d_x_norm_, la.in_proj_a_w, la.in_proj_b_w,
                                   d_a_, d_b_, M, D, cfg_.deltanet.num_v_heads, stream);
         }
         deltanet_recurrent_decode_batch(
             d_qkv_conv_, d_z_, d_a_, d_b_, la.A_log, la.dt_bias, la.norm_w,
-            dn_state, d_dn_out_, M, cfg_.deltanet, stream,
-            nullptr, nullptr, nullptr, log ? log->updates : nullptr);
+            state(dn_state), d_dn_out_, M, cfg_.deltanet, stream,
+            nullptr, nullptr, nullptr, log ? log->updates : nullptr, stride);
         exl3_gemv_forward(la.out_proj, d_dn_out_, d_sub_out_, d_x_rot_, d_partial_, M, stream);
     } else {
         const auto& fa = lw.full_attn;
         const bool has_idx = (fa.has_indexer && idx_k_cache != nullptr && idx_k_tail != nullptr);
-        const bool per_tok_sel = (M > 1) && has_idx &&
+        const bool per_tok_sel = (rows > 1) && has_idx &&
                                  (use_devpos ? per_tok_qsa : (((pos + M) >> 2) > cfg_.qsa.indexer_block_budget));
         const int idx_score_stride = per_tok_sel ? max_compressed_blocks_ : 0;
         const int attn_sel_stride  = per_tok_sel ? (cfg_.qsa.indexer_block_budget + 1) : 0;
@@ -1927,35 +1973,42 @@ void Qwen4DecodeEngine::run_layer_batch(
                 exl3_gemv_forward(fa.index_qk_proj, d_x_norm_, d_idx_qk_, d_x_rot_, d_partial_, M, stream);
             }
         }
-        qsa_prep_qkv_append_fused_fp16(
-            d_q_raw_, d_k_, d_v_, fa.q_norm, fa.k_norm, d_pos_ids_, d_page_table_,
-            use_devpos ? d_step_meta_ : nullptr, pos, M, d_q_, d_attn_gate_, k_pages, v_pages,
-            cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
-        if (has_idx) {
-            qsa_indexer_step_devpos(
-                d_idx_qk_, fa.idx_q_norm, fa.idx_k_norm, d_pos_ids_, d_page_table_,
-                use_devpos ? d_step_meta_ : nullptr, use_devpos ? 0 : pos, M,
-                idx_k_tail, idx_k_cache, d_idx_q_scratch_,
-                d_idx_scores_, d_selected_blocks_, cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream,
-                idx_score_stride);
-        }
-        if (use_devpos) {
-            qsa_sparse_flash_decode_int4_batch_devpos(
-                d_q_, d_page_table_, k_pages, v_pages,
-                d_selected_blocks_, d_step_meta_, M,
-                d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_,
-                cfg_.qsa, 32, stream, d_attn_gate_, attn_sel_stride);
-        } else {
-            int seq_len = pos + 1;
-            int max_seq = pos + M;
-            int complete_groups = max_seq / cfg_.qsa.indexer_compress_ratio;
-            bool has_tail = ((max_seq % cfg_.qsa.indexer_compress_ratio) != 0);
-            int num_sel = std::min(complete_groups, cfg_.qsa.indexer_block_budget) + (has_tail ? 1 : 0);
-            qsa_sparse_flash_decode_int4_batch(
-                d_q_, d_page_table_, k_pages, v_pages,
-                d_selected_blocks_, num_sel, seq_len, M,
-                d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_,
-                cfg_.qsa, 32, stream, d_attn_gate_, attn_sel_stride);
+        // Each request uses its own paged KV table, positions and indexer
+        // tail. Reuse attention scratch in stream order within the graph.
+        for (int i = 0; i < sequences; ++i) {
+            const auto* pages = independent ? d_lane_pages_ + i * max_kv_pages_ : d_page_table_;
+            const auto* meta = use_devpos ? d_step_meta_ + i : nullptr;
+            auto* q = d_q_ + i * 4096;
+            auto* gate = d_attn_gate_ + i * 4096;
+            qsa_prep_qkv_append_fused_fp16(
+                d_q_raw_ + i * 8192, d_k_ + i * 512, d_v_ + i * 512, fa.q_norm, fa.k_norm,
+                d_pos_ids_ + i * 3, pages, meta, pos, rows, q, gate, k_pages, v_pages,
+                cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
+            if (has_idx) {
+                qsa_indexer_step_devpos(
+                    d_idx_qk_ + i * 640, fa.idx_q_norm, fa.idx_k_norm, d_pos_ids_ + i * 3, pages,
+                    meta, use_devpos ? 0 : pos, rows,
+                    state(idx_k_tail, i), idx_k_cache, d_idx_q_scratch_,
+                    d_idx_scores_, d_selected_blocks_, cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream,
+                    idx_score_stride);
+            }
+            if (use_devpos) {
+                qsa_sparse_flash_decode_int4_batch_devpos(
+                    q, pages, k_pages, v_pages, d_selected_blocks_, meta, rows,
+                    d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_ + i * 4096,
+                    cfg_.qsa, 32, stream, gate, attn_sel_stride);
+            } else {
+                int seq_len = pos + 1;
+                int max_seq = pos + M;
+                int complete_groups = max_seq / cfg_.qsa.indexer_compress_ratio;
+                bool has_tail = ((max_seq % cfg_.qsa.indexer_compress_ratio) != 0);
+                int num_sel = std::min(complete_groups, cfg_.qsa.indexer_block_budget) + (has_tail ? 1 : 0);
+                qsa_sparse_flash_decode_int4_batch(
+                    d_q_, d_page_table_, k_pages, v_pages,
+                    d_selected_blocks_, num_sel, seq_len, M,
+                    d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_,
+                    cfg_.qsa, 32, stream, d_attn_gate_, attn_sel_stride);
+            }
         }
         exl3_gemv_forward(fa.o_proj, d_attn_out_, d_sub_out_, d_x_rot_, d_partial_, M, stream);
     }
@@ -2242,7 +2295,9 @@ void Qwen4DecodeEngine::run_mtp_draft_devpos(
         sample_and_export_draft_dist_fp16(
             d_logits_, d_seen_mask_, cfg_.vocab_size,
             d_samp_meta_, cand_offset, d_out_draft, d_out_tok, stream,
-            d_samp_stage_vals_, d_samp_stage_ids_);
+            d_samp_stage_vals_, d_samp_stage_ids_,
+            mtp_shortlist_.scratch ? mtp_shortlist_.scratch->selected : nullptr,
+            mtp_shortlist_.blocks);
     }
 }
 
@@ -2465,18 +2520,11 @@ int32_t Qwen4DecodeEngine::sample_from_stream_row(
         exl3_gemv_argmax_forward(lm_head_, d_x_norm_, nullptr, d_x_rot_,
                                  d_argmax_vals_, d_argmax_ids_, h_pinned_out_tok_, 1, compute_stream_);
     } else {
+        stage_sampling_meta(sampling, step_rng_salt, suppress_tok_id, 0, nullptr, compute_stream_);
         exl3_gemv_forward(lm_head_, d_x_norm_, d_logits_, d_x_rot_, nullptr, 1, compute_stream_);
-        if (suppress_tok_id >= 0) {
-            sampling_suppress_token_fp16(d_logits_, suppress_tok_id, cfg_.vocab_size, compute_stream_);
-        }
-        if (need_sampler) {
-            sample_logits_fp16(d_logits_, d_seen_mask_, cfg_.vocab_size,
-                               *sampling, step_rng_salt, h_pinned_out_tok_,
-                               d_argmax_vals_, d_argmax_ids_, compute_stream_);
-        } else {
-            argmax_fp16(d_logits_, cfg_.vocab_size, h_pinned_out_tok_,
-                        d_argmax_vals_, d_argmax_ids_, compute_stream_);
-        }
+        sample_logits_devmeta_fp16(d_logits_, d_seen_mask_, cfg_.vocab_size,
+                                   d_samp_meta_, h_pinned_out_tok_, compute_stream_,
+                                   d_samp_stage_vals_, d_samp_stage_ids_);
     }
 
     HIP_CHECK(hipStreamSynchronize(compute_stream_));
@@ -2491,11 +2539,9 @@ void Qwen4DecodeEngine::prefill_chunk_wmma(
 
     int bucket = -1;
     if (use_hip_graph) {
-        if (M == 32)       bucket = 0;
-        else if (M == 64)  bucket = 1;
-        else if (M == 128) bucket = 2;
-        else if (M == 256) bucket = 3;
-        else if (M == 512) bucket = 4;
+        for (int b = 0; b < kNumPrefillBuckets; ++b) {
+            if (M == kPrefillBuckets[b]) bucket = b;
+        }
     }
 
     if (engram_ != nullptr) {
@@ -2582,6 +2628,15 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
     const GenerateOptions& opts,
     const std::function<void(int32_t)>& on_token)
 {
+    return generate_impl(prompt_ids, opts, on_token, nullptr);
+}
+
+GenerateResult Qwen4DecodeEngine::generate_impl(
+    const std::vector<int32_t>& prompt_ids,
+    const GenerateOptions& opts,
+    const std::function<void(int32_t)>& on_token,
+    BatchLane* lane)
+{
     GenerateResult res;
     if (prompt_ids.empty()) return res;
     res.prompt_tokens = prompt_ids.size();
@@ -2622,9 +2677,20 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
     }
 
     const bool use_pc = opts.use_prefix_cache && prefix_cache_.is_enabled();
+    const size_t reserved = static_cast<size_t>(std::max(0, opts.max_new_tokens)) + kMaxDecodeM;
+    const size_t context = lane ? lane->context_limit : static_cast<size_t>(cfg_.max_seq_len);
+    if (reserved > context || prompt_ids.size() > context - reserved) {
+        throw std::runtime_error("generate_with_stats: sequence length exceeds max_seq_len");
+    }
     ReconciledPrompt reconciled;
     if (use_pc) {
         reconciled = prefix_cache_.reconcile_thinking_effort(*cache_prompt_ptr);
+        // Replaying a prior turn's hidden effort directive can increase the
+        // physical prefix. A valid client request takes precedence over reuse.
+        if (reconciled.effective_ids.size() > context - reserved) {
+            reconciled = {};
+            reconciled.effective_ids = *cache_prompt_ptr;
+        }
     } else {
         reconciled.effective_ids = *cache_prompt_ptr;
     }
@@ -2677,10 +2743,8 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
         active_rope_delta_ = 0;
     }
 
-    const int max_total_tokens = static_cast<int>(exec_ids.size()) + std::max(0, opts.max_new_tokens) + 4;
-    if (max_total_tokens > cfg_.max_seq_len) {
-        throw std::runtime_error("generate_with_stats: sequence length exceeds max_seq_len");
-    }
+    const int max_total_tokens = static_cast<int>(exec_ids.size() + reserved);
+    if (lane) page_table_is_identity_ = false;
 
     // Step-0 </think> suppression guard ONLY when splicing onto a raw "off"-rooted cache entry
     const int32_t step0_suppress_tok =
@@ -2733,20 +2797,36 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
 
         match.replay_complete = false;
         prefix_cache_.restore(match, prompt_ids.size(), d_recurrent_slab_, d_page_table_, compute_stream_);
-        const int needed_pages = (max_total_tokens + cfg_.qsa.page_tokens - 1) / cfg_.qsa.page_tokens;
-        prefix_cache_.ensure_active_pages(needed_pages, d_page_table_, compute_stream_);
         start_pos = match.matched_tokens;
         res.cached_tokens = reconciled.effort_spliced
             ? std::min(prompt_ids.size(), reconciled.logical_cached_tokens)
             : std::min(prompt_ids.size(), start_pos);
         res.cache_tier = match.tier;
     } else {
+        // Bypass lookup and saves, but keep using the allocator while saved
+        // pages exist. Identity-mapped writes would silently corrupt them.
+        prefix_cache_.wait_pending_snapshot_dma();
         prefix_cache_.invalidate_live_state();
-        if (!page_table_is_identity_) {
-            restore_identity_page_table();
-        }
         HIP_CHECK(hipMemsetAsync(d_recurrent_slab_, 0, recurrent_slab_bytes_, compute_stream_));
     }
+
+    // Tool calls often set a large output cap but stop after a few tokens.
+    // Allocate the prompt first, then grow by four pages at a time instead
+    // of evicting unrelated snapshots for the entire unused output budget.
+    const int page_size = cfg_.qsa.page_tokens;
+    int covered = max_total_tokens;
+    if (!page_table_is_identity_) {
+        const int pages = (static_cast<int>(exec_ids.size()) + page_size - 1) / page_size;
+        prefix_cache_.ensure_active_pages(pages, d_page_table_, compute_stream_);
+        covered = pages * page_size;
+    }
+    auto ensure_decode_room = [&](int next_pos) {
+        if (next_pos + kMaxDecodeM <= covered) return;
+        const int end = std::min(max_total_tokens, next_pos + 4 * page_size);
+        const int pages = (end + page_size - 1) / page_size;
+        prefix_cache_.ensure_active_pages(pages, d_page_table_, compute_stream_);
+        covered = pages * page_size;
+    };
 
     if (use_pen && d_seen_mask_ != nullptr) {
         HIP_CHECK(hipMemsetAsync(d_seen_mask_, 0, cfg_.vocab_size, compute_stream_));
@@ -2767,7 +2847,9 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
             bool is_priority;
         };
         std::vector<CpItem> cps;
-        if (use_pc) {
+        const bool prompt_has_think_tail =
+            !exec_ids.empty() && (exec_ids.back() == 248068 || exec_ids.back() == 248069);
+        if (use_pc && prefix_cache_.config().max_snapshots > 0) {
             auto is_standalone_effort_boundary = [&](size_t cp) -> bool {
                 // Standalone "<|im_start|>system\nReasoning effort is set to {level}.<|im_end|>[\n]" is 13..15 tokens
                 const size_t scan_lo = (cp > 16) ? (cp - 16) : 0;
@@ -2779,9 +2861,6 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 }
                 return false;
             };
-
-            const bool prompt_has_think_tail =
-                !exec_ids.empty() && (exec_ids.back() == 248068 || exec_ids.back() == 248069);
 
             auto add_filtered_boundaries = [&](const std::vector<size_t>& raw_b) {
                 size_t prev_kept = start_pos;
@@ -2822,6 +2901,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 add_filtered_boundaries(auto_b);
             }
 
+            const bool chat_boundaries = prompt_has_think_tail && !cps.empty();
             const size_t interval = prefix_cache_.config().checkpoint_interval;
             // Only emit periodic interval checkpoints when no semantic ChatML boundaries exist
             // (unstructured raw completions), preventing mid-system-prompt snapshots from evicting turns!
@@ -2851,6 +2931,97 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 }
             }
             cps.swap(dedup);
+
+            // Each intermediate snapshot splits a WMMA prefill and transfers
+            // a full recurrent slab. A long replay used to save every message
+            // only to evict nearly all of them during the very same request.
+            if (chat_boundaries) {
+                const size_t slots = prefix_cache_.config().max_snapshots;
+                std::vector<CpItem> keep;
+                auto select = [&](size_t idx) {
+                    if (keep.size() + 1 >= slots) return;
+                    const auto cp = cps[idx];
+                    for (const auto& other : keep) {
+                        if (cp.pos == other.pos) return;
+                    }
+                    keep.push_back(cp);
+                };
+
+                // Qwen4 ChatML boundary token IDs used to identify stable
+                // system/tool prefixes, tool-call ends, and thinking blocks.
+                constexpr int32_t kImStart      = 248045;  // <|im_start|>
+                constexpr int32_t kSystemRole   = 8678;    // "system"
+                constexpr int32_t kReasonPrefix = 24342;   // "Reason"
+                constexpr int32_t kToolCallEnd  = 248059;  // </tool_call>
+                constexpr int32_t kNewline      = 198;     // "\n"
+                constexpr int32_t kThinkStart   = 248068;  // <think>
+                constexpr int32_t kThinkEnd     = 248069;  // </think>
+
+                // Consecutive system/tool declarations form the stable root.
+                // Stop before the turn-specific reasoning directive.
+                if (start_pos == 0 && exec_ids.size() >= 3 &&
+                    exec_ids[0] == kImStart && exec_ids[1] == kSystemRole) {
+                    size_t root = 0;
+                    while (root + 1 < cps.size()) {
+                        const auto next = cps[root].pos;
+                        if (next + 3 >= exec_ids.size() || exec_ids[next] != kImStart ||
+                            exec_ids[next + 1] != kSystemRole || exec_ids[next + 3] == kReasonPrefix) break;
+                        ++root;
+                    }
+                    select(root);
+                    if (root && cps[0].pos >= 512) select(0);
+                }
+                // Tool results can change on retry. Even short calls need a
+                // checkpoint after </tool_call><|im_end|>\n so the call stays
+                // reusable and its prefill is independent of the result.
+                if (cps.size() > 1) {
+                    const size_t before_turn = cps.size() - 2;
+                    const size_t end = cps[before_turn].pos;
+                    const bool tool_call = end >= 3 && exec_ids[end - 3] == kToolCallEnd &&
+                                           exec_ids[end - 2] == opts.im_end_id && exec_ids[end - 1] == kNewline;
+                    if (tool_call || end >= start_pos + 64) select(before_turn);
+                }
+                // A client can strip reasoning from history, including on
+                // the turn after switching thinking off. A snapshot ending
+                // in <think></think> cannot match that normalized history.
+                // Scan only the short suffix that would otherwise skip the
+                // last message boundary to save a five-token prefill pass.
+                const size_t last = cps.back().pos;
+                bool keep_turn = exec_ids.back() == kThinkStart || last >= start_pos + 64;
+                // The cache hit can already include the opening <think>.
+                for (size_t j = std::max<size_t>(1, start_pos); !keep_turn && j < last; ++j) {
+                    keep_turn = exec_ids[j] == kThinkEnd && exec_ids[j - 1] != kThinkStart;
+                }
+                if (keep_turn) select(cps.size() - 1);
+
+                // A new question can follow a large unchanged document inside
+                // the same message. Keep one interior state, also covering a
+                // document followed by a short client reminder. Use an existing
+                // full WMMA chunk boundary so cold prefill keeps its tile shapes.
+                if (interval && opts.visual_spans.empty() && keep.size() + 1 < slots) {
+                    for (size_t i = 0; i < std::min<size_t>(cps.size(), 2); ++i) {
+                        const size_t n = cps.size() - i;
+                        const size_t end = cps[n - 1].pos;
+                        const size_t begin = n > 1 ? cps[n - 2].pos : start_pos;
+                        if (end - begin < 3072) continue;
+                        size_t base = start_pos;
+                        for (const auto& cp : keep) {
+                            if (cp.pos < end) base = std::max(base, cp.pos);
+                        }
+                        const size_t tail = std::max<size_t>(interval, 512);
+                        if (tail >= end - begin) continue;
+                        const size_t pos = base + (end - base - tail) / kMaxPrefillM * kMaxPrefillM;
+                        if (pos >= begin + kMaxPrefillM) {
+                            keep.push_back({pos, false});
+                            break;
+                        }
+                    }
+                }
+                std::sort(keep.begin(), keep.end(), [](const auto& a, const auto& b) {
+                    return a.pos < b.pos;
+                });
+                cps.swap(keep);
+            }
         }
 
         const size_t full_len = exec_ids.size();
@@ -2922,9 +3093,10 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 }
 
                 int prefill_slot = 0;
-                // On gfx1201 WMMA overtakes repeated M=4 decode near 20 rows.
+                // On gfx1201 a fourth M=4 decode costs more than one WMMA pass,
+                // especially for short follow-ups beyond the dense attention window.
                 // Take the entire remainder when it fits to avoid a slow decode tail.
-                while (seg_end - i >= 21) {
+                while (seg_end - i >= 13) {
                     if (opts.should_abort && opts.should_abort()) {
                         HIP_CHECK(hipStreamSynchronize(compute_stream_));
                         prefix_cache_.invalidate_live_state();
@@ -3021,7 +3193,12 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
         }
         res.prefilled_tokens = exec_ids.size() - start_pos;
 
-        if (use_pc) {
+        // A sampled prompt cannot replay its first token. If we already
+        // saved the last turn, another snapshot for the 4–5 token assistant
+        // header wastes a slot and can evict the shared tools and system text.
+        const bool sampled_header = !is_deterministic && prompt_has_think_tail &&
+                                    !cps.empty() && full_len - cps.back().pos <= 5;
+        if (use_pc && !sampled_header) {
             prefix_cache_.save_snapshot(cache_exec_ids.data(), cache_exec_ids.size(), d_recurrent_slab_,
                                         /*is_priority_boundary=*/false,
                                         /*has_next_tok=*/is_deterministic, next_tok,
@@ -3043,6 +3220,19 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
     bool aborted = false;
 
     const bool use_spec = opts.use_speculative_decode && opts.use_hip_graph;
+
+    // Yield only at a committed boundary with one emitted token pending.
+    // Keep the normal speculative loop and live cache until another job fits.
+    auto suspend = [&] {
+        const int pages = (max_total_tokens + page_size - 1) / page_size;
+        if (!lane->join_batch(pages)) return false;
+        lane->reserved_pages = pages;
+        lane->prev2 = live_seq.size() >= 2 ? live_seq[live_seq.size() - 2] : cfg_.eos_token_id;
+        lane->prev1 = live_seq.back();
+        lane->pos = pos;
+        lane->rng_step = rng_step;
+        return true;
+    };
 
     if (!use_spec) {
         // Classic M=1 autoregressive decode (stochastic sampling or non-graph mode)
@@ -3070,6 +3260,8 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 break;
             }
 
+            if (lane && suspend()) return res;
+            ensure_decode_room(pos);
             if (use_pen && d_seen_mask_ != nullptr) {
                 sampling_mark_seen_token(d_seen_mask_, t0, cfg_.vocab_size, compute_stream_);
             }
@@ -3135,6 +3327,8 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
             }
             const int rem = opts.max_new_tokens - static_cast<int>(res.tokens.size());
             const int V = static_cast<int>(pending_valid.size());
+            if (lane && V == 1 && suspend()) return res;
+            ensure_decode_room(pos);
 
             // Replay verified rows only when partial commits are unavailable.
             if (V >= 2) {
@@ -3396,6 +3590,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
 
             int accepted = 0;
             int32_t next_verified = 0;
+            const auto verify_start = std::chrono::steady_clock::now();
             if (is_deterministic) {
                 exec_decode_batch_devpos(w2, w1, w0, pos, M, OutputHeadMode::kArgmax, /*use_hip_graph=*/true);
                 HIP_CHECK(hipStreamSynchronize(compute_stream_));
@@ -3431,6 +3626,18 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 rng_step += static_cast<uint64_t>(accepted + 1);
             }
 
+            // Both verification paths already synchronize to read the decision.
+            res.verification_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - verify_start).count();
+            ++res.verification_steps;
+            if (used_mtp) {
+                for (int j = 0; j < K; ++j) {
+                    auto& counts = res.mtp_positions[j];
+                    ++counts.proposed;
+                    counts.reached += accepted >= j;
+                    counts.accepted += accepted > j;
+                }
+            }
             res.speculative_accepted += static_cast<size_t>(accepted);
             spec_accepted_total_ += static_cast<uint64_t>(accepted);
             spec_cooldown = (accepted == 0) ? 3 : 0;
@@ -3606,7 +3813,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
     }
 
     if (use_pc) {
-        if (aborted && !live_has_next) {
+        if (aborted) {
             prefix_cache_.invalidate_live_state();
         } else {
             std::vector<int32_t> cache_live_seq = cache_exec_ids;
@@ -3615,17 +3822,18 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                                       live_seq.begin() + static_cast<std::ptrdiff_t>(exec_ids.size()),
                                       live_seq.end());
             }
-            if (!aborted && is_deterministic && !res.tokens.empty()) {
+            if (is_deterministic && !res.tokens.empty()) {
                 prefix_cache_.record_deterministic_continuation(
                     cache_exec_ids.data(), cache_exec_ids.size(), res.tokens, hit_stop_token);
             }
-            if (!aborted && cache_live_seq.size() > cache_exec_ids.size() + 2) {
+            if (cache_live_seq.size() > cache_exec_ids.size() + 2) {
                 prefix_cache_.save_snapshot(cache_live_seq.data(), cache_live_seq.size(), d_recurrent_slab_,
                                             /*is_priority_boundary=*/hit_stop_token,
                                             live_has_next, live_next, compute_stream_, is_deterministic,
                                             d_recurrent_backup_, dma_stream_);
             }
-            prefix_cache_.set_live_state(std::move(cache_live_seq), live_has_next, live_next, is_deterministic);
+            prefix_cache_.set_live_state(std::move(cache_live_seq), live_has_next, live_next,
+                                         is_deterministic, cache_exec_ids.size());
         }
     }
 
@@ -3656,7 +3864,7 @@ DecodeTimings Qwen4DecodeEngine::benchmark_decode(
 {
     active_pos_ids_3d_.clear();
     active_rope_delta_ = 0;
-    prefix_cache_.invalidate_live_state();
+    prefix_cache_.clear_all();
     if (!page_table_is_identity_) {
         restore_identity_page_table();
     }

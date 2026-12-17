@@ -1,3 +1,4 @@
+#include "core/prefill.hpp"
 #include "cache/prefix_cache.hpp"
 #include "core/hip_graph.hpp"
 #include "core/hip_utils.hpp"
@@ -149,6 +150,8 @@ bool test_mtp_shortlist() {
     auto* d_meta = alloc.operator()<SamplingStepMeta>(1, &meta);
     auto* d_dist = alloc.operator()<SpecDraftDist>(1);
     auto* d_tok = alloc.operator()<int32_t>(1);
+    auto* d_sv = alloc.operator()<float>(kSampleStageBlocks * kSampleStageMaxK);
+    auto* d_si = alloc.operator()<int32_t>(kSampleStageBlocks * kSampleStageMaxK);
     hipStream_t stream;
     HIP_CHECK(hipStreamCreate(&stream));
     list.build(head, d_slab, d_rot, stream);
@@ -212,6 +215,30 @@ bool test_mtp_shortlist() {
             sum += draft.probs[i];
         }
         ok &= std::abs(sum - 1.0f) < 1e-5f;
+
+        // Compare the actual MTP proposal distribution with a full scan of
+        // the same masked head, including tiny, uneven and maximum shortlists.
+        for (int width : {1, 31, 128, 256, 257}) {
+            list.blocks = width;
+            list.project(head, d_x, d_logits, stream);
+            auto proposal = [&](bool compact) {
+                sample_and_export_draft_dist_fp16(d_logits, nullptr, N, d_meta, 0, d_dist, d_tok,
+                                                  stream, d_sv, d_si, compact ? list.scratch->selected : nullptr,
+                                                  width);
+                SpecDraftDist out;
+                HIP_CHECK(hipStreamSynchronize(stream));
+                HIP_CHECK(hipMemcpy(&out, d_dist, sizeof(out), hipMemcpyDeviceToHost));
+                return out;
+            };
+            const auto full = proposal(false);
+            const auto sparse = proposal(true);
+            ok &= full.draft_token == sparse.draft_token && full.count == sparse.count &&
+                  full.p_draft == sparse.p_draft;
+            for (int t = 0; t < full.count; ++t) {
+                ok &= full.ids[t] == sparse.ids[t] && full.probs[t] == sparse.probs[t];
+            }
+        }
+        list.blocks = 31;
     }
     graph.reset();
     HIP_CHECK(hipStreamDestroy(stream));
@@ -411,7 +438,7 @@ bool test_qsa_wmma_indexer_parity_and_speed() {
     return all_ok;
 }
 
-bool test_deltanet_prefill_tile16_M512() {
+bool test_deltanet_prefill_tile16(int M) {
     std::mt19937 rng(808);
     std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
     std::uniform_real_distribution<float> sdist(-0.3f, 0.3f);
@@ -419,7 +446,6 @@ bool test_deltanet_prefill_tile16_M512() {
     DeltaNetConfig cfg;
     const int H = cfg.num_v_heads;  // 32
     const int D = cfg.head_dim;     // 128
-    const int M = 512;
 
     float *d_A_log = nullptr, *d_dt_bias = nullptr;
     __half *d_norm_w = nullptr;
@@ -516,7 +542,7 @@ bool test_deltanet_prefill_tile16_M512() {
     check_metrics(out_r, out_t, true, out_rel, out_cos);
     check_metrics(st_r, st_t, false, st_rel, st_cos);
 
-    // Warmup + benchmark tile16 M=512
+    // Warmup + benchmark tile16
     deltanet_recurrent_decode_batch(
         d_qkv, d_z, d_a, d_b, d_A_log, d_dt_bias, d_norm_w,
         d_st_tile16, d_out_tile16, M, cfg, nullptr, d_qk_sc, d_o_sc, d_ab_sc);
@@ -629,6 +655,38 @@ bool test_prefix_cache_cow_idx_and_async_save() {
     std::printf("[PREFIX_COW]    async_dma + fused_cow (k/v + idx_k_cache) -> new_page=%d %s\n",
                 new_tail, ok ? "PASS" : "FAIL");
 
+    // A greedy request may extend a sampled prefix but cannot borrow its
+    // sampled next token. A shorter input must never replay prompt text.
+    pc.clear_all();
+    pc.ensure_active_pages(max_pages, d_pt, comp_s);
+    pc.save_snapshot(p1.data(), p1.size(), d_slab, true, true, 42, comp_s, false);
+    pc.set_live_state(p1, true, 42, false, p1.size());
+    bool replay_ok = pc.stats().kv_pages_used == 2 &&
+                     pc.lookup(p1, true, true).matched_tokens == 0;
+    auto extend = pc.lookup(p2);
+    pc.restore(extend, p2.size(), d_slab, d_pt, comp_s);
+    HIP_CHECK(hipStreamSynchronize(comp_s));
+    replay_ok &= extend.matched_tokens == p1.size() && pc.stats().cow_page_copies == 2;
+    pc.set_live_state(p2, true, 248046, true, p1.size());
+    auto shorter = p1;
+    shorter.pop_back();
+    replay_ok &= pc.lookup(shorter, true, true).replay_tokens.empty();
+    replay_ok &= pc.lookup(p1, true, true).replay_tokens == std::vector<int32_t>{999};
+    pc.invalidate_live_state();
+    replay_ok &= pc.lookup(p1, true, true).matched_tokens == 0;
+
+    pc.clear_all();
+    pc.ensure_active_pages(max_pages, d_pt, comp_s);
+    std::vector<int32_t> full(max_pages * page_tokens - 6, 7);
+    pc.save_snapshot(full.data(), full.size(), d_slab, true, false, -1, comp_s);
+    pc.set_live_state(full, false, -1, false, full.size());
+    full.push_back(8);
+    pc.restore(pc.lookup(full), full.size(), d_slab, d_pt, comp_s);
+    replay_ok &= pc.stats().kv_pages_used == max_pages && pc.stats().active_snapshots == 0;
+    std::printf("[PREFIX_REPLAY] sampled, trimmed tail and shorter-prompt checks %s\n",
+                replay_ok ? "PASS" : "FAIL");
+    ok &= replay_ok;
+
     pc.reset();
     (void)hipStreamDestroy(comp_s);
     (void)hipStreamDestroy(dma_s);
@@ -639,6 +697,10 @@ bool test_prefix_cache_cow_idx_and_async_save() {
 }
 
 bool test_devmeta_and_spec_verify() {
+    // Previously the second draft after a rejection at step 2 reused the
+    // first draft's random draw from the failed round.
+    static_assert(draft_rng_salt(2, 1) != draft_rng_salt(3, 2));
+    static_assert(draft_rng_salt(2, 3) < draft_rng_salt(3, 0));
     std::mt19937 rng(909);
     std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
     constexpr int V = 248320;
@@ -757,6 +819,38 @@ bool test_devmeta_and_spec_verify() {
         sample_logits_devmeta_fp16(d_logits, d_seen, V_small, d_meta, d_out, nullptr, d_svals, d_sids);
         HIP_CHECK(hipMemcpy(&tok_small_2s, d_out, sizeof(int32_t), hipMemcpyDeviceToHost));
         if (tok_small_ref != tok_small_2s) parity_ok = false;
+    }
+
+    // A large tie at the cutoff must resolve to the lowest token IDs even
+    // when its members arrive in a different order from other waves/blocks.
+    {
+        SamplingStepMeta meta;
+        meta.temperature = 0.8f;
+        meta.top_k = 20;
+        meta.seed = 101;
+        meta.greedy_only = 0;
+        HIP_CHECK(hipMemcpy(d_meta, &meta, sizeof(meta), hipMemcpyHostToDevice));
+        std::vector<uint16_t> tied(V, f32_to_fp16_bits(-1.0f));
+        std::vector<int> expected{95001, 80002};
+        tied[95001] = f32_to_fp16_bits(2.0f);
+        tied[80002] = f32_to_fp16_bits(1.0f);
+        for (int i = 5; i < V; i += 37) {
+            if (i == 95001 || i == 80002) continue;
+            tied[i] = f32_to_fp16_bits(0.5f);
+            if (expected.size() < 20) expected.push_back(i);
+        }
+        HIP_CHECK(hipMemcpy(d_logits, tied.data(), V * 2, hipMemcpyHostToDevice));
+        bool ties_ok = true;
+        for (int r = 0; r < 6; ++r) {
+            SpecDraftDist got;
+            sample_and_export_draft_dist_fp16(d_logits, nullptr, V, d_meta, 0, d_drafts, d_out,
+                                               nullptr, r % 2 ? d_svals : nullptr, r % 2 ? d_sids : nullptr);
+            HIP_CHECK(hipMemcpy(&got, d_drafts, sizeof(got), hipMemcpyDeviceToHost));
+            ties_ok &= got.count == meta.top_k && std::equal(expected.begin(), expected.end(), got.ids);
+        }
+        std::printf("[SAMPLING_TIES] exact top-k for both samplers %s\n", ties_ok ? "PASS" : "FAIL");
+        parity_ok &= ties_ok;
+        HIP_CHECK(hipMemcpy(d_logits, h_logits.data(), V * 2, hipMemcpyHostToDevice));
     }
 
     // 2. Transient penalty + spec_verify_batch_fp16 greedy parity (K=3)
@@ -1219,7 +1313,8 @@ int main() {
     ok &= test_vision_pcie5_streamer();
     ok &= test_qsa_wmma_indexer_parity_and_speed();
     ok &= test_qsa_decode_m4_per_token_parity();
-    ok &= test_deltanet_prefill_tile16_M512();
+    ok &= test_deltanet_prefill_tile16(512);
+    ok &= test_deltanet_prefill_tile16(kPrefillRows);
     ok &= test_prefix_cache_cow_idx_and_async_save();
     ok &= test_devmeta_and_spec_verify();
     ok &= test_dense_gemm_wmma_and_mtp_bcast();
