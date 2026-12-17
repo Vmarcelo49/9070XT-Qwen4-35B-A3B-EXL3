@@ -887,7 +887,7 @@ def main():
     ap.add_argument("--efforts", default="off,low,high,xhigh")
     ap.add_argument("--greedy", action="store_true", help="Use greedy decoding instead of official Qwen4 sampling")
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--out-jsonl", default="/home/bobmaster/.gemini/antigravity/brain/fc4a94ab-0fce-48ca-99fc-e9dceedcf896/scratch/eval_efforts.jsonl")
+    ap.add_argument("--out-jsonl", default="build/eval_efforts.jsonl")
     args = ap.parse_args()
 
     efforts = [e.strip() for e in args.efforts.split(",") if e.strip()]

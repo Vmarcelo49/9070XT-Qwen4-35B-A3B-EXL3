@@ -266,7 +266,7 @@ The KV cache is append-only at this point. The next step overwrites rejected pos
 
 ## 8. Implementation Roadmap & Repository Layout
 
-Recommended directory layout inside `/home/bobmaster/project/llm-inference/`:
+Repository directory layout:
 
 ```text
 llm-inference/

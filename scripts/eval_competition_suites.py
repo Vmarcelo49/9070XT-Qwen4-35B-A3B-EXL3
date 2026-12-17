@@ -25,7 +25,7 @@ import time
 import zlib
 from typing import Any, Optional
 
-BENCH_DIR = "/home/bobmaster/.gemini/antigravity/brain/fc4a94ab-0fce-48ca-99fc-e9dceedcf896/scratch/benchmarks"
+BENCH_DIR = os.environ.get("QWEN4_BENCH_DIR", "build/benchmarks")
 
 
 def format_qwen4_prompt(user_prompt: str, effort: str) -> str:
@@ -472,7 +472,7 @@ def main():
     ap.add_argument("--gpqa-limit", type=int, default=50)
     ap.add_argument("--lcb-per-diff", type=int, default=10)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--out-jsonl", default="/home/bobmaster/.gemini/antigravity/brain/fc4a94ab-0fce-48ca-99fc-e9dceedcf896/scratch/competition_results.jsonl")
+    ap.add_argument("--out-jsonl", default="build/competition_results.jsonl")
     args = ap.parse_args()
 
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]

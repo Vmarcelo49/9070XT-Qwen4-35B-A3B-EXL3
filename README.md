@@ -134,6 +134,14 @@ stream. Keep the default for one-request leases or for minimum single-request la
 Run `python3 tests/test_continuous_batch.py --model-dir /path/to/model` to check
 the HTTP adapters, late arrivals and disconnects on a checkpoint.
 
+### 4. Optional Supervisor Lease Protocol
+
+For external orchestrators that manage a resident worker process, `qwen4_server` supports an optional private socketpair protocol (`QWEN4_LEASE_FD`). By default, a 64-byte lease key opens an isolated HTTP listener on loopback; sending `!` closes it, joins active handlers, clears all caches, and responds `OK\n`.
+
+Setting `QWEN4_LEASE_SCOPED=1` appends a 64-character lowercase hexadecimal cache scope to each lease key. Consecutive leases with the same nonzero scope reuse prefix snapshots, tokenizer entries, and draft state; an all-zero scope or scope change clears all caches before opening the next listener. Each lease still receives a fresh bearer key, conversation store, and vision cache.
+
+Run `python3 tests/test_lease_cache.py --model-dir "$MODEL_DIR"` to verify both modes (omit `--model-dir` for synthetic weights with `build/tokenizer.json`).
+
 ---
 
 ## Supported HTTP API Endpoints
@@ -222,33 +230,3 @@ Python evaluation and integration scripts live in [scripts/](scripts/):
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE).
-
-
-### Shared GPU hosts
-
-On Linux, `qwen4_server` takes an exclusive nonblocking lease before HIP startup
-when `/run/bob-lab-gpu` exists or `BOBLAB_GPU_DIR` is set. Both `compute.lock`
-and `music.request` must already exist and be accessible. Exit 75 signals
-contention or missing lock files. The lease lasts for the process lifetime,
-including idle time. Stop the process before switching to a different GPU
-engine. Ordinary standalone installations without the directory are unchanged.
-
-Use `python3 tests/test_host_gpu.py build/qwen4_server` to check the refusal paths.
-
-### Managed prefix reuse
-
-The optional supervisor protocol uses a private socketpair (`QWEN4_LEASE_FD`).
-By default a 64-byte lease key opens a fresh listener. Sending `!` closes it,
-joins the handlers, clears the caches and returns `OK\n`.
-
-A supervisor that authenticates callers may set `QWEN4_LEASE_SCOPED=1` and
-append a 64-character lowercase hexadecimal cache scope to **every** key.
-Only consecutive leases with the same nonzero scope on the same worker can
-reuse prefix snapshots, tokenizer entries and draft state. All zeros request
-an isolated lease. A scope change clears the caches before the next listener
-opens. Each lease still needs a fresh random key and gets a new conversation
-store and vision cache. Never take the scope from a client-controlled field.
-On cancellation or failed reset the supervisor must discard the worker.
-
-Run `python3 tests/test_lease_cache.py --model-dir "$MODEL_DIR"` to check both
-protocols. Omit the model directory for synthetic weights with `build/tokenizer.json`.

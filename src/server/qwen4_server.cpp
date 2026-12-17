@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
-#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -19,9 +18,6 @@
 #include <future>
 #include <string>
 #include <vector>
-#include <fcntl.h>
-#include <sys/file.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -30,55 +26,6 @@ using namespace qwen4;
 namespace {
 
 std::atomic<HttpApiServer*> g_active_server{nullptr};
-
-// Cooperate with bob-lab even for direct CLI and benchmark launches. On
-// standalone hosts without the shared directory preserve the original mode.
-class HostGpuLease {
-    int compute_ = -1;
-public:
-    bool acquire() {
-        const char* env = std::getenv("BOBLAB_GPU_DIR");
-        const fs::path dir = env ? env : "/run/bob-lab-gpu";
-        std::error_code ec;
-        const char* inherited = std::getenv("BOBLAB_GPU_FD");
-        if (!env && !inherited && !fs::exists(dir, ec) && !ec) return true;
-        if (dir.empty()) return false;
-        if (inherited) {
-            // The supervisor already owns the shared open file description.
-            // Never unlock it here. Closing our copy leaves the parent's lease intact.
-            const std::string value(inherited);
-            int fd = -1;
-            auto parsed = std::from_chars(value.data(), value.data() + value.size(), fd);
-            struct stat actual{}, expected{};
-            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
-                fd < 3 || fstat(fd, &actual) || stat((dir / "compute.lock").c_str(), &expected) ||
-                actual.st_dev != expected.st_dev || actual.st_ino != expected.st_ino ||
-                !S_ISREG(actual.st_mode)) return false;
-            const int probe = open((dir / "compute.lock").c_str(), O_RDWR | O_CLOEXEC);
-            if (probe < 0) return false;
-            const bool held = flock(probe, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
-            close(probe);
-            if (!held || flock(fd, LOCK_EX | LOCK_NB)) return false;
-            compute_ = fd;
-            return true;
-        }
-        const int music = open((dir / "music.request").c_str(), O_RDWR | O_CLOEXEC);
-        if (music < 0) return false;
-        // Hold the priority gate only for this nonblocking acquisition.
-        if (flock(music, LOCK_EX | LOCK_NB) == 0) {
-            compute_ = open((dir / "compute.lock").c_str(), O_RDWR | O_CLOEXEC);
-            if (compute_ >= 0 && flock(compute_, LOCK_EX | LOCK_NB) != 0) {
-                close(compute_);
-                compute_ = -1;
-            }
-        }
-        close(music);
-        return compute_ >= 0;
-    }
-    ~HostGpuLease() {
-        if (compute_ >= 0) close(compute_);
-    }
-};
 
 void handle_shutdown_signal(int /*sig*/) {
     HttpApiServer* srv = g_active_server.load(std::memory_order_acquire);
@@ -206,11 +153,6 @@ int main(int argc, char** argv) {
         else if (arg == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
     }
 
-    HostGpuLease lease;
-    if (!lease.acquire()) {
-        std::fprintf(stderr, "Shared GPU busy or locks unavailable. Retry after the current job exits.\n");
-        return 75;
-    }
     BpeTokenizer tokenizer;
     Qwen4ModelConfig cfg;
     cfg.max_seq_len = ctx_len;

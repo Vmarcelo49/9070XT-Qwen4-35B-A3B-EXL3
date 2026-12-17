@@ -1680,9 +1680,10 @@ bool test_multi_model_routing_and_hotswap(Qwen4DecodeEngine& eng, const BpeToken
 
 int main() {
     BpeTokenizer tok;
-    const std::string tok_path = std::filesystem::exists("build/tokenizer.json")
-        ? "build/tokenizer.json"
-        : "/home/bobmaster/.local/share/models/qwen4/tokenizer.json";
+    const char* env_tok = std::getenv("QWEN4_TOKENIZER_PATH");
+    const std::string tok_path = (env_tok && *env_tok)
+        ? std::string(env_tok)
+        : "build/tokenizer.json";
     tok.load(tok_path);
     std::printf("[TOKENIZER] Loaded %zu tokens from %s\n", tok.vocab_size(), tok_path.c_str());
 

@@ -1144,7 +1144,7 @@ std::string render_tool_call_xml_body(const ToolCallRecord& tc) {
 }
 
 // Reorder contiguous text-only tool-result runs to match the preceding assistant tool_calls[].id
-// order, matching /home/bobmaster/.local/share/models/qwen4/chat_template.jinja lines 127-174.
+// order, matching the upstream Qwen4 chat_template.jinja lines 127-174.
 std::vector<const ChatMessage*> reorder_qwen4_messages(const std::vector<ChatMessage>& messages) {
     struct PendingTool {
         size_t position = 0;

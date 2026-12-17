@@ -166,7 +166,6 @@ Aligning the native pre-tokenizer and `ignore_merges` handling with Hugging Face
 
 - **Branching at 320K (`scripts/bench_agent_context.py`, [agent-context-limit.csv](data/agent-context-limit.csv)):** After a 327,440-token prompt (69.2 s cold), three 327,658-token branches each reused 327,443 tokens via CoW page recycling and reached first output in **96–97 ms**, followed by a clean cold recovery request.
 - **Cold worker startup ([agent-startup.csv](data/agent-startup.csv)):** Overlapping tokenizer load with HIP init, unmapping uploaded shards, and asynchronous Engram preload reduced median launch-to-ready time from **8.41 s to 5.55 s** and estimated launch-to-first-token from **9.44 s to 6.49 s**.
-- **Optional managed gateway E2E note ([agent-e2e-clients.csv](data/agent-e2e-clients.csv)):** Under a supervising gateway using `QWEN4_LEASE_SCOPED=1` (retaining prefix snapshots across consecutive leases within the same authenticated scope), repeat CLI file-read launches dropped from **6.84 → 1.21 s** (Oh My Pi) and **4.52 → 0.89 s** (DeepSeek Harness). Note that this end-to-end number combines engine improvements (tokenizer + prefill) with gateway-level cross-lease prefix reuse.
 
 ---
 
