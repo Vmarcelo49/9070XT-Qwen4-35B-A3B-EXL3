@@ -129,9 +129,11 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 
 With `--kv-host-layers 10 --ctx 524288`, the 3.0bpw checkpoint fits the 512K
 context on the RX 9070 XT; `--kv-resident 81920` adds a 450 MiB VRAM page
-ring while keeping the MTP shortlist. The ring resolver currently runs on the
-position-independent decode path only (prompt prefill still reads the host
-pool directly), and `--kv-resident` is disabled when `--continuous-batch > 1`.
+ring while keeping the MTP shortlist. The ring resolver runs on the
+position-independent decode path and on the short decode-style tails of prompt
+prefill; bulk WMMA prefill reads the host pool directly. The ring is
+invalidated at each prefix-cache checkpoint so WMMA writes cannot leave stale
+entries, and `--kv-resident` is disabled when `--continuous-batch > 1`.
 
 For standalone servers handling overlapping text requests, try `--continuous-batch 4`.
 The server admits requests in arrival order when their combined input and output budgets

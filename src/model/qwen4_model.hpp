@@ -384,7 +384,7 @@ private:
     void run_mtp_draft_devpos(const __half* d_hid_src, int cand_offset,
                               SpecDraftDist* d_out_draft, int32_t* d_out_tok, hipStream_t stream,
                               bool greedy_only = false);
-    void clear_kv_rings();
+    void clear_kv_rings(bool reset_counters = true);
     void print_kv_ring_stats();
     void allocate_runtime_buffers();
     void free_all();

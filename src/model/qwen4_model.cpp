@@ -762,7 +762,7 @@ void Qwen4DecodeEngine::restore_identity_page_table() {
     page_table_is_identity_ = true;
 }
 
-void Qwen4DecodeEngine::clear_kv_rings() {
+void Qwen4DecodeEngine::clear_kv_rings(bool reset_counters) {
     if (kv_ring_pages_ <= 0 || d_kv_ring_miss_pages_ == nullptr || !compute_stream_) return;
     for (size_t l = 0; l < d_kv_ring_map_.size(); ++l) {
         if (d_kv_ring_map_[l] == nullptr) continue;
@@ -780,11 +780,13 @@ void Qwen4DecodeEngine::clear_kv_rings() {
         HIP_CHECK(hipMemsetAsync(d_kv_ring_epoch_[l], 0, sizeof(uint32_t), compute_stream_));
         HIP_CHECK(hipMemsetAsync(d_kv_ring_cursor_[l], 0, sizeof(uint32_t), compute_stream_));
     }
-    if (d_kv_ring_miss_count_) {
-        HIP_CHECK(hipMemsetAsync(d_kv_ring_miss_count_, 0, sizeof(uint32_t), compute_stream_));
-    }
-    if (d_kv_ring_hit_count_) {
-        HIP_CHECK(hipMemsetAsync(d_kv_ring_hit_count_, 0, sizeof(uint32_t), compute_stream_));
+    if (reset_counters) {
+        if (d_kv_ring_miss_count_) {
+            HIP_CHECK(hipMemsetAsync(d_kv_ring_miss_count_, 0, sizeof(uint32_t), compute_stream_));
+        }
+        if (d_kv_ring_hit_count_) {
+            HIP_CHECK(hipMemsetAsync(d_kv_ring_hit_count_, 0, sizeof(uint32_t), compute_stream_));
+        }
     }
     HIP_CHECK(hipStreamSynchronize(compute_stream_));
 }
@@ -3249,6 +3251,10 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                                                 compute_stream_, is_deterministic,
                                                 d_recurrent_backup_, dma_stream_);
                     ++cp_idx;
+                    // The next prompt segment is bulk-prefilled through WMMA,
+                    // which writes full K/V pages without invalidating ring
+                    // entries cached by this segment's decode-style tail.
+                    clear_kv_rings(/*reset_counters=*/false);
                 }
             }
             if (opts.should_abort && opts.should_abort()) {
@@ -3364,6 +3370,9 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                                                 compute_stream_, is_deterministic,
                                                 d_recurrent_backup_, dma_stream_);
                     ++cp_idx;
+                    // WMMA writes bypass the ring resolver; drop stale entries
+                    // before the next prompt segment can read them.
+                    clear_kv_rings(/*reset_counters=*/false);
                 }
             }
 
