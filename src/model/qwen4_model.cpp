@@ -210,6 +210,10 @@ void Qwen4DecodeEngine::free_all() {
         if (p) (void)hipFree(p);
     }
     owned_gpu_ptrs_.clear();
+    for (void* p : owned_host_mapped_ptrs_) {
+        if (p) (void)hipHostFree(p);
+    }
+    owned_host_mapped_ptrs_.clear();
     layers_.clear();
     d_dn_states_.clear();
     d_conv_states_.clear();
@@ -624,11 +628,24 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     std::vector<Int4Group32*> full_k_list;
     std::vector<Int4Group32*> full_v_list;
     std::vector<Int8Vec128*> full_idx_list;
+    int qsa_layer_total = 0;
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        if (((l + 1) % cfg_.full_attention_interval) == 0) ++qsa_layer_total;
+    }
+    const int kv_host_budget = cfg_.kv_host_layers < 0
+        ? qsa_layer_total : std::min(cfg_.kv_host_layers, qsa_layer_total);
+    int kv_host_used = 0;
     for (int l = 0; l < cfg_.num_layers; ++l) {
         bool is_full = ((l + 1) % cfg_.full_attention_interval == 0);
         if (is_full) {
-            d_k_pages_[l] = gpu_alloc<Int4Group32>(kv_groups);
-            d_v_pages_[l] = gpu_alloc<Int4Group32>(kv_groups);
+            if (kv_host_used < kv_host_budget) {
+                d_k_pages_[l] = host_mapped_alloc<Int4Group32>(kv_groups);
+                d_v_pages_[l] = host_mapped_alloc<Int4Group32>(kv_groups);
+                ++kv_host_used;
+            } else {
+                d_k_pages_[l] = gpu_alloc<Int4Group32>(kv_groups);
+                d_v_pages_[l] = gpu_alloc<Int4Group32>(kv_groups);
+            }
             d_idx_k_caches_[l] = gpu_alloc<Int8Vec128>(max_compressed_blocks_);
             d_idx_k_tails_[l]  = reinterpret_cast<QsaIndexerTailState*>(d_recurrent_slab_ + idx_tail_offs[l]);
             HIP_CHECK(hipMemset(d_k_pages_[l], 0x77, kv_groups * sizeof(Int4Group32)));
@@ -642,6 +659,12 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
             d_dn_states_[l]   = reinterpret_cast<float*>(d_recurrent_slab_ + dn_offs[l]);
             d_conv_states_[l] = reinterpret_cast<__half*>(d_recurrent_slab_ + conv_offs[l]);
         }
+    }
+    if (kv_host_used > 0) {
+        const double offload_gib = static_cast<double>(kv_host_used) * 2.0 *
+            static_cast<double>(kv_groups) * sizeof(Int4Group32) / 1073741824.0;
+        std::printf("[KV] Host-backed K/V for %d of %d QSA layers (%.2f GiB pinned host RAM)\n",
+                    kv_host_used, qsa_layer_total, offload_gib);
     }
     // Include MTP layer's KV & QSA indexer caches in the unified page allocator / CoW copier
     full_k_list.push_back(d_mtp_k_pages_);

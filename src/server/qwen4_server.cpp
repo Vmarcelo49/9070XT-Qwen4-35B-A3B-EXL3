@@ -85,6 +85,10 @@ int main(int argc, char** argv) {
     int ctx_len = 327680;  // 320K default (safest max context with layer-streamed Vision on 16 GiB VRAM)
     int max_output_tokens = 65536;
     int decode_batch = 1;
+    int kv_host_layers = 0;
+    if (const char* env = std::getenv("QWEN4_KV_HOST_LAYERS")) {
+        kv_host_layers = std::atoi(env);
+    }
     bool no_vision = false;
     bool benchmark_only = false;
     bool multimodal_bench = false;
@@ -136,6 +140,9 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        else if (arg == "--kv-host-layers" && i + 1 < argc) {
+            kv_host_layers = std::atoi(argv[++i]);
+        }
         else if (arg == "--prefix-cache-slots" && i + 1 < argc) {
             prefix_cache_slots = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
         } else if (arg == "--no-prefix-cache") srv_cfg.use_prefix_cache = false;
@@ -157,6 +164,7 @@ int main(int argc, char** argv) {
     Qwen4ModelConfig cfg;
     cfg.max_seq_len = ctx_len;
     cfg.max_decode_batch = decode_batch;
+    cfg.kv_host_layers = kv_host_layers;
     cfg.enable_mtp_shortlist = srv_cfg.use_speculative_decode;
     cfg.prefix_cache.enabled = srv_cfg.use_prefix_cache;
     cfg.prefix_cache.max_snapshots = prefix_cache_slots;

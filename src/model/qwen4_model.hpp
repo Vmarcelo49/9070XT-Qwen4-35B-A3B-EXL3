@@ -45,6 +45,9 @@ struct Qwen4ModelConfig {
     PrefixCacheConfig prefix_cache;
     bool enable_mtp_shortlist = true;
     int max_decode_batch = 1;         // 1 keeps the single-request memory footprint
+    // Number of QSA layers whose K/V pools live in pinned host RAM instead of VRAM.
+    // 0 keeps the original all-VRAM behavior; a negative value offloads every QSA layer.
+    int kv_host_layers = 0;
 };
 
 struct LinearAttnWeightsGpu {
@@ -555,12 +558,25 @@ private:
     MoePrefillScratch moe_prefill_scratch_{};
 
     std::vector<void*> owned_gpu_ptrs_;
+    std::vector<void*> owned_host_mapped_ptrs_;
     template <typename T>
     T* gpu_alloc(size_t count) {
         T* p = nullptr;
         HIP_CHECK(hipMalloc(&p, count * sizeof(T)));
         owned_gpu_ptrs_.push_back(p);
         return p;
+    }
+    template <typename T>
+    T* host_mapped_alloc(size_t count) {
+        void* host = nullptr;
+        HIP_CHECK(hipHostMalloc(&host, count * sizeof(T), hipHostMallocMapped));
+        void* dev = nullptr;
+        if (hipHostGetDevicePointer(&dev, host, 0) != hipSuccess) {
+            (void)hipHostFree(host);
+            throw std::runtime_error("hipHostGetDevicePointer failed for mapped K/V host allocation");
+        }
+        owned_host_mapped_ptrs_.push_back(host);
+        return reinterpret_cast<T*>(dev);
     }
 };
 

@@ -110,6 +110,7 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `--max-output-tokens <N>` | `65536` | Default maximum generation tokens per request |
 | `--effort <level>` | `high` | Default thinking effort: `off`, `low`, `high`, or `xhigh` |
 | `--no-vision` | off | Skip pinned Vision tower loading (text-only) |
+| `--kv-host-layers <N>` | `0` | Offload the K/V pools of the first N QSA (full-attention) layers to pinned host RAM; `-1` offloads all eligible layers. Frees about 0.18 GiB per layer at 320K and trades PCIe reads for VRAM. |
 | `--prefix-cache-slots <N>` | `32` | Number of Tier 1 pinned-RAM prefix snapshots |
 | `--continuous-batch <N>` | `1` | Allow 2–4 concurrent text decoders on one model with HIP graphs. Each enabled row costs about 62 MiB of additional VRAM. |
 | `--extra-model <id=dir>` | — | Register extra checkpoint(s) for HTTP hot-swap |
@@ -121,6 +122,7 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `QWEN4_MTP_SHORTLIST` | `128` | Number of 128-token blocks to rescore per draft. Set to `0` for full-vocabulary drafts. The index is skipped with `--no-speculative`, unsupported heads or insufficient VRAM. |
 | `QWEN4_MTP_CASE1_RECOVERY` | `1` | Keep accepted rows after a rejection (`1`, about 4.4 MiB extra VRAM) or roll back and replay them (`0`) |
 | `QWEN4_MTP_ROPE_SHIFT` | `0` | Optional integer RoPE position offset for MTP layer |
+| `QWEN4_KV_HOST_LAYERS` | `0` | Default for `--kv-host-layers` when the flag is not passed. |
 
 For standalone servers handling overlapping text requests, try `--continuous-batch 4`.
 The server admits requests in arrival order when their combined input and output budgets
