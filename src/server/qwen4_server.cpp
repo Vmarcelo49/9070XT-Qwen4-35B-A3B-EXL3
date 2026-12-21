@@ -89,6 +89,10 @@ int main(int argc, char** argv) {
     if (const char* env = std::getenv("QWEN4_KV_HOST_LAYERS")) {
         kv_host_layers = std::atoi(env);
     }
+    int kv_resident_tokens = 0;
+    if (const char* env = std::getenv("QWEN4_KV_RESIDENT")) {
+        kv_resident_tokens = std::atoi(env);
+    }
     bool no_vision = false;
     bool benchmark_only = false;
     bool multimodal_bench = false;
@@ -143,6 +147,9 @@ int main(int argc, char** argv) {
         else if (arg == "--kv-host-layers" && i + 1 < argc) {
             kv_host_layers = std::atoi(argv[++i]);
         }
+        else if (arg == "--kv-resident" && i + 1 < argc) {
+            kv_resident_tokens = std::atoi(argv[++i]);
+        }
         else if (arg == "--prefix-cache-slots" && i + 1 < argc) {
             prefix_cache_slots = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
         } else if (arg == "--no-prefix-cache") srv_cfg.use_prefix_cache = false;
@@ -165,6 +172,7 @@ int main(int argc, char** argv) {
     cfg.max_seq_len = ctx_len;
     cfg.max_decode_batch = decode_batch;
     cfg.kv_host_layers = kv_host_layers;
+    cfg.kv_resident_tokens = kv_resident_tokens;
     cfg.enable_mtp_shortlist = srv_cfg.use_speculative_decode;
     cfg.prefix_cache.enabled = srv_cfg.use_prefix_cache;
     cfg.prefix_cache.max_snapshots = prefix_cache_slots;

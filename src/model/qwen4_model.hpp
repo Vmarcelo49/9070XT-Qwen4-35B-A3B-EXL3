@@ -35,7 +35,7 @@ struct Qwen4ModelConfig {
     int hc_count = 4;
     int vocab_size = 248320;
     int ple_layer_id = 1;             // 0-indexed Layer 1 (ple_layer_ids=[2] in 1-indexed config)
-    int max_seq_len = 8192;           // configurable up to 393216 in INT4 KV cache
+    int max_seq_len = 8192;           // configurable; 524288 tested with host-backed KV
     int32_t eos_token_id = 248044;    // <|endoftext|> (used for PLE n-gram boundary padding)
     float rms_eps = 1e-6f;
     float rope_theta = 10000000.0f;
@@ -48,6 +48,10 @@ struct Qwen4ModelConfig {
     // Number of QSA layers whose K/V pools live in pinned host RAM instead of VRAM.
     // 0 keeps the original all-VRAM behavior; a negative value offloads every QSA layer.
     int kv_host_layers = 0;
+    // Approximate number of tokens kept in a resident VRAM page ring per host-backed
+    // QSA layer. 0 disables the ring (direct host reads only). The resolver loads
+    // selected pages from the host-backed pool into this VRAM ring.
+    int kv_resident_tokens = 0;
 };
 
 struct LinearAttnWeightsGpu {
@@ -380,6 +384,8 @@ private:
     void run_mtp_draft_devpos(const __half* d_hid_src, int cand_offset,
                               SpecDraftDist* d_out_draft, int32_t* d_out_tok, hipStream_t stream,
                               bool greedy_only = false);
+    void clear_kv_rings();
+    void print_kv_ring_stats();
     void allocate_runtime_buffers();
     void free_all();
 
@@ -543,6 +549,20 @@ private:
     // Per-layer INT4 Paged KV caches + QSA compressed indexer caches (10 full-attention layers)
     std::vector<Int4Group32*> d_k_pages_;
     std::vector<Int4Group32*> d_v_pages_;
+    // Per-layer resident page ring for host-backed K/V layers (nullptr when disabled).
+    std::vector<Int4Group32*> d_kv_ring_k_;
+    std::vector<Int4Group32*> d_kv_ring_v_;
+    std::vector<int32_t*> d_kv_ring_map_;
+    std::vector<int32_t*> d_kv_ring_slot_page_;
+    std::vector<uint32_t*> d_kv_ring_slot_ref_;
+    std::vector<uint8_t*> d_kv_ring_slot_used_;
+    std::vector<uint32_t*> d_kv_ring_epoch_;
+    std::vector<uint32_t*> d_kv_ring_cursor_;
+    int32_t* d_kv_ring_miss_pages_ = nullptr;
+    int32_t* d_kv_ring_miss_slots_ = nullptr;
+    uint32_t* d_kv_ring_miss_count_ = nullptr;
+    uint32_t* d_kv_ring_hit_count_ = nullptr;
+    int kv_ring_pages_ = 0;
     std::vector<Int8Vec128*> d_idx_k_caches_;
     std::vector<QsaIndexerTailState*> d_idx_k_tails_;
     int max_kv_pages_ = 0;

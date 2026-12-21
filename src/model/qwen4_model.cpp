@@ -219,6 +219,19 @@ void Qwen4DecodeEngine::free_all() {
     d_conv_states_.clear();
     d_k_pages_.clear();
     d_v_pages_.clear();
+    d_kv_ring_k_.clear();
+    d_kv_ring_v_.clear();
+    d_kv_ring_map_.clear();
+    d_kv_ring_slot_page_.clear();
+    d_kv_ring_slot_ref_.clear();
+    d_kv_ring_slot_used_.clear();
+    d_kv_ring_epoch_.clear();
+    d_kv_ring_cursor_.clear();
+    d_kv_ring_miss_pages_ = nullptr;
+    d_kv_ring_miss_slots_ = nullptr;
+    d_kv_ring_miss_count_ = nullptr;
+    d_kv_ring_hit_count_ = nullptr;
+    kv_ring_pages_ = 0;
     d_idx_k_caches_.clear();
     d_idx_k_tails_.clear();
     engram_ = nullptr;
@@ -556,6 +569,14 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     d_conv_states_.resize(cfg_.num_layers, nullptr);
     d_k_pages_.resize(cfg_.num_layers, nullptr);
     d_v_pages_.resize(cfg_.num_layers, nullptr);
+    d_kv_ring_k_.resize(cfg_.num_layers, nullptr);
+    d_kv_ring_v_.resize(cfg_.num_layers, nullptr);
+    d_kv_ring_map_.resize(cfg_.num_layers, nullptr);
+    d_kv_ring_slot_page_.resize(cfg_.num_layers, nullptr);
+    d_kv_ring_slot_ref_.resize(cfg_.num_layers, nullptr);
+    d_kv_ring_slot_used_.resize(cfg_.num_layers, nullptr);
+    d_kv_ring_epoch_.resize(cfg_.num_layers, nullptr);
+    d_kv_ring_cursor_.resize(cfg_.num_layers, nullptr);
     d_idx_k_caches_.resize(cfg_.num_layers, nullptr);
     d_idx_k_tails_.resize(cfg_.num_layers, nullptr);
 
@@ -635,12 +656,62 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     const int kv_host_budget = cfg_.kv_host_layers < 0
         ? qsa_layer_total : std::min(cfg_.kv_host_layers, qsa_layer_total);
     int kv_host_used = 0;
+    const bool kv_ring_requested = cfg_.kv_resident_tokens > 0 &&
+                                   cfg_.max_decode_batch <= 1 && kv_host_budget > 0;
+    if (cfg_.kv_resident_tokens > 0 && cfg_.max_decode_batch > 1) {
+        std::fprintf(stderr, "[KV] --kv-resident is disabled when --continuous-batch > 1\n");
+    }
+    if (kv_ring_requested) {
+        const int required_pages = kMaxDecodeM * (cfg_.qsa.indexer_block_budget + 1);
+        int requested_pages = (cfg_.kv_resident_tokens + cfg_.qsa.page_tokens - 1) /
+                              cfg_.qsa.page_tokens;
+        if (requested_pages < required_pages + 8) requested_pages = required_pages + 8;
+        const int pages = std::min(requested_pages, max_kv_pages_);
+        if (pages > 0) {
+            kv_ring_pages_ = pages;
+            d_kv_ring_miss_pages_ = gpu_alloc<int32_t>(static_cast<size_t>(kv_ring_pages_));
+            d_kv_ring_miss_slots_ = gpu_alloc<int32_t>(static_cast<size_t>(kv_ring_pages_));
+            HIP_CHECK(hipMemset(d_kv_ring_miss_pages_, 0,
+                                static_cast<size_t>(kv_ring_pages_) * sizeof(int32_t)));
+            HIP_CHECK(hipMemset(d_kv_ring_miss_slots_, 0,
+                                static_cast<size_t>(kv_ring_pages_) * sizeof(int32_t)));
+            d_kv_ring_miss_count_ = gpu_alloc<uint32_t>(1);
+            d_kv_ring_hit_count_ = gpu_alloc<uint32_t>(1);
+            HIP_CHECK(hipMemset(d_kv_ring_miss_count_, 0, sizeof(uint32_t)));
+            HIP_CHECK(hipMemset(d_kv_ring_hit_count_, 0, sizeof(uint32_t)));
+        }
+    }
+    int kv_ring_layers = 0;
+    size_t kv_ring_bytes = 0;
     for (int l = 0; l < cfg_.num_layers; ++l) {
         bool is_full = ((l + 1) % cfg_.full_attention_interval == 0);
         if (is_full) {
             if (kv_host_used < kv_host_budget) {
                 d_k_pages_[l] = host_mapped_alloc<Int4Group32>(kv_groups);
                 d_v_pages_[l] = host_mapped_alloc<Int4Group32>(kv_groups);
+                if (kv_ring_pages_ > 0) {
+                    const size_t ring_groups = static_cast<size_t>(kv_ring_pages_) * groups_per_page;
+                    d_kv_ring_k_[l] = gpu_alloc<Int4Group32>(ring_groups);
+                    d_kv_ring_v_[l] = gpu_alloc<Int4Group32>(ring_groups);
+                    d_kv_ring_map_[l] = gpu_alloc<int32_t>(static_cast<size_t>(max_kv_pages_));
+                    d_kv_ring_slot_page_[l] = gpu_alloc<int32_t>(static_cast<size_t>(kv_ring_pages_));
+                    d_kv_ring_slot_ref_[l] = gpu_alloc<uint32_t>(static_cast<size_t>(kv_ring_pages_));
+                    d_kv_ring_slot_used_[l] = gpu_alloc<uint8_t>(static_cast<size_t>(kv_ring_pages_));
+                    d_kv_ring_epoch_[l] = gpu_alloc<uint32_t>(1);
+                    d_kv_ring_cursor_[l] = gpu_alloc<uint32_t>(1);
+                    HIP_CHECK(hipMemset(d_kv_ring_map_[l], 0xFF,
+                                        static_cast<size_t>(max_kv_pages_) * sizeof(int32_t)));
+                    HIP_CHECK(hipMemset(d_kv_ring_slot_page_[l], 0xFF,
+                                        static_cast<size_t>(kv_ring_pages_) * sizeof(int32_t)));
+                    HIP_CHECK(hipMemset(d_kv_ring_slot_ref_[l], 0,
+                                        static_cast<size_t>(kv_ring_pages_) * sizeof(uint32_t)));
+                    HIP_CHECK(hipMemset(d_kv_ring_slot_used_[l], 0,
+                                        static_cast<size_t>(kv_ring_pages_)));
+                    HIP_CHECK(hipMemset(d_kv_ring_epoch_[l], 0, sizeof(uint32_t)));
+                    HIP_CHECK(hipMemset(d_kv_ring_cursor_[l], 0, sizeof(uint32_t)));
+                    ++kv_ring_layers;
+                    kv_ring_bytes += ring_groups * 2 * sizeof(Int4Group32);
+                }
                 ++kv_host_used;
             } else {
                 d_k_pages_[l] = gpu_alloc<Int4Group32>(kv_groups);
@@ -666,6 +737,11 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
         std::printf("[KV] Host-backed K/V for %d of %d QSA layers (%.2f GiB pinned host RAM)\n",
                     kv_host_used, qsa_layer_total, offload_gib);
     }
+    if (kv_ring_layers > 0) {
+        std::printf("[KV] Resident page ring: %d pages/layer (~%d tokens/layer), %d layers, %.2f MiB VRAM\n",
+                    kv_ring_pages_, kv_ring_pages_ * cfg_.qsa.page_tokens,
+                    kv_ring_layers, static_cast<double>(kv_ring_bytes) / 1048576.0);
+    }
     // Include MTP layer's KV & QSA indexer caches in the unified page allocator / CoW copier
     full_k_list.push_back(d_mtp_k_pages_);
     full_v_list.push_back(d_mtp_v_pages_);
@@ -684,6 +760,53 @@ void Qwen4DecodeEngine::restore_identity_page_table() {
                         static_cast<size_t>(max_kv_pages_) * sizeof(int32_t),
                         hipMemcpyHostToDevice));
     page_table_is_identity_ = true;
+}
+
+void Qwen4DecodeEngine::clear_kv_rings() {
+    if (kv_ring_pages_ <= 0 || d_kv_ring_miss_pages_ == nullptr || !compute_stream_) return;
+    for (size_t l = 0; l < d_kv_ring_map_.size(); ++l) {
+        if (d_kv_ring_map_[l] == nullptr) continue;
+        HIP_CHECK(hipMemsetAsync(d_kv_ring_map_[l], 0xFF,
+                                 static_cast<size_t>(max_kv_pages_) * sizeof(int32_t),
+                                 compute_stream_));
+        HIP_CHECK(hipMemsetAsync(d_kv_ring_slot_page_[l], 0xFF,
+                                 static_cast<size_t>(kv_ring_pages_) * sizeof(int32_t),
+                                 compute_stream_));
+        HIP_CHECK(hipMemsetAsync(d_kv_ring_slot_ref_[l], 0,
+                                 static_cast<size_t>(kv_ring_pages_) * sizeof(uint32_t),
+                                 compute_stream_));
+        HIP_CHECK(hipMemsetAsync(d_kv_ring_slot_used_[l], 0,
+                                 static_cast<size_t>(kv_ring_pages_), compute_stream_));
+        HIP_CHECK(hipMemsetAsync(d_kv_ring_epoch_[l], 0, sizeof(uint32_t), compute_stream_));
+        HIP_CHECK(hipMemsetAsync(d_kv_ring_cursor_[l], 0, sizeof(uint32_t), compute_stream_));
+    }
+    if (d_kv_ring_miss_count_) {
+        HIP_CHECK(hipMemsetAsync(d_kv_ring_miss_count_, 0, sizeof(uint32_t), compute_stream_));
+    }
+    if (d_kv_ring_hit_count_) {
+        HIP_CHECK(hipMemsetAsync(d_kv_ring_hit_count_, 0, sizeof(uint32_t), compute_stream_));
+    }
+    HIP_CHECK(hipStreamSynchronize(compute_stream_));
+}
+
+void Qwen4DecodeEngine::print_kv_ring_stats() {
+    if (kv_ring_pages_ <= 0 || !compute_stream_ || !d_kv_ring_miss_count_ ||
+        !d_kv_ring_hit_count_) {
+        return;
+    }
+    uint32_t misses = 0;
+    uint32_t hits = 0;
+    HIP_CHECK(hipStreamSynchronize(compute_stream_));
+    HIP_CHECK(hipMemcpy(&misses, d_kv_ring_miss_count_, sizeof(uint32_t),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(&hits, d_kv_ring_hit_count_, sizeof(uint32_t),
+                        hipMemcpyDeviceToHost));
+    const double total = static_cast<double>(hits) + static_cast<double>(misses);
+    std::fprintf(stdout,
+                 "[KV-RING] pages requested=%u hits=%u misses=%u hit_rate=%.1f%% ring_pages=%d\n",
+                 hits + misses, hits, misses, total > 0.0 ? 100.0 * hits / total : 0.0,
+                 kv_ring_pages_);
+    std::fflush(stdout);
 }
 
 void Qwen4DecodeEngine::init_synthetic_40layer(
@@ -1872,15 +1995,31 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
             d_q_raw_, d_k_, d_v_, fa.q_norm, fa.k_norm, d_pos_ids_, d_page_table_,
             d_step_meta_, 0, 1, d_q_, d_attn_gate_, d_k_pages_[l], d_v_pages_[l],
             cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
+        const bool layer_ring = has_idx && l >= 0 &&
+            l < static_cast<int>(d_kv_ring_map_.size()) && d_kv_ring_map_[l] != nullptr;
         if (has_idx) {
             qsa_indexer_step_devpos(
                 d_idx_qk_, fa.idx_q_norm, fa.idx_k_norm, d_pos_ids_, d_page_table_,
                 d_step_meta_, 0, 1,
                 d_idx_k_tails_[l], d_idx_k_caches_[l], d_idx_q_scratch_,
                 d_idx_scores_, d_selected_blocks_, cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
+            if (layer_ring) {
+                qsa_kv_ring_resolve(
+                    d_page_table_, d_k_pages_[l], d_v_pages_[l],
+                    d_selected_blocks_, d_step_meta_, 1, 0,
+                    d_kv_ring_k_[l], d_kv_ring_v_[l], d_kv_ring_map_[l],
+                    d_kv_ring_slot_page_[l], d_kv_ring_slot_ref_[l], d_kv_ring_slot_used_[l],
+                    d_kv_ring_epoch_[l], d_kv_ring_cursor_[l],
+                    d_kv_ring_miss_pages_, d_kv_ring_miss_slots_,
+                    d_kv_ring_miss_count_, d_kv_ring_hit_count_,
+                    kv_ring_pages_, max_kv_pages_, cfg_.qsa, stream);
+            }
         }
         qsa_sparse_flash_decode_int4_batch_devpos(
-            d_q_, d_page_table_, d_k_pages_[l], d_v_pages_[l],
+            d_q_,
+            layer_ring ? d_kv_ring_map_[l] : d_page_table_,
+            layer_ring ? d_kv_ring_k_[l] : d_k_pages_[l],
+            layer_ring ? d_kv_ring_v_[l] : d_v_pages_[l],
             d_selected_blocks_, d_step_meta_, 1,
             d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_,
             cfg_.qsa, 32, stream, d_attn_gate_);
@@ -1998,6 +2137,8 @@ void Qwen4DecodeEngine::run_layer_batch(
         }
         // Each request uses its own paged KV table, positions and indexer
         // tail. Reuse attention scratch in stream order within the graph.
+        const bool layer_ring = has_idx && use_devpos && !independent && l >= 0 &&
+            l < static_cast<int>(d_kv_ring_map_.size()) && d_kv_ring_map_[l] != nullptr;
         for (int i = 0; i < sequences; ++i) {
             const auto* pages = independent ? d_lane_pages_ + i * max_kv_pages_ : d_page_table_;
             const auto* meta = use_devpos ? d_step_meta_ + i : nullptr;
@@ -2016,8 +2157,23 @@ void Qwen4DecodeEngine::run_layer_batch(
                     idx_score_stride);
             }
             if (use_devpos) {
+                if (layer_ring) {
+                    qsa_kv_ring_resolve(
+                        pages, k_pages, v_pages, d_selected_blocks_, meta,
+                        rows, attn_sel_stride,
+                        d_kv_ring_k_[l], d_kv_ring_v_[l], d_kv_ring_map_[l],
+                        d_kv_ring_slot_page_[l], d_kv_ring_slot_ref_[l], d_kv_ring_slot_used_[l],
+                        d_kv_ring_epoch_[l], d_kv_ring_cursor_[l],
+                        d_kv_ring_miss_pages_, d_kv_ring_miss_slots_,
+                        d_kv_ring_miss_count_, d_kv_ring_hit_count_,
+                        kv_ring_pages_, max_kv_pages_, cfg_.qsa, stream);
+                }
                 qsa_sparse_flash_decode_int4_batch_devpos(
-                    q, pages, k_pages, v_pages, d_selected_blocks_, meta, rows,
+                    q,
+                    layer_ring ? d_kv_ring_map_[l] : pages,
+                    layer_ring ? d_kv_ring_k_[l] : k_pages,
+                    layer_ring ? d_kv_ring_v_[l] : v_pages,
+                    d_selected_blocks_, meta, rows,
                     d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_ + i * 4096,
                     cfg_.qsa, 32, stream, gate, attn_sel_stride);
             } else {
@@ -2651,7 +2807,12 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
     const GenerateOptions& opts,
     const std::function<void(int32_t)>& on_token)
 {
-    return generate_impl(prompt_ids, opts, on_token, nullptr);
+    GenerateResult res = generate_impl(prompt_ids, opts, on_token, nullptr);
+    if (const char* env = std::getenv("QWEN4_KV_RING_STATS");
+        env && *env && *env != '0') {
+        print_kv_ring_stats();
+    }
+    return res;
 }
 
 GenerateResult Qwen4DecodeEngine::generate_impl(
@@ -2664,6 +2825,8 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
     if (prompt_ids.empty()) return res;
     res.prompt_tokens = prompt_ids.size();
     if (opts.should_abort && opts.should_abort()) return res;
+
+    clear_kv_rings();
 
     auto t_start = std::chrono::steady_clock::now();
 
@@ -3891,6 +4054,7 @@ DecodeTimings Qwen4DecodeEngine::benchmark_decode(
     if (!page_table_is_identity_) {
         restore_identity_page_table();
     }
+    clear_kv_rings();
     const int fixed_pos = std::min(bench_pos, cfg_.max_seq_len - 5);
     for (int i = 0; i < warmup_steps; ++i) {
         (void)decode_step(10 + i, 20 + i, 30 + i, fixed_pos, use_hip_graph);
