@@ -621,6 +621,9 @@ void exl3_wmma_gemm_64x64_sk4_kernel(
             }
         }
     }
+    // s_red shares LDS with s_A/s_B (union) and the last K-tile ends without a barrier:
+    // every wave must finish its last s_A/s_B reads before sub_k 2 stores partial sums.
+    wmma_lds_barrier();
     auto store_lds = [&]() {
         #pragma unroll
         for (int im = 0; im < 2; ++im) {
