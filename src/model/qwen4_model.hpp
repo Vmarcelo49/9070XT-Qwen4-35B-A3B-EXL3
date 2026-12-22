@@ -80,6 +80,7 @@ struct FullAttnWeightsGpu {
     const __half* k_norm = nullptr;     // [256] (centered 1+w)
     bool has_indexer = false;
     Exl3LinearGpu index_qk_proj;        // 2048 -> 640  @ 6 bpw (4*128 Q + 1*128 K)
+    const __half* index_qk_proj_fp16 = nullptr;  // [640, 2048] FP16 when the checkpoint stores it unquantized
     const __half* idx_q_norm = nullptr; // [128] (centered 1+w)
     const __half* idx_k_norm = nullptr; // [128] (centered 1+w)
 };
@@ -351,6 +352,8 @@ private:
                                    bool use_last_hidden = false);
 
     void run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipStream_t stream, bool fuse_prev_inject = false);
+    // d_idx_qk_ = index_qk_proj(d_x_norm_) for M rows from FP16 weights (EXL3-KFC MTP indexer).
+    void project_indexer_fp16(const FullAttnWeightsGpu& fa, int M, hipStream_t stream);
     void run_final_hc_mixer(const FinalHyperConnMixerGpu& mixer, int M, hipStream_t stream);
     void run_output_head(int M, OutputHeadMode head_mode, hipStream_t stream);
     void run_layer_devpos(int l, hipStream_t stream);

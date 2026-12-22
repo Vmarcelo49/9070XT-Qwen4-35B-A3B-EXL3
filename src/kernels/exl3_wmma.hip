@@ -743,6 +743,7 @@ void dispatch_wmma_bpw(
             case 4:           launch_wmma_typed<4, 1>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
             case 5:           launch_wmma_typed<5, 1>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
             case 6:           launch_wmma_typed<6, 1>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
+            case 8:           launch_wmma_typed<8, 1>(d_trellis, d_x_rot, d_y_rot, M, K, N, stream); break;
             default: throw std::invalid_argument("exl3_wmma_gemm_raw: unsupported mul1 bpw");
         }
     } else {
