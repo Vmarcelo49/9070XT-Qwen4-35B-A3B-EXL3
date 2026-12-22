@@ -210,6 +210,7 @@ void Qwen4DecodeEngine::free_all() {
         if (p) (void)hipFree(p);
     }
     owned_gpu_ptrs_.clear();
+    kv_stream_.release();
     layers_.clear();
     d_dn_states_.clear();
     d_conv_states_.clear();
@@ -624,11 +625,30 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     std::vector<Int4Group32*> full_k_list;
     std::vector<Int4Group32*> full_v_list;
     std::vector<Int8Vec128*> full_idx_list;
+    {
+        KvStream::Options kvo;
+        kvo.num_layers = cfg_.num_layers;
+        kvo.full_attention_interval = cfg_.full_attention_interval;
+        kvo.host_layers = cfg_.kv_host_layers;
+        kvo.resident_tokens = cfg_.kv_resident_tokens;
+        kvo.ring_allowed = cfg_.max_decode_batch <= 1;
+        kvo.max_pages = max_kv_pages_;
+        kvo.page_tokens = cfg_.qsa.page_tokens;
+        kvo.page_groups = static_cast<int>(groups_per_page);
+        kvo.max_rows = kMaxDecodeM;
+        kvo.block_budget = cfg_.qsa.indexer_block_budget;
+        kv_stream_.init(kvo);
+    }
     for (int l = 0; l < cfg_.num_layers; ++l) {
         bool is_full = ((l + 1) % cfg_.full_attention_interval == 0);
         if (is_full) {
-            d_k_pages_[l] = gpu_alloc<Int4Group32>(kv_groups);
-            d_v_pages_[l] = gpu_alloc<Int4Group32>(kv_groups);
+            if (kv_stream_.host_backed(l)) {
+                d_k_pages_[l] = kv_stream_.host_k(l);
+                d_v_pages_[l] = kv_stream_.host_v(l);
+            } else {
+                d_k_pages_[l] = gpu_alloc<Int4Group32>(kv_groups);
+                d_v_pages_[l] = gpu_alloc<Int4Group32>(kv_groups);
+            }
             d_idx_k_caches_[l] = gpu_alloc<Int8Vec128>(max_compressed_blocks_);
             d_idx_k_tails_[l]  = reinterpret_cast<QsaIndexerTailState*>(d_recurrent_slab_ + idx_tail_offs[l]);
             HIP_CHECK(hipMemset(d_k_pages_[l], 0x77, kv_groups * sizeof(Int4Group32)));
@@ -1940,15 +1960,19 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
             d_q_raw_, d_k_, d_v_, fa.q_norm, fa.k_norm, d_pos_ids_, d_page_table_,
             d_step_meta_, 0, 1, d_q_, d_attn_gate_, d_k_pages_[l], d_v_pages_[l],
             cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
+        KvStream::View kv{d_page_table_, d_k_pages_[l], d_v_pages_[l]};
         if (has_idx) {
             qsa_indexer_step_devpos(
                 d_idx_qk_, fa.idx_q_norm, fa.idx_k_norm, d_pos_ids_, d_page_table_,
                 d_step_meta_, 0, 1,
                 d_idx_k_tails_[l], d_idx_k_caches_[l], d_idx_q_scratch_,
                 d_idx_scores_, d_selected_blocks_, cfg_.qsa, cfg_.rms_eps, cfg_.rope_theta, stream);
+            // Host-backed layer with a ring: attention reads the selected pages from VRAM.
+            kv = kv_stream_.resolve(l, d_page_table_, d_k_pages_[l], d_v_pages_[l],
+                                    d_selected_blocks_, d_step_meta_, 1, 0, stream);
         }
         qsa_sparse_flash_decode_int4_batch_devpos(
-            d_q_, d_page_table_, d_k_pages_[l], d_v_pages_[l],
+            d_q_, kv.page_table, kv.k, kv.v,
             d_selected_blocks_, d_step_meta_, 1,
             d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_,
             cfg_.qsa, 32, stream, d_attn_gate_);
@@ -2092,8 +2116,14 @@ void Qwen4DecodeEngine::run_layer_batch(
                     idx_score_stride);
             }
             if (use_devpos) {
+                // Lanes with their own page tables never use the ring.
+                const KvStream::View kv = (has_idx && !independent)
+                    ? kv_stream_.resolve(l, pages, k_pages, v_pages, d_selected_blocks_, meta,
+                                         rows, attn_sel_stride, stream)
+                    : KvStream::View{pages, k_pages, v_pages};
                 qsa_sparse_flash_decode_int4_batch_devpos(
-                    q, pages, k_pages, v_pages, d_selected_blocks_, meta, rows,
+                    q, kv.page_table, kv.k, kv.v,
+                    d_selected_blocks_, meta, rows,
                     d_qsa_split_o_, d_qsa_split_ml_, d_attn_out_ + i * 4096,
                     cfg_.qsa, 32, stream, gate, attn_sel_stride);
             } else {
@@ -2688,6 +2718,9 @@ void Qwen4DecodeEngine::prefill_chunk_wmma(
                                       d_engram_vec_, dma_stream_, engram_ready_ev_);
     }
 
+    // WMMA prefill appends K/V without going through the ring resolver, so no ring
+    // copy may survive it (ordered on compute_stream_, no host sync).
+    kv_stream_.invalidate(compute_stream_, /*reset_stats=*/false, /*sync=*/false);
     stage_step_meta_and_pos(start_pos, M, compute_stream_, slot);
     HIP_CHECK(hipMemcpyAsync(d_x_, h_pinned_embed_[slot],
                              static_cast<size_t>(M) * cfg_.hidden_size * sizeof(__half),
@@ -2730,7 +2763,12 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
     const GenerateOptions& opts,
     const std::function<void(int32_t)>& on_token)
 {
-    return generate_impl(prompt_ids, opts, on_token, nullptr);
+    GenerateResult res = generate_impl(prompt_ids, opts, on_token, nullptr);
+    if (const char* env = std::getenv("QWEN4_KV_RING_STATS");
+        env && *env && *env != '0') {
+        kv_stream_.print_stats(compute_stream_);
+    }
+    return res;
 }
 
 GenerateResult Qwen4DecodeEngine::generate_impl(
@@ -2743,6 +2781,9 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
     if (prompt_ids.empty()) return res;
     res.prompt_tokens = prompt_ids.size();
     if (opts.should_abort && opts.should_abort()) return res;
+
+    // New request: the page table and K/V contents are about to change.
+    kv_stream_.invalidate(compute_stream_, /*reset_stats=*/true, /*sync=*/true);
 
     auto t_start = std::chrono::steady_clock::now();
 
@@ -3165,6 +3206,9 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                                                 compute_stream_, is_deterministic,
                                                 d_recurrent_backup_, dma_stream_);
                     ++cp_idx;
+                    // The next prompt segment is bulk-prefilled through WMMA, which
+                    // bypasses the ring resolver (prefill_chunk_wmma invalidates too).
+                    kv_stream_.invalidate(compute_stream_, /*reset_stats=*/false, /*sync=*/true);
                 }
             }
             if (opts.should_abort && opts.should_abort()) {
@@ -3280,6 +3324,9 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                                                 compute_stream_, is_deterministic,
                                                 d_recurrent_backup_, dma_stream_);
                     ++cp_idx;
+                    // WMMA writes bypass the ring resolver; drop stale entries
+                    // before the next prompt segment (prefill_chunk_wmma invalidates too).
+                    kv_stream_.invalidate(compute_stream_, /*reset_stats=*/false, /*sync=*/true);
                 }
             }
 
@@ -3970,6 +4017,7 @@ DecodeTimings Qwen4DecodeEngine::benchmark_decode(
     if (!page_table_is_identity_) {
         restore_identity_page_table();
     }
+    kv_stream_.invalidate(compute_stream_, /*reset_stats=*/true, /*sync=*/true);
     const int fixed_pos = std::min(bench_pos, cfg_.max_seq_len - 5);
     for (int i = 0; i < warmup_steps; ++i) {
         (void)decode_step(10 + i, 20 + i, 30 + i, fixed_pos, use_hip_graph);
