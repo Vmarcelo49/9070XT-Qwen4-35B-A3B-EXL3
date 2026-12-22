@@ -270,6 +270,40 @@ bool test_real_checkpoint(const std::string& model_dir) {
     return all_ok;
 }
 
+// Independent bit-level reference for half-integer KA + 0.5 bpw: position t takes KA bits (even t) or KA + 1
+// bits (odd t); its 16-bit state is the window ending at the cumulative bit end, MSB-first across the
+// wrapped uint32 stream. Checks the closed-form extractor used by host and device decoders.
+bool test_half_bit_reference(int bpw) {
+    const int ka = exl3_half_ka(bpw);
+    const int words = exl3_tile_u32(bpw);
+    std::mt19937 rng(1234 + bpw);
+    size_t bad = 0;
+    for (int iter = 0; iter < 64; ++iter) {
+        std::vector<uint32_t> tile(words);
+        for (auto& v : tile) v = static_cast<uint32_t>(rng());
+        auto bit = [&](int b) {
+            b %= words * 32;
+            return (tile[b >> 5] >> (31 - (b & 31))) & 1u;
+        };
+        for (int lane = 0; lane < 32; ++lane) {
+            uint32_t ws[8];
+            extract_trellis_lane_half_host(tile.data(), ka, lane, ws);
+            for (int j = 0; j < 8; ++j) {
+                const int t = lane * 8 + j;
+                int end = 0;
+                for (int i = 0; i <= t; ++i) end += (i & 1) ? ka + 1 : ka;
+                end += words * 32;  // keep the window start non-negative
+                uint32_t ref = 0;
+                for (int i = 0; i < 16; ++i) ref = (ref << 1) | bit(end - 16 + i);
+                if ((ws[j] & 0xffffu) != ref) ++bad;
+            }
+        }
+    }
+    std::printf("[%s] half-bit %.1f bpw closed form vs bit-level reference: %zu mismatches\n",
+                bad ? "FAIL" : "PASS", bpw / 10.0, bad);
+    return bad == 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -297,8 +331,11 @@ int main(int argc, char** argv) {
     all_ok &= test_gemv_parity(4, 2048, 512, 2, true);
     all_ok &= test_gemv_parity(1, 2048, 2048, 6, false);
 
-    // EXL3 v3 mul1 + 2.5/4/5/6 bpw bit-exact parity
-    for (int bpw : {kExl3Bpw2_5, 4, 5, 6}) {
+    all_ok &= test_half_bit_reference(kExl3Bpw2_5);
+    all_ok &= test_half_bit_reference(kExl3Bpw3_5);
+
+    // EXL3 v3 mul1 + 2.5/3.5/4/5/6/8 bpw bit-exact parity
+    for (int bpw : {kExl3Bpw2_5, kExl3Bpw3_5, 4, 5, 6, 8}) {
         all_ok &= test_reconstruct_bit_exact(128, 128, bpw, Exl3Codebook::Mul1);
         all_ok &= test_gemv_parity(1, 512, 512, bpw, true, Exl3Codebook::Mul1);
         all_ok &= test_gemv_parity(4, 512, 512, bpw, true, Exl3Codebook::Mul1);

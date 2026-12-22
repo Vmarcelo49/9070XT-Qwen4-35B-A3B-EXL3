@@ -17,6 +17,17 @@ namespace qwen4 {
 // Encodes fractional 2.5 bpw (40 uint16 = 20 uint32 per 16x16 tile).
 // Integer bitwidths use their literal value: 2, 3, 4, 5, 6, 8.
 inline constexpr int kExl3Bpw2_5 = 25;
+// Encodes fractional 3.5 bpw (56 uint16 = 28 uint32 per 16x16 tile).
+inline constexpr int kExl3Bpw3_5 = 35;
+
+constexpr bool exl3_is_half_bpw(int bpw) {
+    return bpw == kExl3Bpw2_5 || bpw == kExl3Bpw3_5;
+}
+
+// Integer part KA of a half-integer rate KA + 0.5.
+constexpr int exl3_half_ka(int bpw) {
+    return bpw == kExl3Bpw3_5 ? 3 : 2;
+}
 
 enum class Exl3Codebook : int {
     Mcg  = 0,  // ExLlamaV3 cb == 1 (0xCBAC1FEDu)
@@ -24,7 +35,7 @@ enum class Exl3Codebook : int {
 };
 
 constexpr int exl3_bpw_x2(int bpw) {
-    return (bpw == kExl3Bpw2_5) ? 5 : (bpw * 2);
+    return (bpw == kExl3Bpw2_5) ? 5 : (bpw == kExl3Bpw3_5) ? 7 : (bpw * 2);
 }
 
 constexpr int exl3_tile_u16(int bpw) {
@@ -143,25 +154,32 @@ inline uint32_t extract_trellis_window_host(const uint32_t* tile_u32, int bits, 
     return static_cast<uint32_t>((merged >> (s0 & 31)) & 0xffffu);
 }
 
-// Bit-exact EXL3 half-integer 2.5 bpw trellis extraction for lane in [0..31] (8 consecutive windows).
-inline void extract_trellis_lane_2_5bpw_host(const uint32_t* tile_u32, int lane, uint32_t w[8]) {
-    constexpr int words = 20;
-    const int e7 = (lane * 4 + 4) * 5 + 128 * 5;
-    const int e3 = e7 - 10;
+// Bit-exact EXL3 half-integer KA + 0.5 bpw trellis extraction for lane in [0..31] (8 consecutive windows).
+// Positions alternate KA and KA + 1 bits (odd positions carry the extra bit), as in ExLlamaV3 dq8_half.
+inline void extract_trellis_lane_half_host(const uint32_t* tile_u32, int ka, int lane, uint32_t w[8]) {
+    const int bits2 = 2 * ka + 1;
+    const int words = 4 * bits2;
+    const int gspan = 18 + 3 * ka;
+    const int e7 = (lane * 4 + 4) * bits2 + 128 * bits2;
+    const int e3 = e7 - 2 * bits2;
     auto extract_group = [&](int e, uint32_t& o0, uint32_t& o1, uint32_t& o2, uint32_t& o3) {
         const int hi = ((e - 1) >> 5) % words;
-        const int lo = ((e - 24) >> 5) % words;
+        const int lo = ((e - gspan) >> 5) % words;
         const int s = (-e) & 31;
         const uint64_t merged = (static_cast<uint64_t>(tile_u32[lo]) << 32) |
                                 static_cast<uint64_t>(tile_u32[hi]);
         const uint32_t t = static_cast<uint32_t>(merged >> s);
         o3 = t & 0xffffu;
-        o2 = (t >> 3) & 0xffffu;
-        o1 = (t >> 5) & 0xffffu;
-        o0 = (t >> 8) & 0xffffu;
+        o2 = (t >> (ka + 1)) & 0xffffu;
+        o1 = (t >> (2 * ka + 1)) & 0xffffu;
+        o0 = (t >> (3 * ka + 2)) & 0xffffu;
     };
     extract_group(e3, w[0], w[1], w[2], w[3]);
     extract_group(e7, w[4], w[5], w[6], w[7]);
+}
+
+inline void extract_trellis_lane_2_5bpw_host(const uint32_t* tile_u32, int lane, uint32_t w[8]) {
+    extract_trellis_lane_half_host(tile_u32, 2, lane, w);
 }
 
 // Reconstruct a single 16x16 EXL3 tile (row-major [16, 16] fp16 bits) on CPU.
@@ -178,8 +196,8 @@ inline void reconstruct_tile_host(
         const int base = lane << 3;
 
         uint32_t ws[8];
-        if (bpw == kExl3Bpw2_5) {
-            extract_trellis_lane_2_5bpw_host(tile_u32, lane, ws);
+        if (exl3_is_half_bpw(bpw)) {
+            extract_trellis_lane_half_host(tile_u32, exl3_half_ka(bpw), lane, ws);
         } else {
             for (int j = 0; j < 8; ++j) {
                 ws[j] = extract_trellis_window_host(tile_u32, bpw, base + j);
@@ -285,6 +303,15 @@ struct TrellisRaw<4> {
     uint32_t u1;
 };
 
+// 3.5 bpw: (lo, hi) word pair for each of the two 4-window groups.
+template <>
+struct TrellisRaw<kExl3Bpw3_5> {
+    uint32_t a3;
+    uint32_t b3;
+    uint32_t a7;
+    uint32_t b7;
+};
+
 template <>
 struct TrellisRaw<5> {
     uint32_t u0;
@@ -325,6 +352,16 @@ __device__ __forceinline__ TrellisRaw<BITS> load_trellis_raw(
         const uint32_t i1 = (i0 == 19u) ? 0u : (i0 + 1u);
         raw.u0 = ptr[i0];
         raw.u1 = ptr[i1];
+    } else if constexpr (BITS == kExl3Bpw3_5) {
+        // 3.5 bpw: 28 uint32 words (112 bytes). Window ends e7 = 28*lid + 924, e3 = e7 - 14; each group of
+        // four windows spans 27 bits = at most 2 words (ExLlamaV3 dq8_half<3>). 8 windows span 41 bits.
+        const uint32_t e7 = 28u * lid + 924u;
+        const uint32_t e3 = e7 - 14u;
+        auto wrap = [](uint32_t i) { return i >= 28u ? i - 28u : i; };
+        raw.a3 = ptr[wrap((e3 - 27u) >> 5)];
+        raw.b3 = ptr[wrap((e3 - 1u) >> 5)];
+        raw.a7 = ptr[wrap((e7 - 27u) >> 5)];
+        raw.b7 = ptr[wrap((e7 - 1u) >> 5)];
     } else if constexpr (BITS == 3) {
         // 24 uint32 words (96 bytes). 8 weights span 37 bits -> 2 words.
         const uint32_t b0 = (lid * 8u + 257u) * 3u - 16u;
@@ -399,6 +436,20 @@ __device__ __forceinline__ void decode_trellis_raw(
         w2 = t3 >> 3;
         w1 = t3 >> 5;
         w0 = t3 >> 8;
+    } else if constexpr (BITS == kExl3Bpw3_5) {
+        const uint32_t e7 = 28u * static_cast<uint32_t>(lane_id) + 924u;
+        const uint32_t s7 = (0u - e7) & 31u;
+        const uint32_t s3 = (s7 + 14u) & 31u;  // e3 = e7 - 14
+        const uint32_t t7 = rshift_pair(raw.a7, raw.b7, s7);
+        const uint32_t t3 = rshift_pair(raw.a3, raw.b3, s3);
+        w7 = t7;
+        w6 = t7 >> 4;
+        w5 = t7 >> 7;
+        w4 = t7 >> 11;
+        w3 = t3;
+        w2 = t3 >> 4;
+        w1 = t3 >> 7;
+        w0 = t3 >> 11;
     } else if constexpr (BITS == 3) {
         const int b2 = (lane_id * 8 + 257) * 3 + 21;
         const uint32_t s2 = static_cast<uint32_t>((-b2) & 31);

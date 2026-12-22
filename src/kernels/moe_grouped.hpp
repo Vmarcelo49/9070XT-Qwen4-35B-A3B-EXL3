@@ -57,7 +57,18 @@ struct MoeLayerExl3Gpu {
     int down_bpw = 4;                            // 2, 25 (2.5), 3, or 4 (per-layer dynamic EXL3 bpw)
     int shared_bpw = 6;                          // 4, 5, or 6 (shared expert EXL3 bpw)
     Exl3Codebook codebook = Exl3Codebook::Mcg;
+
+    // Per-expert {u32 word offset into the projection slab, bpw code} for checkpoints whose experts
+    // use different bit widths (e.g. EXL3-KFC). gate and up share one table: their bits and packed
+    // sizes match per expert. Set by the loader for every layer; uniform layers keep using the
+    // compile-time stride above unless their bit combination has no uniform kernel instance.
+    const uint2* gu_meta = nullptr;              // [num_experts]
+    const uint2* down_meta = nullptr;            // [num_experts]
+    bool mixed = false;                          // some experts differ in gate/up or down bpw
 };
+
+// bpw code (in gate_bpw/down_bpw template parameters) for the per-expert table path.
+inline constexpr int kExl3BpwMixed = -1;
 
 // Scratch workspace for decode MoE (tiny: ~80 KiB, stays 100% in L2 / Infinity Cache).
 struct MoeDecodeScratch {

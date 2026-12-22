@@ -387,6 +387,8 @@ bool SafetensorsRepo::get_exl3_group(const std::string& prefix, Exl3TensorGroup&
     const int64_t tile_u16 = trellis->shape[2];
     if (tile_u16 == 40) {
         out.bpw = 25;  // 2.5 bpw half-bit trellis (20 uint32 / tile)
+    } else if (tile_u16 == 56) {
+        out.bpw = 35;  // 3.5 bpw half-bit trellis (28 uint32 / tile)
     } else if ((tile_u16 & 15) == 0) {
         out.bpw = static_cast<int>(tile_u16 / 16);
     } else {
