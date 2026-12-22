@@ -1309,8 +1309,15 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     uint64_t engram_total_rows = 0;
     std::vector<uint16_t> engram_head_bias_copy;
 
+    // QWEN4_ENGRAM_CACHE_MB: optional size of the streamed (non full-RAM) S3-FIFO cache; default 8 GiB.
+    size_t engram_cache_bytes = 8ULL << 30;
+    if (const char* cm = std::getenv("QWEN4_ENGRAM_CACHE_MB")) {
+        const long long mb = std::atoll(cm);
+        if (mb > 0) engram_cache_bytes = static_cast<size_t>(mb) << 20;
+    }
+
     if (use_trellis_engram) {
-        engram_cfg.lru_cache_bytes = 8ULL << 30;
+        engram_cfg.lru_cache_bytes = engram_cache_bytes;
         auto load_i64_meta = [&](const char* a, const char* b, void* dst, size_t bytes) {
             if (const TensorMeta* m = repo.find(ple_emb + a)) {
                 std::memcpy(dst, repo.data_ptr(*m), bytes);
@@ -1346,7 +1353,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
             }
         }
     } else {
-        engram_cfg.lru_cache_bytes = 8ULL << 30;
+        engram_cfg.lru_cache_bytes = engram_cache_bytes;
         engram_file_path = (fs::path(model_dir) / "engram.bin").string();
         const size_t entry_bytes = 128u * sizeof(uint16_t);
         if (!fs::exists(engram_file_path)) {
