@@ -106,10 +106,12 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 
 | Option / Env Var | Default | Description |
 | :--- | :---: | :--- |
-| `--ctx <N>` | `327680` | Maximum context window (`INT4` paged KV + QSA cache preallocation) |
+| `--ctx <N>` | `327680` | Maximum context window (`INT4` paged KV + QSA cache preallocation). With `--kv-host-layers 10` the 3.0bpw checkpoint loads `--ctx 524288`. |
 | `--max-output-tokens <N>` | `65536` | Default maximum generation tokens per request |
 | `--effort <level>` | `high` | Default thinking effort: `off`, `low`, `high`, or `xhigh` |
 | `--no-vision` | off | Skip pinned Vision tower loading (text-only) |
+| `--kv-host-layers <N>` | `0` | Keep the K/V pools of the first N QSA (full-attention) layers in pinned, coherent host RAM; any negative value offloads every QSA layer. Frees about 0.18 GiB per layer at 320K and trades PCIe reads for VRAM. |
+| `--kv-resident <tokens>` | `0` | Optional VRAM page ring per host-backed QSA layer. Before decode attention the GPU resolver copies the selected pages from the pinned host pool into the ring. Requires `--kv-host-layers` and `--continuous-batch 1`; `0` disables it. Use e.g. `40960` or `81920`. |
 | `--prefix-cache-slots <N>` | `32` | Number of Tier 1 pinned-RAM prefix snapshots |
 | `--continuous-batch <N>` | `1` | Allow 2–4 concurrent text decoders on one model with HIP graphs. Each enabled row costs about 62 MiB of additional VRAM. |
 | `--extra-model <id=dir>` | — | Register extra checkpoint(s) for HTTP hot-swap |
@@ -121,6 +123,20 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `QWEN4_MTP_SHORTLIST` | `128` | Number of 128-token blocks to rescore per draft. Set to `0` for full-vocabulary drafts. The index is skipped with `--no-speculative`, unsupported heads or insufficient VRAM. |
 | `QWEN4_MTP_CASE1_RECOVERY` | `1` | Keep accepted rows after a rejection (`1`, about 4.4 MiB extra VRAM) or roll back and replay them (`0`) |
 | `QWEN4_MTP_ROPE_SHIFT` | `0` | Optional integer RoPE position offset for MTP layer |
+| `QWEN4_KV_HOST_LAYERS` | `0` | Default for `--kv-host-layers` when the flag is not passed. |
+| `QWEN4_KV_RESIDENT` | `0` | Default for `--kv-resident` when the flag is not passed. |
+| `QWEN4_KV_RING_STATS` | off | Set to `1` to print per-request resident-page-ring counters (hits, misses, evictions, unresolved pages, resolve calls) to stdout. `unresolved` must stay `0`. |
+
+With `--kv-host-layers 10 --ctx 524288`, the 3.0bpw checkpoint fits the 512K
+context on the RX 9070 XT; `--kv-resident 81920` adds a 450 MiB VRAM page
+ring while keeping the MTP shortlist. The ring resolver
+(`src/kernels/kv_ring.hip`, host side in `src/model/kv_stream.cpp`) runs on the
+position-independent decode path and on the short decode-style tails of prompt
+prefill; bulk WMMA prefill reads and writes the host pool directly. Every
+resolve re-reads the pages written since the previous one, the whole ring is
+invalidated at request start, before every WMMA prefill chunk and at each
+prefix-cache checkpoint, and `--kv-resident` is disabled when
+`--continuous-batch > 1`.
 
 For standalone servers handling overlapping text requests, try `--continuous-batch 4`.
 The server admits requests in arrival order when their combined input and output budgets
