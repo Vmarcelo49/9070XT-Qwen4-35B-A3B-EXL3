@@ -124,6 +124,7 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `QWEN4_ROCJPEG` | `auto` | Hardware VCN baseline JPEG decode via `rocJPEG 1.13.0` (`auto`: large images >= 512×512 with >= 512 MiB free VRAM, `1` force, `0` CPU only) |
 | `QWEN4_ENGRAM_FORMAT` | `auto` | Engram table loader selection: `auto` (prefers `ngram_embedding.safetensors`), `trellis`, or `bf16` |
 | `QWEN4_ENGRAM_RAM` | `auto` | Trellis Engram residency: `auto` (async `O_DIRECT` RAM preload when host RAM fits, else S3-FIFO), `async`, `sync` (block until loaded), or `s3fifo` |
+| `QWEN4_ENGRAM_CACHE_MB` | `8192` | RAM cache limit of the `s3fifo` mode |
 | `QWEN4_MTP_TARGET_K` | `auto` | Speculative draft depth: `auto` (adaptive EMA `1..3`) or fixed `1`, `2`, `3` |
 | `QWEN4_MTP_SHORTLIST` | `128` | Number of 128-token blocks to rescore per draft. Set to `0` for full-vocabulary drafts. The index is skipped with `--no-speculative`, unsupported heads or insufficient VRAM. |
 | `QWEN4_MTP_CASE1_RECOVERY` | `1` | Keep accepted rows after a rejection (`1`, about 4.4 MiB extra VRAM) or roll back and replay them (`0`) |
