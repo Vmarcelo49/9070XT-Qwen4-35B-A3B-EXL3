@@ -186,34 +186,6 @@ void qsa_sparse_flash_decode_int4_batch_devpos(
     const __half* d_gate = nullptr,   // optional [M, num_q_heads, head_dim] for fused sigmoid gate
     int sel_stride = 0);              // > 0 => per-token selected_blocks[m * sel_stride]
 
-// Resolve the selected QSA K/V pages for one layer into a per-layer VRAM ring cache.
-// d_ring_map maps logical page -> ring slot (-1 = absent, -2 = pending miss).
-// On return every logical page referenced by the current selected blocks is resident.
-void qsa_kv_ring_resolve(
-    const int32_t* d_full_page_table,
-    const Int4Group32* d_full_k,
-    const Int4Group32* d_full_v,
-    const int32_t* d_selected_blocks,
-    const QsaStepMeta* d_meta,
-    int M,
-    int sel_stride,
-    Int4Group32* d_ring_k,
-    Int4Group32* d_ring_v,
-    int32_t* d_ring_map,
-    int32_t* d_ring_slot_page,
-    uint32_t* d_ring_slot_ref,
-    uint8_t* d_ring_slot_used,
-    uint32_t* d_ring_epoch,
-    uint32_t* d_ring_cursor,
-    int32_t* d_miss_pages,
-    int32_t* d_miss_slots,
-    uint32_t* d_miss_counter,
-    uint32_t* d_hit_counter,
-    int ring_pages,
-    int max_pages,
-    const QsaConfig& cfg,
-    hipStream_t stream = nullptr);
-
 // Fused Qwen4 Full-Attention Q+Gate Split + Centered Q/K RMSNorm + Partial Interleaved M-RoPE
 // + INT4 Paged KV Cache Append (collapses 5 kernel launches into 1, HIP-Graph safe via d_meta!):
 void qsa_prep_qkv_append_fused_fp16(

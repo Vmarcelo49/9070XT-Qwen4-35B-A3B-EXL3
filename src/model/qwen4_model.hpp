@@ -16,6 +16,7 @@
 #include "kernels/sampling.hpp"
 #include "kernels/speculative_state.hpp"
 #include "loader/safetensors.hpp"
+#include "model/kv_stream.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -45,12 +46,12 @@ struct Qwen4ModelConfig {
     PrefixCacheConfig prefix_cache;
     bool enable_mtp_shortlist = true;
     int max_decode_batch = 1;         // 1 keeps the single-request memory footprint
-    // Number of QSA layers whose K/V pools live in pinned host RAM instead of VRAM.
-    // 0 keeps the original all-VRAM behavior; a negative value offloads every QSA layer.
+    // KV streaming (model/kv_stream.hpp). Number of QSA layers, first ones first, whose
+    // K/V pools live in pinned host RAM instead of VRAM: 0 = all in VRAM, < 0 = every
+    // QSA layer.
     int kv_host_layers = 0;
-    // Approximate number of tokens kept in a resident VRAM page ring per host-backed
-    // QSA layer. 0 disables the ring (direct host reads only). The resolver loads
-    // selected pages from the host-backed pool into this VRAM ring.
+    // Resident VRAM page ring per host-backed QSA layer, in tokens. 0 = no ring (decode
+    // reads the host pool directly). Only used with max_decode_batch == 1.
     int kv_resident_tokens = 0;
 };
 
@@ -384,8 +385,6 @@ private:
     void run_mtp_draft_devpos(const __half* d_hid_src, int cand_offset,
                               SpecDraftDist* d_out_draft, int32_t* d_out_tok, hipStream_t stream,
                               bool greedy_only = false);
-    void clear_kv_rings(bool reset_counters = true);
-    void print_kv_ring_stats();
     void allocate_runtime_buffers();
     void free_all();
 
@@ -549,20 +548,10 @@ private:
     // Per-layer INT4 Paged KV caches + QSA compressed indexer caches (10 full-attention layers)
     std::vector<Int4Group32*> d_k_pages_;
     std::vector<Int4Group32*> d_v_pages_;
-    // Per-layer resident page ring for host-backed K/V layers (nullptr when disabled).
-    std::vector<Int4Group32*> d_kv_ring_k_;
-    std::vector<Int4Group32*> d_kv_ring_v_;
-    std::vector<int32_t*> d_kv_ring_map_;
-    std::vector<int32_t*> d_kv_ring_slot_page_;
-    std::vector<uint32_t*> d_kv_ring_slot_ref_;
-    std::vector<uint8_t*> d_kv_ring_slot_used_;
-    std::vector<uint32_t*> d_kv_ring_epoch_;
-    std::vector<uint32_t*> d_kv_ring_cursor_;
-    int32_t* d_kv_ring_miss_pages_ = nullptr;
-    int32_t* d_kv_ring_miss_slots_ = nullptr;
-    uint32_t* d_kv_ring_miss_count_ = nullptr;
-    uint32_t* d_kv_ring_hit_count_ = nullptr;
-    int kv_ring_pages_ = 0;
+    // Host-backed K/V pools of the first kv_host_layers QSA layers and their resident
+    // VRAM page rings (model/kv_stream.hpp). d_k_pages_/d_v_pages_ point into it for
+    // those layers.
+    KvStream kv_stream_;
     std::vector<Int8Vec128*> d_idx_k_caches_;
     std::vector<QsaIndexerTailState*> d_idx_k_tails_;
     int max_kv_pages_ = 0;
@@ -578,25 +567,12 @@ private:
     MoePrefillScratch moe_prefill_scratch_{};
 
     std::vector<void*> owned_gpu_ptrs_;
-    std::vector<void*> owned_host_mapped_ptrs_;
     template <typename T>
     T* gpu_alloc(size_t count) {
         T* p = nullptr;
         HIP_CHECK(hipMalloc(&p, count * sizeof(T)));
         owned_gpu_ptrs_.push_back(p);
         return p;
-    }
-    template <typename T>
-    T* host_mapped_alloc(size_t count) {
-        void* host = nullptr;
-        HIP_CHECK(hipHostMalloc(&host, count * sizeof(T), hipHostMallocMapped));
-        void* dev = nullptr;
-        if (hipHostGetDevicePointer(&dev, host, 0) != hipSuccess) {
-            (void)hipHostFree(host);
-            throw std::runtime_error("hipHostGetDevicePointer failed for mapped K/V host allocation");
-        }
-        owned_host_mapped_ptrs_.push_back(host);
-        return reinterpret_cast<T*>(dev);
     }
 };
 

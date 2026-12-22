@@ -78,6 +78,18 @@ bool is_checkpoint_dir(const fs::path& dir) {
 
 }  // namespace
 
+// Strict integer parsing for the KV streaming options: the whole text must be an
+// integer in [lo, hi].
+static bool parse_int_option(const std::string& text, int lo, int hi, int& out) {
+    int v = 0;
+    const char* first = text.data();
+    const char* last = text.data() + text.size();
+    auto [end, ec] = std::from_chars(first, last, v);
+    if (text.empty() || ec != std::errc{} || end != last || v < lo || v > hi) return false;
+    out = v;
+    return true;
+}
+
 int main(int argc, char** argv) {
     (void)std::signal(SIGPIPE, SIG_IGN);
 
@@ -85,13 +97,21 @@ int main(int argc, char** argv) {
     int ctx_len = 327680;  // 320K default (safest max context with layer-streamed Vision on 16 GiB VRAM)
     int max_output_tokens = 65536;
     int decode_batch = 1;
+    // KV streaming (model/kv_stream.hpp). The environment gives the defaults, flags win.
+    // --kv-host-layers: QSA layers backed by host RAM (negative = all of them).
+    // --kv-resident: VRAM page ring per host-backed layer, in tokens (0 = none).
+    constexpr int kMaxKvOption = 1 << 30;
     int kv_host_layers = 0;
-    if (const char* env = std::getenv("QWEN4_KV_HOST_LAYERS")) {
-        kv_host_layers = std::atoi(env);
-    }
     int kv_resident_tokens = 0;
-    if (const char* env = std::getenv("QWEN4_KV_RESIDENT")) {
-        kv_resident_tokens = std::atoi(env);
+    if (const char* env = std::getenv("QWEN4_KV_HOST_LAYERS");
+        env && !parse_int_option(env, -kMaxKvOption, kMaxKvOption, kv_host_layers)) {
+        std::fprintf(stderr, "Error: QWEN4_KV_HOST_LAYERS expects an integer\n");
+        return 1;
+    }
+    if (const char* env = std::getenv("QWEN4_KV_RESIDENT");
+        env && !parse_int_option(env, 0, kMaxKvOption, kv_resident_tokens)) {
+        std::fprintf(stderr, "Error: QWEN4_KV_RESIDENT expects an integer >= 0\n");
+        return 1;
     }
     bool no_vision = false;
     bool benchmark_only = false;
@@ -144,11 +164,19 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        else if (arg == "--kv-host-layers" && i + 1 < argc) {
-            kv_host_layers = std::atoi(argv[++i]);
+        else if (arg == "--kv-host-layers") {
+            const std::string value = i + 1 < argc ? argv[++i] : "";
+            if (!parse_int_option(value, -kMaxKvOption, kMaxKvOption, kv_host_layers)) {
+                std::fprintf(stderr, "Error: --kv-host-layers expects an integer (negative = all QSA layers)\n");
+                return 1;
+            }
         }
-        else if (arg == "--kv-resident" && i + 1 < argc) {
-            kv_resident_tokens = std::atoi(argv[++i]);
+        else if (arg == "--kv-resident") {
+            const std::string value = i + 1 < argc ? argv[++i] : "";
+            if (!parse_int_option(value, 0, kMaxKvOption, kv_resident_tokens)) {
+                std::fprintf(stderr, "Error: --kv-resident expects a token count >= 0\n");
+                return 1;
+            }
         }
         else if (arg == "--prefix-cache-slots" && i + 1 < argc) {
             prefix_cache_slots = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
@@ -173,6 +201,9 @@ int main(int argc, char** argv) {
     cfg.max_decode_batch = decode_batch;
     cfg.kv_host_layers = kv_host_layers;
     cfg.kv_resident_tokens = kv_resident_tokens;
+    if (kv_resident_tokens > 0 && kv_host_layers == 0) {
+        std::fprintf(stderr, "[KV] --kv-resident has no effect without --kv-host-layers\n");
+    }
     cfg.enable_mtp_shortlist = srv_cfg.use_speculative_decode;
     cfg.prefix_cache.enabled = srv_cfg.use_prefix_cache;
     cfg.prefix_cache.max_snapshots = prefix_cache_slots;
