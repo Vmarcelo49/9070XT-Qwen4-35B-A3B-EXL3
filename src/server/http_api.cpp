@@ -81,6 +81,101 @@ std::string url_decode(std::string_view sv) {
     return out;
 }
 
+// Incremental UTF-8 boundary buffer for streaming detokenization.
+//
+// The Qwen tokenizer is byte-level: a single code point can be split across
+// several BPE tokens, and decode_token() returns those tokens as raw bytes.
+// Decoding one token at a time and serializing the piece straight into a JSON
+// string therefore emits fragments of a UTF-8 sequence (invalid JSON/UTF-8).
+// This buffer releases only complete code points and keeps an incomplete
+// trailing sequence until the next token completes it.
+class Utf8StreamBuffer {
+public:
+    std::string feed(std::string_view bytes) {
+        pending_.append(bytes);
+        std::string out;
+        out.reserve(pending_.size());
+        size_t i = 0;
+        while (i < pending_.size()) {
+            const unsigned char lead = static_cast<unsigned char>(pending_[i]);
+            const size_t seq_len = utf8_sequence_length(lead);
+            if (seq_len == 0) {
+                append_replacement(out);
+                ++i;
+                continue;
+            }
+            if (seq_len == 1) {
+                out.push_back(static_cast<char>(lead));
+                ++i;
+                continue;
+            }
+            const size_t avail = pending_.size() - i;
+            const unsigned char* seq =
+                reinterpret_cast<const unsigned char*>(pending_.data() + i);
+            if (avail < seq_len) {
+                if (utf8_prefix_valid(seq, avail, seq_len)) break;
+                append_replacement(out);
+                ++i;
+                continue;
+            }
+            if (utf8_prefix_valid(seq, seq_len, seq_len)) {
+                out.append(pending_, i, seq_len);
+                i += seq_len;
+            } else {
+                append_replacement(out);
+                ++i;
+            }
+        }
+        pending_.erase(0, i);
+        return out;
+    }
+
+    // Call once generation has ended. A leftover partial sequence (for
+    // example a max_tokens cut in the middle of a character) cannot become
+    // valid UTF-8 anymore, so replace it instead of emitting raw bytes.
+    std::string flush() {
+        std::string out;
+        if (!pending_.empty()) append_replacement(out);
+        pending_.clear();
+        return out;
+    }
+
+private:
+    static size_t utf8_sequence_length(unsigned char lead) {
+        if (lead < 0x80) return 1;
+        if (lead >= 0xC2 && lead <= 0xDF) return 2;
+        if (lead >= 0xE0 && lead <= 0xEF) return 3;
+        if (lead >= 0xF0 && lead <= 0xF4) return 4;
+        return 0;
+    }
+
+    static bool is_continuation(unsigned char c) {
+        return (c & 0xC0) == 0x80;
+    }
+
+    static bool utf8_prefix_valid(const unsigned char* seq, size_t avail, size_t seq_len) {
+        if (avail == 0) return false;
+        if (avail == 1) return true;  // lead byte was checked by utf8_sequence_length
+        const unsigned char b1 = seq[1];
+        if (!is_continuation(b1)) return false;
+        if (seq_len == 2) return true;
+        if (seq[0] == 0xE0 && b1 < 0xA0) return false;
+        if (seq[0] == 0xED && b1 > 0x9F) return false;
+        if (seq[0] == 0xF0 && b1 < 0x90) return false;
+        if (seq[0] == 0xF4 && b1 > 0x8F) return false;
+        if (avail == 2) return true;
+        if (!is_continuation(seq[2])) return false;
+        if (avail == 3) return true;
+        return is_continuation(seq[3]);
+    }
+
+    static void append_replacement(std::string& out) {
+        out += "\xEF\xBF\xBD";
+    }
+
+    std::string pending_;
+};
+
 std::unordered_map<std::string, std::string> parse_query_params(std::string_view query) {
     std::unordered_map<std::string, std::string> params;
     size_t pos = 0;
@@ -2590,38 +2685,40 @@ void HttpApiServer::handle_connection(int cli) {
                         };
                     }
 
+                    Utf8StreamBuffer utf8_stream;
+                    auto emit_stream_piece = [&](std::string_view piece) {
+                        if (!stream_ok || stop_triggered || piece.empty()) return;
+                        if (!parser.feed(piece, cbs)) {
+                            stop_triggered = true;
+                            return;
+                        }
+                        if (is_chat) return;
+                        JsonValue choice = JsonValue::make_object();
+                        choice.set("index", 0);
+                        choice.set("text", std::string(piece));
+                        choice.set("finish_reason", nullptr);
+                        JsonValue choices = JsonValue::make_array();
+                        choices.push_back(std::move(choice));
+                        JsonValue chunk = JsonValue::make_object();
+                        chunk.set("id", cmpl_id);
+                        chunk.set("object", "text_completion");
+                        chunk.set("created", created_ts);
+                        chunk.set("model", model_id);
+                        chunk.set("choices", std::move(choices));
+                        stream_ok = send_http_chunk(cli, "data: " + dump_json(chunk) + "\n\n");
+                    };
                     gres = generate_request(queued, prompt_ids, gopts, [&](int32_t tok_id) {
                         if (!stream_ok || stop_triggered) return;
-                        std::string piece = tokenizer_.is_loaded()
+                        std::string raw = tokenizer_.is_loaded()
                             ? tokenizer_.decode({tok_id}, /*skip_special_tokens=*/true)
                             : ("tok" + std::to_string(tok_id) + " ");
-                        if (is_chat) {
-                            if (!parser.feed(piece, cbs)) {
-                                stop_triggered = true;
-                            }
-                        } else {
-                            if (!parser.feed(piece, cbs)) {
-                                stop_triggered = true;
-                            }
-                            if (!piece.empty() && !stop_triggered) {
-                                JsonValue choice = JsonValue::make_object();
-                                choice.set("index", 0);
-                                choice.set("text", piece);
-                                choice.set("finish_reason", nullptr);
-                                JsonValue choices = JsonValue::make_array();
-                                choices.push_back(std::move(choice));
-                                JsonValue chunk = JsonValue::make_object();
-                                chunk.set("id", cmpl_id);
-                                chunk.set("object", "text_completion");
-                                chunk.set("created", created_ts);
-                                chunk.set("model", model_id);
-                                chunk.set("choices", std::move(choices));
-                                stream_ok = send_http_chunk(cli, "data: " + dump_json(chunk) + "\n\n");
-                            }
-                        }
+                        emit_stream_piece(utf8_stream.feed(raw));
                     });
                     if (stream_ok && !stop_triggered) {
-                        parser.finish(cbs);
+                        emit_stream_piece(utf8_stream.flush());
+                        if (stream_ok && !stop_triggered) {
+                            parser.finish(cbs);
+                        }
                     }
                 } else {
                     gres = generate_request(queued, prompt_ids, gopts);
@@ -3469,14 +3566,18 @@ void HttpApiServer::handle_connection(int cli) {
                         }
                     };
 
+                    Utf8StreamBuffer utf8_stream;
                     gres = generate_request(queued, prompt_ids, gopts, [&](int32_t tok_id) {
                         if (!stream_ok) return;
-                        std::string piece = tokenizer_.is_loaded()
+                        std::string raw = tokenizer_.is_loaded()
                             ? tokenizer_.decode({tok_id}, /*skip_special_tokens=*/true)
                             : ("tok" + std::to_string(tok_id) + " ");
-                        (void)parser.feed(piece, cbs);
+                        std::string piece = utf8_stream.feed(raw);
+                        if (!piece.empty()) (void)parser.feed(piece, cbs);
                     });
                     if (stream_ok) {
+                        std::string tail = utf8_stream.flush();
+                        if (!tail.empty()) (void)parser.feed(tail, cbs);
                         parser.finish(cbs);
                         close_open_item();
                         if (streamed_output_arr.empty()) {
@@ -4795,17 +4896,23 @@ void HttpApiServer::handle_connection(int cli) {
                         }
                     };
 
+                    Utf8StreamBuffer utf8_stream;
                     gres = generate_request(queued, prompt_ids, gopts, [&](int32_t tok_id) {
                         if (!stream_ok || stop_triggered) return;
-                        std::string piece = tokenizer_.is_loaded()
+                        std::string raw = tokenizer_.is_loaded()
                             ? tokenizer_.decode({tok_id}, /*skip_special_tokens=*/true)
                             : ("tok" + std::to_string(tok_id) + " ");
-                        if (!parser.feed(piece, cbs)) {
+                        std::string piece = utf8_stream.feed(raw);
+                        if (!piece.empty() && !parser.feed(piece, cbs)) {
                             stop_triggered = true;
                         }
                     });
                     if (stream_ok && !stop_triggered) {
-                        parser.finish(cbs);
+                        std::string tail = utf8_stream.flush();
+                        if (!tail.empty() && !parser.feed(tail, cbs)) {
+                            stop_triggered = true;
+                        }
+                        if (!stop_triggered) parser.finish(cbs);
                     }
                     if (stream_ok) {
                         close_open_blk();
