@@ -115,7 +115,7 @@ __global__ void select_blocks(Scratch* scratch, int n, int count) {
 
 bool MtpShortlist::supports(const Exl3LinearGpu& head) {
     return head.K == kHidden && head.N > 0 && head.N % 128 == 0 && head.N / 128 <= kMaxBlocks &&
-           head.bpw == 6 && head.codebook == Exl3Codebook::Mul1;
+           (head.bpw == 6 || head.bpw == 8) && head.codebook == Exl3Codebook::Mul1;
 }
 
 void MtpShortlist::build(const Exl3LinearGpu& head, __half* weights, __half* rotated,

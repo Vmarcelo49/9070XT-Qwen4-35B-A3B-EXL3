@@ -1397,7 +1397,9 @@ void dispatch_bpw_m(
             case kExl3Bpw2_5: dispatch_m<kExl3Bpw2_5, 1, FUSE_IN_WHT>(d_trellis, d_x_in, d_suh, d_y_out, d_svh, d_partial, M, K, N, fuse_out_wht, stream); break;
             case 4:           dispatch_m<4, 1, FUSE_IN_WHT>(d_trellis, d_x_in, d_suh, d_y_out, d_svh, d_partial, M, K, N, fuse_out_wht, stream); break;
             case 5:           dispatch_m<5, 1, FUSE_IN_WHT>(d_trellis, d_x_in, d_suh, d_y_out, d_svh, d_partial, M, K, N, fuse_out_wht, stream); break;
+            case kExl3Bpw3_5: dispatch_m<kExl3Bpw3_5, 1, FUSE_IN_WHT>(d_trellis, d_x_in, d_suh, d_y_out, d_svh, d_partial, M, K, N, fuse_out_wht, stream); break;
             case 6:           dispatch_m<6, 1, FUSE_IN_WHT>(d_trellis, d_x_in, d_suh, d_y_out, d_svh, d_partial, M, K, N, fuse_out_wht, stream); break;
+            case 8:           dispatch_m<8, 1, FUSE_IN_WHT>(d_trellis, d_x_in, d_suh, d_y_out, d_svh, d_partial, M, K, N, fuse_out_wht, stream); break;
             default: throw std::invalid_argument("Unsupported EXL3 mul1 bpw");
         }
     } else {
@@ -1427,6 +1429,10 @@ void dispatch_reconstruct_bpw(
             case 4:           reconstruct_mcg_kernel<4, 1><<<grid, block, 0, stream>>>(d_trellis, d_out, K, N); break;
             case 5:           reconstruct_mcg_kernel<5, 1><<<grid, block, 0, stream>>>(d_trellis, d_out, K, N); break;
             case 6:           reconstruct_mcg_kernel<6, 1><<<grid, block, 0, stream>>>(d_trellis, d_out, K, N); break;
+            case 2:           reconstruct_mcg_kernel<2, 1><<<grid, block, 0, stream>>>(d_trellis, d_out, K, N); break;
+            case 3:           reconstruct_mcg_kernel<3, 1><<<grid, block, 0, stream>>>(d_trellis, d_out, K, N); break;
+            case kExl3Bpw3_5: reconstruct_mcg_kernel<kExl3Bpw3_5, 1><<<grid, block, 0, stream>>>(d_trellis, d_out, K, N); break;
+            case 8:           reconstruct_mcg_kernel<8, 1><<<grid, block, 0, stream>>>(d_trellis, d_out, K, N); break;
             default: throw std::invalid_argument("Unsupported EXL3 mul1 bpw");
         }
     } else {
@@ -1447,16 +1453,22 @@ void exl3_gemv_selected_blocks(
     const Exl3LinearGpu& w, const __half* d_x, __half* d_logits,
     const int32_t* d_selected, int count, hipStream_t stream)
 {
-    if (w.K != 2048 || (w.N & 127) || w.bpw != 6 || w.codebook != Exl3Codebook::Mul1 ||
+    if (w.K != 2048 || (w.N & 127) || (w.bpw != 6 && w.bpw != 8) || w.codebook != Exl3Codebook::Mul1 ||
         count <= 0 || count > w.N / 128) {
         throw std::invalid_argument("Unsupported indexed EXL3 projection");
     }
     // Keep the full head's two K partitions and trellis stride. Each WG writes
     // the 128 original token IDs of one complete output Hadamard block.
     constexpr size_t smem = 2048 * sizeof(__half) + 2 * 2 * 128 * sizeof(float);
-    exl3_gemv_single_split_kernel<6, 1, 1, 2, true, true, true, true, false, true>
-        <<<count, 512, smem, stream>>>(
-            w.trellis, d_x, w.suh, d_logits, w.svh, w.K, w.N, nullptr, nullptr, d_selected);
+    if (w.bpw == 8) {
+        exl3_gemv_single_split_kernel<8, 1, 1, 2, true, true, true, true, false, true>
+            <<<count, 512, smem, stream>>>(
+                w.trellis, d_x, w.suh, d_logits, w.svh, w.K, w.N, nullptr, nullptr, d_selected);
+    } else {
+        exl3_gemv_single_split_kernel<6, 1, 1, 2, true, true, true, true, false, true>
+            <<<count, 512, smem, stream>>>(
+                w.trellis, d_x, w.suh, d_logits, w.svh, w.K, w.N, nullptr, nullptr, d_selected);
+    }
     HIP_CHECK(hipGetLastError());
 }
 
@@ -1625,8 +1637,10 @@ void dispatch_gemv_argmax_bpw(
 {
     if (w.bpw == 6) {
         dispatch_gemv_argmax_m<6, CB>(w, d_x, d_y_optional, d_block_vals, d_block_ids, d_out_tokens, M, stream);
+    } else if (w.bpw == 8) {
+        dispatch_gemv_argmax_m<8, CB>(w, d_x, d_y_optional, d_block_vals, d_block_ids, d_out_tokens, M, stream);
     } else {
-        throw std::invalid_argument("exl3_gemv_argmax_forward: unsupported bpw (expected 6)");
+        throw std::invalid_argument("exl3_gemv_argmax_forward: unsupported bpw (expected 6 or 8)");
     }
 }
 
@@ -1724,7 +1738,7 @@ __device__ __forceinline__ float gemv_warp_sum_f32(float v) {
     return v;
 }
 
-template <int BITS, int CB, int M_BATCH, bool Independent>
+template <int BITS, int CB, int M_BATCH, bool Independent, int Z_BITS = BITS>
 __global__ __launch_bounds__(512)
 void deltanet_in_proj_fused_kernel(
     const uint16_t* __restrict__ qkv_trellis,
@@ -1746,7 +1760,6 @@ void deltanet_in_proj_fused_kernel(
 {
     constexpr int K = 2048;
     constexpr int K_WARPS = 2;
-    constexpr int kTileU32 = exl3_tile_u32(BITS);
     constexpr int tiles_k = K >> 4;  // 128
     constexpr float kLog2E = 1.44269504088896340736f;
 
@@ -1816,8 +1829,6 @@ void deltanet_in_proj_fused_kernel(
 
     const uint2* s_x_u2 = reinterpret_cast<const uint2*>(smem);
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
-    const size_t k_stride_u32 = static_cast<size_t>(tiles_n) * kTileU32;
-    const uint32_t* tile_ptr = trellis_u32 + (static_cast<size_t>(kb_begin) * tiles_n + nb) * kTileU32;
 
     float acc_lo[M_BATCH];
     float acc_hi[M_BATCH];
@@ -1827,21 +1838,33 @@ void deltanet_in_proj_fused_kernel(
         acc_hi[m] = 0.0f;
     }
 
-    TrellisRaw<BITS> raw_cur = load_trellis_raw<BITS>(tile_ptr, lane_id);
+    auto run_k_loop = [&]<int B>() {
+    constexpr int kTileU32 = exl3_tile_u32(B);
+    const size_t k_stride_u32 = static_cast<size_t>(tiles_n) * kTileU32;
+    const uint32_t* tile_ptr = trellis_u32 + (static_cast<size_t>(kb_begin) * tiles_n + nb) * kTileU32;
+    TrellisRaw<B> raw_cur = load_trellis_raw<B>(tile_ptr, lane_id);
     tile_ptr += k_stride_u32;
     #pragma unroll 2
     for (int kb = kb_begin; kb < kb_end - 1; ++kb) {
-        TrellisRaw<BITS> raw_nxt = load_trellis_raw<BITS>(tile_ptr, lane_id);
+        TrellisRaw<B> raw_nxt = load_trellis_raw<B>(tile_ptr, lane_id);
         tile_ptr += k_stride_u32;
         __half2 f00, f01, f10, f11;
-        decode_trellis_raw<BITS, CB>(raw_cur, lane_id, f00, f01, f10, f11);
+        decode_trellis_raw<B, CB>(raw_cur, lane_id, f00, f01, f10, f11);
         raw_cur = raw_nxt;
         fma_tile_lds<M_BATCH>(s_x_u2, kb, r_pair, f00, f01, f10, f11, acc_lo, acc_hi);
     }
     {
         __half2 f00, f01, f10, f11;
-        decode_trellis_raw<BITS, CB>(raw_cur, lane_id, f00, f01, f10, f11);
+        decode_trellis_raw<B, CB>(raw_cur, lane_id, f00, f01, f10, f11);
         fma_tile_lds<M_BATCH>(s_x_u2, kb_end - 1, r_pair, f00, f01, f10, f11, acc_lo, acc_hi);
+    }
+    };
+    if constexpr (Z_BITS == BITS) {
+        run_k_loop.template operator()<BITS>();
+    } else if (is_z) {
+        run_k_loop.template operator()<Z_BITS>();
+    } else {
+        run_k_loop.template operator()<BITS>();
     }
 
     #pragma unroll
@@ -1938,7 +1961,7 @@ void deltanet_in_proj_fused_kernel(
 // 7. Fused Full-Attention (QSA) Input Projections: q_proj + k_proj + v_proj + optional index_qk_proj
 //    Grid: (N_q + N_k + N_v + N_idx) / 128 = 77 WGs x 512 threads (K_WARPS=2 = 1232 waves, 1-wave fit!)
 // ============================================================================
-template <int QKV_BITS, int IDX_BITS, int CB, int M_BATCH>
+template <int QKV_BITS, int IDX_BITS, int CB, int M_BATCH, int KV_BITS = QKV_BITS>
 __global__ __launch_bounds__(512)
 void qsa_qkv_idx_proj_fused_kernel(
     const uint16_t* __restrict__ q_trellis, const __half* __restrict__ q_suh, const __half* __restrict__ q_svh, int N_q, __half* __restrict__ q_out,
@@ -2024,13 +2047,22 @@ void qsa_qkv_idx_proj_fused_kernel(
         }
     };
 
-    if constexpr (QKV_BITS == IDX_BITS) {
+    if constexpr (QKV_BITS == IDX_BITS && KV_BITS == QKV_BITS) {
         run_k_loop.template operator()<QKV_BITS>();
-    } else {
+    } else if constexpr (KV_BITS == QKV_BITS) {
         if (is_idx) {
             run_k_loop.template operator()<IDX_BITS>();
         } else {
             run_k_loop.template operator()<QKV_BITS>();
+        }
+    } else {
+        // q at QKV_BITS; k and v at KV_BITS (EXL3-KFC); index_qk at IDX_BITS.
+        if (blk < nq_blks) {
+            run_k_loop.template operator()<QKV_BITS>();
+        } else if (is_idx) {
+            run_k_loop.template operator()<IDX_BITS>();
+        } else {
+            run_k_loop.template operator()<KV_BITS>();
         }
     }
 
@@ -2104,9 +2136,9 @@ void exl3_deltanet_in_proj_fused_fp16(
     const size_t smem_bytes  = std::max(x_lds_bytes, red_bytes);
     dim3 grid(100);
     dim3 block(512);
-    auto launch = [&]<int BITS, int CB>() {
+    auto launch = [&]<int BITS, int CB, int Z_BITS = BITS>() {
         auto project = [&]<int Rows, bool Independent>() {
-            deltanet_in_proj_fused_kernel<BITS, CB, Rows, Independent><<<grid, block, smem_bytes, stream>>>(
+            deltanet_in_proj_fused_kernel<BITS, CB, Rows, Independent, Z_BITS><<<grid, block, smem_bytes, stream>>>(
                 w_qkv.trellis, w_qkv.suh, w_qkv.svh, w_z.trellis, w_z.suh, w_z.svh,
                 d_in_proj_a_w, d_in_proj_b_w, d_conv_w, d_conv_state,
                 d_x_norm, d_qkv_conv_out, d_z_out, d_a_out, d_b_out, d_first_qkv, state_stride_bytes);
@@ -2127,10 +2159,12 @@ void exl3_deltanet_in_proj_fused_fp16(
         }
     };
     if (w_qkv.codebook == Exl3Codebook::Mul1) {
-        if (w_qkv.bpw == 5) launch.template operator()<5, 1>();
+        if (w_qkv.bpw == 5 && w_z.bpw == 5) launch.template operator()<5, 1>();
+        else if (w_qkv.bpw == 6 && w_z.bpw == 6) launch.template operator()<6, 1>();
+        else if (w_qkv.bpw == 6 && w_z.bpw == 5) launch.template operator()<6, 1, 5>();
         else throw std::invalid_argument("exl3_deltanet_in_proj_fused_fp16: unsupported mul1 bpw");
     } else {
-        if (w_qkv.bpw == 6) launch.template operator()<6, 0>();
+        if (w_qkv.bpw == 6 && w_z.bpw == 6) launch.template operator()<6, 0>();
         else throw std::invalid_argument("exl3_deltanet_in_proj_fused_fp16: unsupported mcg bpw");
     }
     HIP_CHECK(hipGetLastError());
@@ -2159,24 +2193,24 @@ void exl3_qsa_qkv_idx_proj_fused_fp16(
     const __half*   i_svh = (w_idx != nullptr) ? w_idx->svh : nullptr;
     dim3 grid(total_blks);
     dim3 block(512);
-    auto launch = [&]<int QKV_BITS, int IDX_BITS, int CB>() {
+    auto launch = [&]<int QKV_BITS, int IDX_BITS, int CB, int KV_BITS = QKV_BITS>() {
         switch (M) {
-            case 1: qsa_qkv_idx_proj_fused_kernel<QKV_BITS, IDX_BITS, CB, 1><<<grid, block, smem_bytes, stream>>>(
+            case 1: qsa_qkv_idx_proj_fused_kernel<QKV_BITS, IDX_BITS, CB, 1, KV_BITS><<<grid, block, smem_bytes, stream>>>(
                 w_q.trellis, w_q.suh, w_q.svh, w_q.N, d_q_raw_out,
                 w_k.trellis, w_k.suh, w_k.svh, w_k.N, d_k_out,
                 w_v.trellis, w_v.suh, w_v.svh, w_v.N, d_v_out,
                 i_t, i_suh, i_svh, N_i, d_idx_qk_out, d_x_norm, w_q.K); break;
-            case 2: qsa_qkv_idx_proj_fused_kernel<QKV_BITS, IDX_BITS, CB, 2><<<grid, block, smem_bytes, stream>>>(
+            case 2: qsa_qkv_idx_proj_fused_kernel<QKV_BITS, IDX_BITS, CB, 2, KV_BITS><<<grid, block, smem_bytes, stream>>>(
                 w_q.trellis, w_q.suh, w_q.svh, w_q.N, d_q_raw_out,
                 w_k.trellis, w_k.suh, w_k.svh, w_k.N, d_k_out,
                 w_v.trellis, w_v.suh, w_v.svh, w_v.N, d_v_out,
                 i_t, i_suh, i_svh, N_i, d_idx_qk_out, d_x_norm, w_q.K); break;
-            case 3: qsa_qkv_idx_proj_fused_kernel<QKV_BITS, IDX_BITS, CB, 3><<<grid, block, smem_bytes, stream>>>(
+            case 3: qsa_qkv_idx_proj_fused_kernel<QKV_BITS, IDX_BITS, CB, 3, KV_BITS><<<grid, block, smem_bytes, stream>>>(
                 w_q.trellis, w_q.suh, w_q.svh, w_q.N, d_q_raw_out,
                 w_k.trellis, w_k.suh, w_k.svh, w_k.N, d_k_out,
                 w_v.trellis, w_v.suh, w_v.svh, w_v.N, d_v_out,
                 i_t, i_suh, i_svh, N_i, d_idx_qk_out, d_x_norm, w_q.K); break;
-            case 4: qsa_qkv_idx_proj_fused_kernel<QKV_BITS, IDX_BITS, CB, 4><<<grid, block, smem_bytes, stream>>>(
+            case 4: qsa_qkv_idx_proj_fused_kernel<QKV_BITS, IDX_BITS, CB, 4, KV_BITS><<<grid, block, smem_bytes, stream>>>(
                 w_q.trellis, w_q.suh, w_q.svh, w_q.N, d_q_raw_out,
                 w_k.trellis, w_k.suh, w_k.svh, w_k.N, d_k_out,
                 w_v.trellis, w_v.suh, w_v.svh, w_v.N, d_v_out,
@@ -2187,11 +2221,16 @@ void exl3_qsa_qkv_idx_proj_fused_fp16(
     };
     const int idx_bpw = (w_idx != nullptr) ? w_idx->bpw : w_q.bpw;
     if (w_q.codebook == Exl3Codebook::Mul1) {
-        if (w_q.bpw == 5 && idx_bpw == 6) launch.template operator()<5, 6, 1>();
-        else if (w_q.bpw == 4 && idx_bpw == 4) launch.template operator()<4, 4, 1>();
+        const bool kv_same = (w_k.bpw == w_q.bpw && w_v.bpw == w_q.bpw);
+        const bool kv6 = (w_k.bpw == 6 && w_v.bpw == 6);
+        if (kv_same && w_q.bpw == 5 && idx_bpw == 6) launch.template operator()<5, 6, 1>();
+        else if (kv_same && w_q.bpw == 4 && idx_bpw == 4) launch.template operator()<4, 4, 1>();
+        else if (kv_same && w_q.bpw == 6 && idx_bpw == 6) launch.template operator()<6, 6, 1>();
+        else if (kv6 && w_q.bpw == 5 && idx_bpw == 6) launch.template operator()<5, 6, 1, 6>();
+        else if (kv6 && w_q.bpw == 5 && idx_bpw == 5) launch.template operator()<5, 5, 1, 6>();
         else throw std::invalid_argument("exl3_qsa_qkv_idx_proj_fused_fp16: unsupported mul1 bpw");
     } else {
-        if (w_q.bpw == 6 && idx_bpw == 6) launch.template operator()<6, 6, 0>();
+        if (w_q.bpw == 6 && idx_bpw == 6 && w_k.bpw == 6 && w_v.bpw == 6) launch.template operator()<6, 6, 0>();
         else throw std::invalid_argument("exl3_qsa_qkv_idx_proj_fused_fp16: unsupported mcg bpw");
     }
     HIP_CHECK(hipGetLastError());
