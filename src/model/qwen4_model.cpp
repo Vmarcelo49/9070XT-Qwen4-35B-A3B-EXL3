@@ -3262,6 +3262,14 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
         int32_t chunk_t2[kMaxPrefillM];
         int32_t chunk_t1[kMaxPrefillM];
         int32_t chunk_t0[kMaxPrefillM];
+        auto fill_chunk_windows = [&](size_t begin, int count) {
+            for (int m = 0; m < count; ++m) {
+                const size_t idx = begin + static_cast<size_t>(m);
+                chunk_t2[m] = (idx >= 2) ? exec_ids[idx - 2] : cfg_.eos_token_id;
+                chunk_t1[m] = (idx >= 1) ? exec_ids[idx - 1] : cfg_.eos_token_id;
+                chunk_t0[m] = exec_ids[idx];
+            }
+        };
 
         if (!opts.use_batched_prefill) {
             // Classic unbatched reference prefill
@@ -3338,12 +3346,7 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                     const size_t rem = seg_end - i;
                     const int chunk_m = static_cast<int>(std::min<size_t>(kMaxPrefillM, rem));
 
-                    for (int m = 0; m < chunk_m; ++m) {
-                        const size_t idx = i + static_cast<size_t>(m);
-                        chunk_t2[m] = (idx >= 2) ? exec_ids[idx - 2] : cfg_.eos_token_id;
-                        chunk_t1[m] = (idx >= 1) ? exec_ids[idx - 1] : cfg_.eos_token_id;
-                        chunk_t0[m] = exec_ids[idx];
-                    }
+                    fill_chunk_windows(i, chunk_m);
                     load_prefill_embed_rows_to_pinned(chunk_t0, i, chunk_m, opts.visual_spans, exec_span_starts, prefill_slot);
                     prefill_chunk_wmma(chunk_t2, chunk_t1, chunk_t0, pos, chunk_m, opts.use_hip_graph, prefill_slot);
                     mtp_sync_after_main(pos, chunk_m, compute_stream_, prefill_slot);
@@ -3351,6 +3354,12 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                     pos += chunk_m;
                     i += static_cast<size_t>(chunk_m);
                     last_batch_m = chunk_m;
+                    if (engram_ != nullptr && i < full_len) {
+                        // Read the next chunk's n-gram rows from disk while the GPU runs this one.
+                        const int next_m = static_cast<int>(std::min<size_t>(kMaxPrefillM, full_len - i));
+                        fill_chunk_windows(i, next_m);
+                        engram_->prewarm_window_async(chunk_t2, chunk_t1, chunk_t0, next_m);
+                    }
                 }
 
                 while (seg_end - i >= 2) {
@@ -3359,12 +3368,7 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                         return res;
                     }
                     const int step_m = static_cast<int>(std::min<size_t>(4, seg_end - i));
-                    for (int m = 0; m < step_m; ++m) {
-                        const size_t idx = i + static_cast<size_t>(m);
-                        chunk_t2[m] = (idx >= 2) ? exec_ids[idx - 2] : cfg_.eos_token_id;
-                        chunk_t1[m] = (idx >= 1) ? exec_ids[idx - 1] : cfg_.eos_token_id;
-                        chunk_t0[m] = exec_ids[idx];
-                    }
+                    fill_chunk_windows(i, step_m);
                     load_prefill_embed_rows_to_pinned(chunk_t0, i, step_m, opts.visual_spans, exec_span_starts);
                     const bool fuse_final_head =
                         !hit_cp && (i + static_cast<size_t>(step_m) == full_len) &&

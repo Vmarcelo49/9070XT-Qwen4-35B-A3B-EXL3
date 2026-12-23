@@ -157,7 +157,8 @@ stops with an error when the experts and the n-gram table do not fit in the avai
 
 The n-gram table can be a 4-bit (9.83 GiB) or an 8-bit (19.37 GiB) `exl3_ngram_trellis`;
 the loader reads the width from the file. With `QWEN4_ENGRAM_RAM=s3fifo` only the cache
-takes host RAM. Each token needs 16 rows.
+takes host RAM. Each token needs 16 rows. Prefill reads the rows of the next chunk while the
+GPU runs the current one, so mostly the first chunk of a prompt waits for the drive.
 
 For standalone servers handling overlapping text requests, try `--continuous-batch 4`.
 The server admits requests in arrival order when their combined input and output budgets
