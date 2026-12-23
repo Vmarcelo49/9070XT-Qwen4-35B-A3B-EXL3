@@ -1,5 +1,6 @@
 #include "server/json_utils.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -396,25 +397,81 @@ private:
     size_t p_ = 0;
 };
 
+size_t utf8_sequence_length(unsigned char lead) noexcept {
+    if (lead < 0x80) return 1;
+    if (lead >= 0xC2 && lead <= 0xDF) return 2;
+    if (lead >= 0xE0 && lead <= 0xEF) return 3;
+    if (lead >= 0xF0 && lead <= 0xF4) return 4;
+    return 0;
+}
+
+bool is_utf8_continuation(unsigned char c) noexcept {
+    return (c & 0xC0) == 0x80;
+}
+
+// Returns the longest prefix length in [1, limit] that can begin a valid
+// seq_len-byte UTF-8 code point (assumes seq_len in {2, 3, 4} and 1 <= limit <= seq_len).
+size_t utf8_valid_prefix_len(const unsigned char* seq, size_t limit, size_t seq_len) noexcept {
+    if (limit <= 1) return limit;
+    const unsigned char b0 = seq[0];
+    const unsigned char b1 = seq[1];
+    if (!is_utf8_continuation(b1)) return 1;
+    if (b0 == 0xE0 && b1 < 0xA0) return 1;
+    if (b0 == 0xED && b1 > 0x9F) return 1;
+    if (b0 == 0xF0 && b1 < 0x90) return 1;
+    if (b0 == 0xF4 && b1 > 0x8F) return 1;
+    if (seq_len == 2 || limit == 2) return 2;
+    if (!is_utf8_continuation(seq[2])) return 2;
+    if (seq_len == 3 || limit == 3) return 3;
+    if (!is_utf8_continuation(seq[3])) return 3;
+    return 4;
+}
+
+void append_utf8_replacement(std::string& out) {
+    out += "\xEF\xBF\xBD";
+}
+
 void append_escaped(std::string_view s, std::string& out) {
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-                break;
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            switch (c) {
+                case '"':  out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                        out += buf;
+                    } else {
+                        out.push_back(static_cast<char>(c));
+                    }
+                    break;
+            }
+            ++i;
+            continue;
+        }
+        const size_t seq_len = utf8_sequence_length(c);
+        if (seq_len == 0) {
+            append_utf8_replacement(out);
+            ++i;
+            continue;
+        }
+        const size_t avail = s.size() - i;
+        const auto* seq = reinterpret_cast<const unsigned char*>(s.data() + i);
+        const size_t valid_len = utf8_valid_prefix_len(seq, std::min(avail, seq_len), seq_len);
+        if (valid_len == seq_len) {
+            out.append(s.data() + i, seq_len);
+            i += seq_len;
+        } else {
+            append_utf8_replacement(out);
+            i += valid_len;
         }
     }
 }
@@ -677,6 +734,79 @@ bool parse_json(std::string_view input, JsonValue& out, std::string* err) {
     }
     out = std::move(parsed);
     return true;
+}
+
+std::string Utf8StreamBuffer::feed(std::string_view bytes) {
+    if (bytes.empty()) return {};
+    pending_.append(bytes);
+    std::string out;
+    out.reserve(pending_.size());
+    size_t i = 0;
+    while (i < pending_.size()) {
+        const unsigned char lead = static_cast<unsigned char>(pending_[i]);
+        const size_t seq_len = utf8_sequence_length(lead);
+        if (seq_len == 0) {
+            append_utf8_replacement(out);
+            ++i;
+            continue;
+        }
+        if (seq_len == 1) {
+            out.push_back(static_cast<char>(lead));
+            ++i;
+            continue;
+        }
+        const size_t avail = pending_.size() - i;
+        const auto* seq = reinterpret_cast<const unsigned char*>(pending_.data() + i);
+        const size_t limit = std::min(avail, seq_len);
+        const size_t valid_len = utf8_valid_prefix_len(seq, limit, seq_len);
+        if (valid_len == seq_len) {
+            out.append(pending_, i, seq_len);
+            i += seq_len;
+        } else if (valid_len == avail) {
+            // Valid incomplete trailing prefix; hold until subsequent bytes arrive.
+            break;
+        } else {
+            append_utf8_replacement(out);
+            i += valid_len;
+        }
+    }
+    pending_.erase(0, i);
+    return out;
+}
+
+std::string Utf8StreamBuffer::flush() {
+    std::string out;
+    if (!pending_.empty()) {
+        append_utf8_replacement(out);
+        pending_.clear();
+    }
+    return out;
+}
+
+bool is_valid_utf8(std::string_view s) noexcept {
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char lead = static_cast<unsigned char>(s[i]);
+        const size_t seq_len = utf8_sequence_length(lead);
+        if (seq_len == 0) return false;
+        if (seq_len == 1) {
+            ++i;
+            continue;
+        }
+        if (s.size() - i < seq_len) return false;
+        const auto* seq = reinterpret_cast<const unsigned char*>(s.data() + i);
+        if (utf8_valid_prefix_len(seq, seq_len, seq_len) != seq_len) return false;
+        i += seq_len;
+    }
+    return true;
+}
+
+std::string sanitize_utf8(std::string_view s) {
+    if (is_valid_utf8(s)) return std::string(s);
+    Utf8StreamBuffer buf;
+    std::string out = buf.feed(s);
+    out += buf.flush();
+    return out;
 }
 
 std::string json_escape(std::string_view s) {

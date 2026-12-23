@@ -1687,7 +1687,7 @@ std::string run_summarization(Qwen4DecodeEngine& engine,
     }
 
     std::string raw_reply = tokenizer.is_loaded()
-                                ? tokenizer.decode(gres.tokens, /*skip_special_tokens=*/true)
+                                ? sanitize_utf8(tokenizer.decode(gres.tokens, /*skip_special_tokens=*/true))
                                 : extractive_compact_summary(items, instructions);
     ParserConfig pcfg;
     pcfg.expect_thinking_prefix = false;
@@ -2590,38 +2590,40 @@ void HttpApiServer::handle_connection(int cli) {
                         };
                     }
 
+                    Utf8StreamBuffer utf8_stream;
+                    auto emit_stream_piece = [&](std::string_view piece) {
+                        if (!stream_ok || stop_triggered || piece.empty()) return;
+                        if (!parser.feed(piece, cbs)) {
+                            stop_triggered = true;
+                            return;
+                        }
+                        if (is_chat) return;
+                        JsonValue choice = JsonValue::make_object();
+                        choice.set("index", 0);
+                        choice.set("text", std::string(piece));
+                        choice.set("finish_reason", nullptr);
+                        JsonValue choices = JsonValue::make_array();
+                        choices.push_back(std::move(choice));
+                        JsonValue chunk = JsonValue::make_object();
+                        chunk.set("id", cmpl_id);
+                        chunk.set("object", "text_completion");
+                        chunk.set("created", created_ts);
+                        chunk.set("model", model_id);
+                        chunk.set("choices", std::move(choices));
+                        stream_ok = send_http_chunk(cli, "data: " + dump_json(chunk) + "\n\n");
+                    };
                     gres = generate_request(queued, prompt_ids, gopts, [&](int32_t tok_id) {
                         if (!stream_ok || stop_triggered) return;
-                        std::string piece = tokenizer_.is_loaded()
+                        std::string raw = tokenizer_.is_loaded()
                             ? tokenizer_.decode({tok_id}, /*skip_special_tokens=*/true)
                             : ("tok" + std::to_string(tok_id) + " ");
-                        if (is_chat) {
-                            if (!parser.feed(piece, cbs)) {
-                                stop_triggered = true;
-                            }
-                        } else {
-                            if (!parser.feed(piece, cbs)) {
-                                stop_triggered = true;
-                            }
-                            if (!piece.empty() && !stop_triggered) {
-                                JsonValue choice = JsonValue::make_object();
-                                choice.set("index", 0);
-                                choice.set("text", piece);
-                                choice.set("finish_reason", nullptr);
-                                JsonValue choices = JsonValue::make_array();
-                                choices.push_back(std::move(choice));
-                                JsonValue chunk = JsonValue::make_object();
-                                chunk.set("id", cmpl_id);
-                                chunk.set("object", "text_completion");
-                                chunk.set("created", created_ts);
-                                chunk.set("model", model_id);
-                                chunk.set("choices", std::move(choices));
-                                stream_ok = send_http_chunk(cli, "data: " + dump_json(chunk) + "\n\n");
-                            }
-                        }
+                        emit_stream_piece(utf8_stream.feed(raw));
                     });
                     if (stream_ok && !stop_triggered) {
-                        parser.finish(cbs);
+                        emit_stream_piece(utf8_stream.flush());
+                        if (stream_ok && !stop_triggered) {
+                            parser.finish(cbs);
+                        }
                     }
                 } else {
                     gres = generate_request(queued, prompt_ids, gopts);
@@ -2673,7 +2675,7 @@ void HttpApiServer::handle_connection(int cli) {
                 if (!parallel_tool_calls && tool_calls.size() > 1) tool_calls.resize(1);
             } else {
                 if (tokenizer_.is_loaded()) {
-                    reply_text = tokenizer_.decode(gres.tokens, /*skip_special_tokens=*/true);
+                    reply_text = sanitize_utf8(tokenizer_.decode(gres.tokens, /*skip_special_tokens=*/true));
                 } else {
                     std::ostringstream rs;
                     for (size_t i = 0; i < gres.tokens.size(); ++i) {
@@ -3469,14 +3471,18 @@ void HttpApiServer::handle_connection(int cli) {
                         }
                     };
 
+                    Utf8StreamBuffer utf8_stream;
                     gres = generate_request(queued, prompt_ids, gopts, [&](int32_t tok_id) {
                         if (!stream_ok) return;
-                        std::string piece = tokenizer_.is_loaded()
+                        std::string raw = tokenizer_.is_loaded()
                             ? tokenizer_.decode({tok_id}, /*skip_special_tokens=*/true)
                             : ("tok" + std::to_string(tok_id) + " ");
-                        (void)parser.feed(piece, cbs);
+                        std::string piece = utf8_stream.feed(raw);
+                        if (!piece.empty()) (void)parser.feed(piece, cbs);
                     });
                     if (stream_ok) {
+                        std::string tail = utf8_stream.flush();
+                        if (!tail.empty()) (void)parser.feed(tail, cbs);
                         parser.finish(cbs);
                         close_open_item();
                         if (streamed_output_arr.empty()) {
@@ -3530,7 +3536,7 @@ void HttpApiServer::handle_connection(int cli) {
                 tool_calls = parser.tool_calls();
             } else {
                 std::string raw_reply = tokenizer_.is_loaded()
-                    ? tokenizer_.decode(gres.tokens, /*skip_special_tokens=*/true)
+                    ? sanitize_utf8(tokenizer_.decode(gres.tokens, /*skip_special_tokens=*/true))
                     : std::string{};
                 if (!tokenizer_.is_loaded()) {
                     std::ostringstream rs;
@@ -4795,17 +4801,23 @@ void HttpApiServer::handle_connection(int cli) {
                         }
                     };
 
+                    Utf8StreamBuffer utf8_stream;
                     gres = generate_request(queued, prompt_ids, gopts, [&](int32_t tok_id) {
                         if (!stream_ok || stop_triggered) return;
-                        std::string piece = tokenizer_.is_loaded()
+                        std::string raw = tokenizer_.is_loaded()
                             ? tokenizer_.decode({tok_id}, /*skip_special_tokens=*/true)
                             : ("tok" + std::to_string(tok_id) + " ");
-                        if (!parser.feed(piece, cbs)) {
+                        std::string piece = utf8_stream.feed(raw);
+                        if (!piece.empty() && !parser.feed(piece, cbs)) {
                             stop_triggered = true;
                         }
                     });
                     if (stream_ok && !stop_triggered) {
-                        parser.finish(cbs);
+                        std::string tail = utf8_stream.flush();
+                        if (!tail.empty() && !parser.feed(tail, cbs)) {
+                            stop_triggered = true;
+                        }
+                        if (!stop_triggered) parser.finish(cbs);
                     }
                     if (stream_ok) {
                         close_open_blk();
@@ -4871,7 +4883,7 @@ void HttpApiServer::handle_connection(int cli) {
                 tool_calls = parser.tool_calls();
             } else {
                 std::string raw_reply = tokenizer_.is_loaded()
-                    ? tokenizer_.decode(gres.tokens, /*skip_special_tokens=*/true)
+                    ? sanitize_utf8(tokenizer_.decode(gres.tokens, /*skip_special_tokens=*/true))
                     : std::string{};
                 if (!tokenizer_.is_loaded()) {
                     std::ostringstream rs;

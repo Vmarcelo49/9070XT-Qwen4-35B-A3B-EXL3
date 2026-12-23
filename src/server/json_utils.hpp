@@ -117,7 +117,30 @@ private:
 // leading zeros, unescaped control chars, and invalid escapes).
 bool parse_json(std::string_view input, JsonValue& out, std::string* err = nullptr);
 
+// Incremental UTF-8 boundary buffer for streaming byte-level BPE detokenization.
+// Emits only complete RFC 3629 UTF-8 code points, buffering valid incomplete
+// trailing prefixes until subsequent bytes complete them, and replacing
+// ill-formed byte sequences (or truncated tails on flush()) with U+FFFD
+// following the Unicode maximal-subpart rule.
+class Utf8StreamBuffer {
+public:
+    std::string feed(std::string_view bytes);
+    std::string flush();
+    bool empty() const noexcept { return pending_.empty(); }
+    void reset() noexcept { pending_.clear(); }
+
+private:
+    std::string pending_;
+};
+
+// Returns true iff `s` is strictly valid RFC 3629 UTF-8.
+bool is_valid_utf8(std::string_view s) noexcept;
+
+// Replaces any ill-formed or truncated UTF-8 sequences in `s` with U+FFFD.
+std::string sanitize_utf8(std::string_view s);
+
 // Escapes UTF-8 string content for JSON string literals (without surrounding quotes).
+// Also replaces any ill-formed UTF-8 byte sequences with U+FFFD as defense in depth.
 std::string json_escape(std::string_view s);
 
 // Serializes JsonValue preserving Object key insertion order.

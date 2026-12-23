@@ -107,8 +107,18 @@ bool test_json_utils() {
     CHECK(get_int(big_obj, "k5") == 999);
     CHECK(big_obj.as_object()[5].first == "k5");
 
-    // 4. json_escape
+    // 4. json_escape (including defense-in-depth UTF-8 sanitization)
     CHECK(json_escape("hi\n\"\\") == "hi\\n\\\"\\\\");
+    CHECK(json_escape("🤔 café 你好") == "🤔 café 你好");
+    CHECK(json_escape(std::string("A\xF0\x9F", 3)) == "A\xEF\xBF\xBD");
+    CHECK(json_escape(std::string("\xF0\x9F" "B", 3)) == "\xEF\xBF\xBD" "B");
+    {
+        JsonValue bad_obj = JsonValue::make_object();
+        bad_obj.set("text", std::string("cut:\xF0\x9F\xA4", 7));
+        const std::string dumped_bad = dump_json(bad_obj);
+        CHECK(is_valid_utf8(dumped_bad));
+        CHECK(dumped_bad == "{\"text\":\"cut:\xEF\xBF\xBD\"}");
+    }
 
     // 5. Strict rejection cases
     const std::vector<std::string> invalid_inputs = {
@@ -939,6 +949,170 @@ bool test_conversation_store() {
     return g_failures == before_fail;
 }
 
+bool test_utf8_stream_buffer_and_sanitization(const BpeTokenizer& tok) {
+    const int before_fail = g_failures;
+    const std::string kRepl = "\xEF\xBF\xBD";
+
+    // 1. Valid UTF-8 split at every 1-byte boundary (ASCII + 2-byte + 3-byte + 4-byte)
+    {
+        const std::string sample = "Hello 🤔 😐 😀 😂 ❤️ 🧠 🌍 🎮 你好，世界。日本語のテキスト。Ação, coração, café, não, é.";
+        CHECK(is_valid_utf8(sample));
+        Utf8StreamBuffer buf;
+        std::string reassembled;
+        for (size_t i = 0; i < sample.size(); ++i) {
+            std::string chunk = buf.feed(std::string_view(sample.data() + i, 1));
+            CHECK(is_valid_utf8(chunk));
+            reassembled += chunk;
+        }
+        std::string tail = buf.flush();
+        CHECK(tail.empty());
+        CHECK(buf.empty());
+        CHECK(reassembled == sample);
+    }
+
+    // 2. Real Qwen4 BPE tokenizer per-token streaming (splits emojis like 🤔 across tokens)
+    {
+        const std::string emojis = "🤔 😐 😀 😂 ❤️ 🧠 🌍 🎮 你好 café";
+        std::vector<int32_t> ids = tok.encode_plain(emojis);
+        CHECK(!ids.empty());
+        bool saw_split_token = false;
+        Utf8StreamBuffer buf;
+        std::string reassembled;
+        for (int32_t id : ids) {
+            std::string raw = tok.decode({id}, /*skip_special_tokens=*/true);
+            if (!is_valid_utf8(raw)) saw_split_token = true;
+            std::string piece = buf.feed(raw);
+            CHECK(is_valid_utf8(piece));
+            reassembled += piece;
+        }
+        std::string tail = buf.flush();
+        CHECK(tail.empty());
+        CHECK(saw_split_token);
+        CHECK(reassembled == emojis);
+
+        // Simulated max_tokens cut inside a multi-byte BPE token (both streaming and non-streaming)
+        size_t cut_pos = 0;
+        for (size_t k = 1; k < ids.size(); ++k) {
+            std::vector<int32_t> prefix(ids.begin(), ids.begin() + k);
+            if (!is_valid_utf8(tok.decode(prefix, /*skip_special_tokens=*/true))) {
+                cut_pos = k;
+                break;
+            }
+        }
+        CHECK(cut_pos > 0);
+        if (cut_pos > 0) {
+            Utf8StreamBuffer cut_buf;
+            std::string cut_streamed;
+            for (size_t k = 0; k < cut_pos; ++k) {
+                std::string piece = cut_buf.feed(tok.decode({ids[k]}, /*skip_special_tokens=*/true));
+                CHECK(is_valid_utf8(piece));
+                cut_streamed += piece;
+            }
+            std::string cut_tail = cut_buf.flush();
+            CHECK(cut_tail == kRepl);
+            cut_streamed += cut_tail;
+            CHECK(is_valid_utf8(cut_streamed));
+
+            std::vector<int32_t> prefix(ids.begin(), ids.begin() + cut_pos);
+            std::string batch_sanitized = sanitize_utf8(tok.decode(prefix, /*skip_special_tokens=*/true));
+            CHECK(is_valid_utf8(batch_sanitized));
+            CHECK(batch_sanitized == cut_streamed);
+        }
+    }
+
+    // 3. Maximal-subpart replacement and recovery after truncated prefixes
+    {
+        Utf8StreamBuffer buf;
+        CHECK(buf.feed(std::string_view("\xF0\x9F", 2)).empty());
+        CHECK(buf.feed("A") == kRepl + "A");
+        CHECK(buf.empty());
+
+        CHECK(buf.feed(std::string_view("\xF0\x9F", 2)).empty());
+        CHECK(buf.feed("\xF0\x9F\x98\x80") == kRepl + "😀");
+        CHECK(buf.empty());
+
+        // Truncated 2-, 3-, and 4-byte tails flushed as single U+FFFD
+        CHECK(buf.feed(std::string_view("\xC3", 1)).empty());
+        CHECK(buf.flush() == kRepl);
+        CHECK(buf.feed(std::string_view("\xE4\xBD", 2)).empty());
+        CHECK(buf.flush() == kRepl);
+        CHECK(buf.feed(std::string_view("\xF0\x9F\xA4", 3)).empty());
+        CHECK(buf.flush() == kRepl);
+    }
+
+    // 4. RFC 3629 invalid byte rejections (overlong, UTF-16 surrogates, > U+10FFFF, stray continuations)
+    {
+        const std::vector<std::pair<std::string, size_t>> invalid_cases = {
+            {std::string("\x80", 1), 1},              // lone continuation
+            {std::string("\xC0\xAF", 2), 2},          // overlong 2-byte '/'
+            {std::string("\xC1\xBF", 2), 2},          // overlong 2-byte
+            {std::string("\xE0\x80\xAF", 3), 3},      // overlong 3-byte
+            {std::string("\xE0\x9F\x80", 3), 3},      // overlong 3-byte boundary
+            {std::string("\xED\xA0\x80", 3), 3},      // UTF-16 high surrogate U+D800
+            {std::string("\xED\xBF\xBF", 3), 3},      // UTF-16 low surrogate U+DFFF
+            {std::string("\xF0\x80\x80\xAF", 4), 4},  // overlong 4-byte
+            {std::string("\xF0\x8F\xBF\xBF", 4), 4},  // overlong 4-byte boundary
+            {std::string("\xF4\x90\x80\x80", 4), 4},  // U+110000 (> U+10FFFF)
+            {std::string("\xF5\x80\x80\x80", 4), 4},  // invalid lead > F4
+        };
+        for (const auto& [bad, expected_repls] : invalid_cases) {
+            CHECK(!is_valid_utf8(bad));
+            std::string expected;
+            for (size_t r = 0; r < expected_repls; ++r) expected += kRepl;
+            std::string sanitized = sanitize_utf8(bad);
+            CHECK(is_valid_utf8(sanitized));
+            CHECK(sanitized == expected);
+
+            // Stream byte-by-byte should match batch sanitization
+            Utf8StreamBuffer buf;
+            std::string streamed;
+            for (char c : bad) {
+                std::string p = buf.feed(std::string_view(&c, 1));
+                CHECK(is_valid_utf8(p));
+                streamed += p;
+            }
+            streamed += buf.flush();
+            CHECK(streamed == expected);
+        }
+    }
+
+    // 5. Qwen4OutputParser with Utf8StreamBuffer and multi-byte stop sequence
+    {
+        ParserConfig pcfg;
+        pcfg.expect_thinking_prefix = false;
+        pcfg.stop_seqs = {"你好"};
+        Qwen4OutputParser parser(pcfg);
+        Utf8StreamBuffer buf;
+        std::string streamed_text;
+        OutputCallbacks cbs;
+        cbs.on_text_delta = [&](std::string_view sv) {
+            CHECK(is_valid_utf8(sv));
+            streamed_text.append(sv);
+        };
+        const std::string raw_stream = "Hi 🤔 你好 trailing";
+        bool stopped = false;
+        for (char c : raw_stream) {
+            std::string piece = buf.feed(std::string_view(&c, 1));
+            if (!piece.empty() && !parser.feed(piece, cbs)) {
+                stopped = true;
+                break;
+            }
+        }
+        if (!stopped) {
+            std::string tail = buf.flush();
+            if (!tail.empty()) (void)parser.feed(tail, cbs);
+            parser.finish(cbs);
+        }
+        CHECK(stopped && parser.stopped());
+        CHECK(parser.matched_stop_sequence() == "你好");
+        CHECK(streamed_text == "Hi 🤔 ");
+        CHECK(parser.accumulated_text() == "Hi 🤔 ");
+    }
+
+    std::printf("[TEST_UTF8_STREAM_BUFFER] %s\n", (g_failures == before_fail) ? "PASS" : "FAIL");
+    return g_failures == before_fail;
+}
+
 }  // namespace
 
 int main() {
@@ -953,6 +1127,7 @@ int main() {
     tok.load(tok_path);
     std::printf("[TOKENIZER] Loaded %zu tokens from %s\n", tok.vocab_size(), tok_path.c_str());
 
+    ok &= test_utf8_stream_buffer_and_sanitization(tok);
     ok &= test_bpe_tokenizer_qwen4_prompt(tok);
     ok &= test_prompt_chunk_cache(tok);
     ok &= test_output_parser();

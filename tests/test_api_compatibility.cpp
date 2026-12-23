@@ -221,6 +221,7 @@ RawHttpReply http_call_chunked(int port,
 }
 
 std::vector<SseParsedEvent> parse_sse_events(const std::string& sse_body) {
+    CHECK(is_valid_utf8(sse_body));
     std::vector<SseParsedEvent> events;
     std::istringstream iss(sse_body);
     std::string line;
@@ -232,6 +233,7 @@ std::vector<SseParsedEvent> parse_sse_events(const std::string& sse_body) {
         SseParsedEvent ev;
         ev.event = cur_ev.empty() ? "message" : cur_ev;
         ev.data_raw = cur_data;
+        CHECK(is_valid_utf8(cur_data));
         if (!cur_data.empty() && cur_data != "[DONE]") {
             ev.has_json = parse_json(cur_data, ev.data);
         }
