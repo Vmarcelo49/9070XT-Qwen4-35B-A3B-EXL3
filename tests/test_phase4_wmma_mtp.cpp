@@ -112,6 +112,100 @@ bool test_wmma_parity_and_tflops() {
     return all_ok;
 }
 
+bool test_wmma_splitk_determinism() {
+    struct Shape { int M, K, N; const char* kernel; };
+    const Shape shapes[] = {
+        {32,  2048, 512, "16x64_sk4"},
+        {87,  2048, 512, "64x64_sk4_boundM"},
+        {128, 2048, 512, "64x64_sk4"},
+        {200, 2048, 512, "64x64_sk4_boundM"},
+        {512, 2048, 512, "128x64_k32"},
+    };
+    constexpr int kBpw = 4;
+    constexpr int kLaunches = 4000;
+    constexpr int kBatch = 64;
+    std::mt19937 rng(707);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    hipStream_t stream;
+    HIP_CHECK(hipStreamCreate(&stream));
+
+    bool all_ok = true;
+    for (const auto& s : shapes) {
+        const size_t tile_u32 = static_cast<size_t>(exl3_tile_u32(kBpw));
+        const size_t tiles = static_cast<size_t>(s.K / 16) * (s.N / 16);
+        std::vector<uint32_t> h_trellis(tiles * tile_u32);
+        for (auto& w : h_trellis) w = rng();
+
+        const size_t x_elems = static_cast<size_t>(s.M) * s.K;
+        const size_t out_elems = static_cast<size_t>(s.M) * s.N;
+        std::vector<uint16_t> h_x(x_elems);
+        for (auto& v : h_x) v = f32_to_fp16_bits(dist(rng));
+
+        uint16_t* d_t = nullptr;
+        __half* d_x = nullptr;
+        __half* d_y = nullptr;
+        HIP_CHECK(hipMalloc(&d_t, h_trellis.size() * sizeof(uint32_t)));
+        HIP_CHECK(hipMalloc(&d_x, x_elems * sizeof(uint16_t)));
+        HIP_CHECK(hipMalloc(&d_y, static_cast<size_t>(kBatch) * out_elems * sizeof(uint16_t)));
+        HIP_CHECK(hipMemcpy(d_t, h_trellis.data(), h_trellis.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_x, h_x.data(), x_elems * sizeof(uint16_t), hipMemcpyHostToDevice));
+
+        std::vector<uint16_t> ref(out_elems), got(static_cast<size_t>(kBatch) * out_elems);
+        exl3_wmma_gemm_raw(d_t, d_x, d_y, s.M, s.K, s.N, kBpw, stream, Exl3Codebook::Mul1);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        HIP_CHECK(hipMemcpy(ref.data(), d_y, out_elems * sizeof(uint16_t), hipMemcpyDeviceToHost));
+
+        int nonfinite_ref = 0;
+        for (uint16_t h : ref) {
+            if ((h & 0x7C00u) == 0x7C00u) ++nonfinite_ref;
+        }
+
+        int differing = 0;
+        int nonfinite_launches = 0;
+        for (int done = 0; done < kLaunches; ) {
+            const int n = std::min(kBatch, kLaunches - done);
+            for (int i = 0; i < n; ++i) {
+                exl3_wmma_gemm_raw(d_t, d_x, d_y + static_cast<size_t>(i) * out_elems,
+                                   s.M, s.K, s.N, kBpw, stream, Exl3Codebook::Mul1);
+            }
+            HIP_CHECK(hipStreamSynchronize(stream));
+            HIP_CHECK(hipMemcpy(got.data(), d_y, static_cast<size_t>(n) * out_elems * sizeof(uint16_t),
+                                hipMemcpyDeviceToHost));
+            for (int i = 0; i < n; ++i) {
+                const uint16_t* g = got.data() + static_cast<size_t>(i) * out_elems;
+                if (std::memcmp(g, ref.data(), out_elems * sizeof(uint16_t)) != 0) {
+                    ++differing;
+                    for (size_t e = 0; e < out_elems; ++e) {
+                        if ((g[e] & 0x7C00u) == 0x7C00u) {
+                            ++nonfinite_launches;
+                            break;
+                        }
+                    }
+                }
+            }
+            done += n;
+        }
+
+        HIP_CHECK(hipFree(d_y));
+        HIP_CHECK(hipFree(d_x));
+        HIP_CHECK(hipFree(d_t));
+
+        const bool ok = (nonfinite_ref == 0) && (differing == 0);
+        std::printf("[WMMA_DETERM]   %-16s [%3dx%dx%d @ %dbpw]: %d/%d diff, nonfinite_ref=%d %s\n",
+                    s.kernel, s.M, s.K, s.N, kBpw, differing, kLaunches, nonfinite_ref,
+                    ok ? "PASS" : "FAIL");
+        if (!ok && nonfinite_launches > 0) {
+            std::printf("                (nonfinite values observed in %d differing launches)\n",
+                        nonfinite_launches);
+        }
+        all_ok &= ok;
+    }
+
+    HIP_CHECK(hipStreamDestroy(stream));
+    return all_ok;
+}
+
 bool test_mtp_shortlist() {
     constexpr int K = 2048, B = 257, N = B * 128;  // non-power-of-two block count
     std::mt19937 rng(230);
@@ -1308,6 +1402,7 @@ int main() {
     std::printf("--------------------------------------------------------------------------------\n");
     bool ok = true;
     ok &= test_wmma_parity_and_tflops();
+    ok &= test_wmma_splitk_determinism();
     ok &= test_mtp_controller();
     ok &= test_mtp_shortlist();
     ok &= test_vision_pcie5_streamer();
