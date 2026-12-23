@@ -192,6 +192,9 @@ public:
                       uint64_t total_rows,
                       const EngramConfig& cfg = {});
 
+    // Host RAM a trellis table of total_rows will hold under the current QWEN4_ENGRAM_RAM mode.
+    static uint64_t planned_trellis_ram_bytes(uint64_t total_rows, const EngramConfig& cfg);
+
     bool is_trellis_mode() const { return trellis_mode_; }
     bool is_full_ram_mode() const { return trellis_full_ram_; }
     bool is_preload_complete() const { return !trellis_full_ram_ || all_chunks_ready_.load(std::memory_order_acquire); }

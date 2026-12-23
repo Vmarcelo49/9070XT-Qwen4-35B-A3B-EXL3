@@ -418,6 +418,42 @@ void TieredEngramStore::init(
     init_s3fifo_and_worker();
 }
 
+namespace {
+
+// Chooses between 100% RAM-resident direct mode (zero S3-FIFO / zero hash / 100% unified HIP Graph)
+// and bounded 8 GiB S3-FIFO mode based on QWEN4_ENGRAM_RAM and physical host RAM.
+bool want_full_trellis_ram(uint64_t total_trellis_bytes, bool& wait_sync) {
+    std::string ram_mode = "auto";
+    if (const char* env_ram = std::getenv("QWEN4_ENGRAM_RAM")) {
+        ram_mode = env_ram;
+    }
+    const long phys_pages = sysconf(_SC_PHYS_PAGES);
+    const long page_sz = sysconf(_SC_PAGESIZE);
+    const uint64_t total_ram_bytes = (phys_pages > 0 && page_sz > 0)
+        ? (static_cast<uint64_t>(phys_pages) * static_cast<uint64_t>(page_sz))
+        : 0ULL;
+
+    bool want_full_ram = false;
+    wait_sync = false;
+    if (ram_mode == "sync") {
+        want_full_ram = true;
+        wait_sync = true;
+    } else if (ram_mode == "async" || ram_mode == "1" || ram_mode == "true") {
+        want_full_ram = true;
+    } else if (ram_mode == "auto") {
+        want_full_ram = (total_ram_bytes >= (18ULL << 30)) && (total_trellis_bytes <= (12ULL << 30));
+    }
+    return want_full_ram;
+}
+
+}  // namespace
+
+uint64_t TieredEngramStore::planned_trellis_ram_bytes(uint64_t total_rows, const EngramConfig& cfg) {
+    const uint64_t bytes = total_rows * static_cast<uint64_t>(kTrellisRowBytes);
+    bool wait_sync = false;
+    return want_full_trellis_ram(bytes, wait_sync) ? bytes : std::min<uint64_t>(bytes, cfg.lru_cache_bytes);
+}
+
 void TieredEngramStore::init_trellis(
     const std::string& trellis_file_path,
     uint64_t trellis_file_offset,
@@ -454,31 +490,9 @@ void TieredEngramStore::init_trellis(
     HIP_CHECK(hipHostMalloc(&pinned_trellis_, staging_words * sizeof(uint16_t), hipHostMallocDefault));
     HIP_CHECK(hipMalloc(&d_trellis_buf_, staging_words * sizeof(uint16_t)));
 
-    // Choose between 100% RAM-resident direct mode (zero S3-FIFO / zero hash / 100% unified HIP Graph)
-    // and bounded 8 GiB S3-FIFO mode based on QWEN4_ENGRAM_RAM and physical host RAM.
-    std::string ram_mode = "auto";
-    if (const char* env_ram = std::getenv("QWEN4_ENGRAM_RAM")) {
-        ram_mode = env_ram;
-    }
-    const long phys_pages = sysconf(_SC_PHYS_PAGES);
-    const long page_sz = sysconf(_SC_PAGESIZE);
-    const uint64_t total_ram_bytes = (phys_pages > 0 && page_sz > 0)
-        ? (static_cast<uint64_t>(phys_pages) * static_cast<uint64_t>(page_sz))
-        : 0ULL;
     const uint64_t total_trellis_bytes = total_rows_ * static_cast<uint64_t>(kTrellisRowBytes);
-
-    bool want_full_ram = false;
     bool wait_sync = false;
-    if (ram_mode == "sync") {
-        want_full_ram = true;
-        wait_sync = true;
-    } else if (ram_mode == "async" || ram_mode == "1" || ram_mode == "true") {
-        want_full_ram = true;
-    } else if (ram_mode == "auto") {
-        want_full_ram = (total_ram_bytes >= (18ULL << 30)) && (total_trellis_bytes <= (12ULL << 30));
-    }
-
-    if (want_full_ram) {
+    if (want_full_trellis_ram(total_trellis_bytes, wait_sync)) {
         trellis_full_ram_ = true;
         trellis_ram_pad_ = static_cast<size_t>(trellis_file_offset_ & 4095ULL);
         const uint64_t aligned_file_start = trellis_file_offset_ - trellis_ram_pad_;

@@ -11,6 +11,7 @@
 #include "kernels/exl3_wmma.hpp"
 #include "kernels/hyper_conn.hpp"
 #include "kernels/moe_grouped.hpp"
+#include "model/expert_store.hpp"
 #include "kernels/mtp_shortlist.hpp"
 #include "kernels/qsa_attention.hpp"
 #include "kernels/sampling.hpp"
@@ -53,6 +54,9 @@ struct Qwen4ModelConfig {
     // Resident VRAM page ring per host-backed QSA layer, in tokens. 0 = no ring (decode
     // reads the host pool directly). Only used with max_decode_batch == 1.
     int kv_resident_tokens = 0;
+    // Expert RAM offload (model/expert_store.hpp): MiB of routed experts kept in pinned host RAM
+    // instead of VRAM. The GPU swaps in the ones decode needs. 0 = all in VRAM.
+    int expert_ram_mib = 0;
 };
 
 struct LinearAttnWeightsGpu {
@@ -557,6 +561,7 @@ private:
     // VRAM page rings (model/kv_stream.hpp). d_k_pages_/d_v_pages_ point into it for
     // those layers.
     KvStream kv_stream_;
+    ExpertStore expert_store_;  // routed experts of the main layers when cfg_.expert_ram_mib > 0
     std::vector<Int8Vec128*> d_idx_k_caches_;
     std::vector<QsaIndexerTailState*> d_idx_k_tails_;
     int max_kv_pages_ = 0;

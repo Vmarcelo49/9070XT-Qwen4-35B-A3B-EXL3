@@ -462,7 +462,7 @@ bool test_moe_rejects_unsupported_bpw() {
         layer.shared_bpw = 5;
         layer.gate_bpw = layer.up_bpw = gate;
         layer.down_bpw = down;
-        layer.gu_meta = layer.down_meta = meta;
+        layer.gu_meta = layer.up_meta = layer.down_meta = meta;
         MoeDecodeScratch decode;
         MoePrefillScratch prefill;
         int n = 0;

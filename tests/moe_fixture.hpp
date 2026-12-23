@@ -41,7 +41,7 @@ struct MoeFixture {
         gu_meta.clear();
         layer.up_trellis = slab(up, gate_bits, gu_meta);
         layer.down_trellis = slab(down, down_bits, down_meta);
-        layer.gu_meta = upload(gu_meta);
+        layer.gu_meta = layer.up_meta = upload(gu_meta);
         layer.down_meta = upload(down_meta);
         layer.gate_suh = scales(E * K, 1.0f);
         layer.gate_svh = scales(E * I, 0.05f);

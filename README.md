@@ -114,6 +114,7 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `--no-vision` | off | Skip pinned Vision tower loading (text-only) |
 | `--kv-host-layers <N>` | `0` | Keep the K/V pools of the first N QSA (full-attention) layers in pinned, coherent host RAM; any negative value offloads every QSA layer. Frees about 0.18 GiB per layer at 320K and trades PCIe reads for VRAM. |
 | `--kv-resident <tokens>` | `0` | Optional VRAM page ring per host-backed QSA layer. Before decode attention the GPU resolver copies the selected pages from the pinned host pool into the ring. Requires `--kv-host-layers` and `--continuous-batch 1`; `0` disables it. Use e.g. `40960` or `81920`. |
+| `--expert-ram-mib <MiB>` | `0` | Keep this much of the routed experts in pinned host RAM instead of VRAM. The GPU swaps in the experts decode needs. Needs a `mul1` checkpoint. |
 | `--prefix-cache-slots <N>` | `32` | Number of Tier 1 pinned-RAM prefix snapshots |
 | `--continuous-batch <N>` | `1` | Allow 2–4 concurrent text decoders on one model with HIP graphs. Each enabled row costs about 62 MiB of additional VRAM. |
 | `--extra-model <id=dir>` | — | Register extra checkpoint(s) for HTTP hot-swap |
@@ -129,6 +130,8 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `QWEN4_MTP_ROPE_SHIFT` | `0` | Optional integer RoPE position offset for MTP layer |
 | `QWEN4_KV_HOST_LAYERS` | `0` | Default for `--kv-host-layers` when the flag is not passed. |
 | `QWEN4_KV_RESIDENT` | `0` | Default for `--kv-resident` when the flag is not passed. |
+| `QWEN4_EXPERT_RAM_MIB` | `0` | Default for `--expert-ram-mib` when the flag is not passed. |
+| `QWEN4_EXPERT_STATS` | off | Set to `1` to print per-request expert cache counters (hits, misses, swaps) to stdout. |
 | `QWEN4_KV_RING_STATS` | off | Set to `1` to print per-request resident-page-ring counters (hits, misses, evictions, unresolved pages, resolve calls) to stdout. `unresolved` must stay `0`. |
 
 With `--kv-host-layers 10 --ctx 524288`, the 3.0bpw checkpoint fits the 512K
@@ -141,6 +144,15 @@ resolve re-reads the pages written since the previous one, the whole ring is
 invalidated at request start, before every WMMA prefill chunk and at each
 prefix-cache checkpoint, and `--kv-resident` is disabled when
 `--continuous-batch > 1`.
+
+`--expert-ram-mib` splits the routed experts between VRAM and pinned host RAM. Each
+expert is stored once, so 3000 MiB in RAM frees 3000 MiB of VRAM. Between the router and
+the expert kernels, the GPU resolver (`src/kernels/expert_cache.hip`, host side in
+`src/model/expert_store.cpp`) exchanges every absent expert with the least recently used
+one of the same size in any layer. Prefill reads host-resident experts over PCIe and leaves
+the cache alone, since one 2048-token chunk uses most experts of a layer. The kernels can
+read either place, so the setting changes speed and memory but not the output. Loading
+stops with an error when the experts and the n-gram table do not fit in the available RAM.
 
 For standalone servers handling overlapping text requests, try `--continuous-batch 4`.
 The server admits requests in arrival order when their combined input and output budgets
