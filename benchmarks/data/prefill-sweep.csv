@@ -6,10 +6,10 @@ baseline,4282,970.42,10.82,4412.5,tier1_snapshot
 baseline,8281,1890.66,10.74,4380.0,tier1_snapshot
 baseline,16737,3814.10,10.15,4388.2,tier1_snapshot
 baseline,33738,7662.65,8.98,4402.9,tier1_snapshot
-current,504,92.84,10.82,5428.7,tier1_snapshot
-current,1036,210.50,10.97,4921.6,tier1_snapshot
-current,2104,412.33,10.84,5102.7,tier1_snapshot
-current,4282,812.94,10.88,5267.3,tier1_snapshot
-current,8281,1499.98,10.70,5520.7,tier1_snapshot
-current,16737,3251.96,10.36,5146.7,tier1_snapshot
-current,33738,6436.15,9.35,5242.0,tier1_snapshot
+current,504,93.08,11.01,5414.5,tier1_snapshot
+current,1036,211.67,10.86,4894.4,tier1_snapshot
+current,2104,415.18,11.08,5067.7,tier1_snapshot
+current,4282,817.57,11.20,5237.4,tier1_snapshot
+current,8281,1503.19,10.97,5509.0,tier1_snapshot
+current,16737,3235.92,10.67,5172.3,tier1_snapshot
+current,33738,6294.29,9.78,5360.1,tier1_snapshot

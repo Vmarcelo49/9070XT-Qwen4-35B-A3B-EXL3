@@ -79,7 +79,7 @@ def plot_01_overview():
 
     fig, axes = make_figure(
         "Qwen4-HIP Performance on AMD Radeon RX 9070 XT (16 GB)",
-        "327,680-token context   /   ROCm 10.1   /   100% RAM-resident GPU-decoded Trellis Engram",
+        "327,680-token context   /   ROCm 10.2   /   100% RAM-resident GPU-decoded Trellis Engram",
         "Left: median of 3 fresh --eval runs per model and mode. Right: LongBench v2 cold prefill (12 requests/size) and 128K warm question reuse.",
         height=6.0, left=0.075, right=0.965, bottom=0.15, top=0.75, wspace=0.26,
         gridspec_kw={"width_ratios": [1.05, 1.0]},

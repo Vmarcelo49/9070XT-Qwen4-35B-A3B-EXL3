@@ -1741,7 +1741,7 @@ void Qwen4DecodeEngine::run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipS
         } else {
             const float inv_hc = 1.0f / static_cast<float>(cfg_.hc_count);
             const bool used_origami =
-                hc_origami_enabled_ && M >= 256 &&
+                hc_origami_enabled_ && M >= kMaxPrefillM &&
                 dense_gemm_i8_origami_silu_scale(
                     d_hc_normed_, hc.input_mix_down_u8, hc.input_mix_down_scales,
                     d_hc_mid_, M, hc_dim, 256,
@@ -2576,7 +2576,7 @@ void Qwen4DecodeEngine::prefill_chunk_wmma(
         engram_->try_stage_cached_batch(tok_m2, tok_m1, tok_cur, M, d_engram_vec_, compute_stream_);
 
     // Lazily capture ONLY the needed branch's 40-layer WMMA prefill graph BEFORE queueing async stream work
-    if (hc_origami_enabled_ && M >= 256 &&
+    if (hc_origami_enabled_ && M >= kMaxPrefillM &&
         ((inline_engram && bucket >= 0 && !prefill_graph_full_captured_[bucket]) ||
          (!inline_engram && bucket >= 0 && !prefill_graph_split_captured_[bucket]))) {
         warmup_dense_gemm_i8_origami();

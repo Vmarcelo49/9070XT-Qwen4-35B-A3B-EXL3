@@ -4,17 +4,19 @@ A **C++20 and HIP** inference engine and HTTP server for the **AMD Radeon RX 907
 
 ## Performance Highlights (`gfx1201`, 320K Context)
 
-Measured on an **AMD Radeon RX 9070 XT 16 GB** (`ROCm 10.1`, Core Ultra 5 230F, 22 GiB RAM, 100% RAM-resident Trellis Engram). See **[benchmarks/README.md](benchmarks/README.md)** for the full methodology, context scaling, GuideLLM batching, agent reuse, and reproducibility commands.
+Measured on an **AMD Radeon RX 9070 XT 16 GB** (`ROCm 10.2`, Core Ultra 5 230F, 22 GiB RAM, 100% RAM-resident Trellis Engram). See **[benchmarks/README.md](benchmarks/README.md)** for the full methodology, context scaling, GuideLLM batching, agent reuse, ROCm 10.2 Vision/hardware acceleration, and reproducibility commands.
 
-| Metric | Baseline (`b45135d`) | Current | Change |
+| Metric | Baseline (`b45135d`) | Current (ROCm 10.2) | Change |
 | :--- | ---: | ---: | ---: |
-| Qwen4 v3 live decode, sampled / greedy (`--eval`, 320K) | 344.1 / 343.6 tok/s | **360.3 / 354.9 tok/s** | **+4.7% / +3.3%** |
-| Cyber-Frost v2 live decode, sampled / greedy (`--eval`, 320K) | 344.0 / 346.6 tok/s | **354.1 / 358.3 tok/s** | **+2.9% / +3.4%** |
-| 33,738-token cold HTTP prefill (`Vision`, 8 slots) | 7.66 s (4,403 tok/s) | **6.44 s (5,242 tok/s)** | **+19.1%** |
+| Qwen4 v3 live decode, sampled / greedy (`--eval`, 320K) | 344.1 / 343.6 tok/s | **351.4 / 346.3 tok/s** | **+2.1% / +0.8%** |
+| Cyber-Frost v2 live decode, sampled / greedy (`--eval`, 320K) | 344.0 / 346.6 tok/s | **345.0 / 349.7 tok/s** | **+0.3% / +0.9%** |
+| 33,738-token cold HTTP prefill (`Vision`, 8 slots) | 7.66 s (4,403 tok/s) | **6.29 s (5,360 tok/s)** | **+21.7%** |
+| 327,440-token cold HTTP prefill (320K limit, `Vision`) | 69.19 s (ROCm 10.1) | **62.86 s (5,209 tok/s)** | **+10.1% (−6.33 s)** |
 | 128K shared-repo new question TTFT (warm prefix cache) | 27.9 s | **0.55–0.59 s** | **47–51× faster** |
 | Concurrent serving, 4 short streams (`--continuous-batch 4`) | 226.7 tok/s · 1,680 ms TTFT | **322.5 tok/s · 72.9 ms TTFT** | **+42.3% · 23× TTFT** |
-| Interleaved agent branches, alternating turns | 831.9 ms TTFT | **39.2 ms TTFT** | **21× faster** |
-| Free VRAM at 320K (`Vision`, `batch=1` / `batch=4`) | 1.42 GiB / — | **1.24 GiB / 1.00 GiB** | fits 16 GiB |
+| Interleaved agent branches, alternating turns | 831.9 ms TTFT | **40.4 ms TTFT** | **21× faster** |
+| Vision ViT `256×256` / `2048×1536` Baseline JPEG decode | 44.69 ms / 120.21 ms | **31.84 ms / 5.31 ms** | **1.40× / 22.6×** |
+| Free VRAM at 320K (`Vision`, `batch=1` / `batch=4`) | 1.42 GiB / — | **1.28 GiB / 1.03 GiB** | fits 16 GiB |
 
 ![Live speculative decode throughput and 8K-320K prefill scaling on RX 9070 XT](benchmarks/figures/01_overview_decode_and_prefill.png)
 
@@ -43,7 +45,7 @@ See [DESIGN.md](DESIGN.md) for the full architectural deep dive.
 ## Requirements & Build
 
 ### Tested Host Environment
-- **OS / Kernel:** Ubuntu 26.04.1 LTS (`x86_64`), Linux `7.0.0-48-generic`
+- **OS / Kernel:** Ubuntu 26.04.1 LTS (`x86_64`), Linux `7.0.0-56-generic`
 - **GPU:** AMD Radeon RX 9070 XT (`gfx1201`, RDNA 4, 16 GiB GDDR6, 640 GB/s, PCIe 5.0 x16)
 - **CPU / Host RAM:** Intel Core Ultra 5 230F (10C), 22 GiB system RAM
 - **Storage:** Samsung SSD 990 EVO Plus 2 TB NVMe

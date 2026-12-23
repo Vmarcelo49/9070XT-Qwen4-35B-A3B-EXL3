@@ -280,6 +280,10 @@ int main(int argc, char** argv) {
                         // Neither worker touches the other's state until both complete.
                         auto warmup = std::async(std::launch::async, [&] {
                             vision_encoder.warmup_projection();
+                            const char* ho = std::getenv("QWEN4_HC_ORIGAMI");
+                            if (!ho || std::atoi(ho) != 0) {
+                                warmup_dense_gemm_i8_origami();
+                            }
                         });
                         vision_streamer.load_from_repo(repo);
                         warmup.get();

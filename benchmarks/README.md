@@ -1,6 +1,6 @@
 # Qwen4-HIP Benchmarks on AMD Radeon RX 9070 XT
 
-Single-source benchmark report for `qwen4_server` on **AMD Radeon RX 9070 XT 16 GB (`gfx1201`)**. All headline engine metrics compare the previous release baseline (`b45135d`) against the current build on the same hardware, ROCm stack, and local EXL3 checkpoints.
+Single-source benchmark report for `qwen4_server` on **AMD Radeon RX 9070 XT 16 GB (`gfx1201`)**. Core decode, prefill sweep, context scaling, VRAM, agent reuse, context-limit branching, and Vision/ROCm 10.2 feature metrics are freshly measured on **ROCm 10.2.0** (`05fb4a9`); historical reference suites (`LongBench v2`, `GuideLLM`, `OMP tool paths`, and `startup`) retain their checked-in ROCm 10.1 measurements for continuity.
 
 ## Test System & Summary
 
@@ -9,20 +9,22 @@ Single-source benchmark report for `qwen4_server` on **AMD Radeon RX 9070 XT 16 
 | **GPU** | AMD Radeon RX 9070 XT (`gfx1201`, RDNA 4, 64 CUs / 32 WGPs, 15.92 GiB GDDR6, 640 GB/s) |
 | **CPU / Host RAM** | Intel Core Ultra 5 230F (10C) · 22 GiB system RAM |
 | **NVMe Storage** | Samsung SSD 990 EVO Plus 2 TB NVMe (`9.83 GiB` Trellis Engram, `O_DIRECT` RAM preload) |
-| **OS / Software** | Ubuntu 26.04.1 LTS (`x86_64`, Linux `7.0.0-48-generic`) · **ROCm 10.1.0 (`HIP 7.16.26385`)** · AMD Clang 24 |
+| **OS / Software** | Ubuntu 26.04.1 LTS (`x86_64`, Linux `7.0.0-56-generic`) · **ROCm 10.2.0 (`HIP 7.17.26434`, `hipBLASLt 1.5.0`, `rocBLAS 5.8.0`, `rocPRIM 4.8.0`, `rocJPEG 1.13.0`)** · AMD Clang 24 |
 | **Checkpoints** | [`Qwen4-35B-A3B-EXL3-v3-16GB`](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-16GB) (`2.5 bpw` `mul1`) & [`Cyber-Frost-35B-EXL3-v2-16GB`](https://huggingface.co/Mia-AiLab/Cyber-Frost-35B-EXL3-v2-16GB) |
 
-| Benchmark | Baseline (`b45135d`) | Current | Change |
+| Benchmark | Baseline (`b45135d`) | Current (ROCm 10.2) | Change |
 | :--- | ---: | ---: | ---: |
-| Qwen4 v3 live decode, sampled / greedy (`--eval`) | 344.1 / 343.6 tok/s | **360.3 / 354.9 tok/s** | **+4.7% / +3.3%** |
-| Cyber-Frost v2 live decode, sampled / greedy (`--eval`) | 344.0 / 346.6 tok/s | **354.1 / 358.3 tok/s** | **+2.9% / +3.4%** |
-| 33,738-token cold HTTP prefill (`Vision`, 8 slots) | 7,663 ms (4,403 tok/s) | **6,436 ms (5,242 tok/s)** | **+19.1%** |
-| 1-token warm extension at 33,738 tokens | 8.98 ms | **9.35 ms** | flat |
+| Qwen4 v3 live decode, sampled / greedy (`--eval`) | 344.1 / 343.6 tok/s | **351.4 / 346.3 tok/s** | **+2.1% / +0.8%** |
+| Cyber-Frost v2 live decode, sampled / greedy (`--eval`) | 344.0 / 346.6 tok/s | **345.0 / 349.7 tok/s** | **+0.3% / +0.9%** |
+| 33,738-token cold HTTP prefill (`Vision`, 8 slots) | 7,663 ms (4,403 tok/s) | **6,294 ms (5,360 tok/s)** | **+21.7%** |
+| 327,440-token cold HTTP prefill (320K limit, `Vision`) | 69.19 s (ROCm 10.1) | **62.86 s (5,209 tok/s)** | **+10.1% (−6.33 s)** |
+| 1-token warm extension at 33,738 tokens | 8.98 ms | **9.78 ms** | flat |
 | 128K shared-repo new question TTFT (warm cache) | 27.9 s | **0.55–0.59 s** | **47–51× faster** |
 | Concurrent serving, 4 short streams (GuideLLM) | 226.7 tok/s · 1,680 ms TTFT | **322.5 tok/s · 72.9 ms TTFT** | **+42.3% · 23× TTFT** |
-| Interleaved agent branches, alternating turns | 831.9 ms TTFT | **39.2 ms TTFT** | **21× faster** |
+| Interleaved agent branches, alternating turns | 831.9 ms TTFT | **40.4 ms TTFT** | **21× faster** |
+| Vision ViT 256×256 layer-streamed / 2048×1536 JPEG | 44.69 ms / 120.21 ms | **31.84 ms / 5.31 ms** | **1.40× / 22.6×** |
 | OMP read-tool path accuracy (`high` / `low` / `off`) | 227 / 218 / 230 of 256 | **256 / 254 / 255 of 256** | **+11.3 / +14.1 / +9.8 pp** |
-| Free VRAM at 320K (`Vision`, `batch=1` / `batch=4`) | 1.42 GiB / — | **1.24 GiB / 1.00 GiB** | −0.18 GiB (2048-row prefill) |
+| Free VRAM at 320K (`Vision`, `batch=1` / `batch=4`) | 1.42 GiB / — | **1.28 GiB / 1.03 GiB** | +0.04 GiB vs ROCm 10.1 |
 
 ---
 
@@ -34,12 +36,12 @@ Single-source benchmark report for `qwen4_server` on **AMD Radeon RX 9070 XT 16 
 
 Each row reports the median of three fresh processes running the built-in five-task evaluation suite with `QWEN4_ENGRAM_RAM=sync`, `--no-vision`, and prefix reuse disabled (`data`: [live-decode.csv](data/live-decode.csv)). Decode throughput excludes prefill and the first token. All current runs produced 100% deterministic token counts and acceptance across launches (`100.0%` Engram RAM hit rate, `0` NVMe reads).
 
-| Model & Mode | Baseline (`b45135d`) | Current | Gain | Range (3 runs) | Acceptance | 47-tok Algebra TTFT |
+| Model & Mode | Baseline (`b45135d`) | Current (ROCm 10.2) | Gain | Range (3 runs) | Acceptance | 47-tok Algebra TTFT |
 | :--- | ---: | ---: | ---: | :---: | ---: | ---: |
-| Qwen4 v3 · Sampled | 344.1 tok/s | **360.3 tok/s** | **+4.7%** | 360.1–360.5 | 84.4% | 30.7 ms |
-| Qwen4 v3 · Greedy | 343.6 tok/s | **354.9 tok/s** | **+3.3%** | 354.9–355.0 | 82.1% | 30.6 ms |
-| Cyber-Frost v2 · Sampled | 344.0 tok/s | **354.1 tok/s** | **+2.9%** | 354.0–354.4 | 83.6% | 30.6 ms |
-| Cyber-Frost v2 · Greedy | 346.6 tok/s | **358.3 tok/s** | **+3.4%** | 358.1–358.5 | 83.8% | 30.5 ms |
+| Qwen4 v3 · Sampled | 344.1 tok/s | **351.4 tok/s** | **+2.1%** | 351.1–351.6 | 84.4% | 31.5 ms |
+| Qwen4 v3 · Greedy | 343.6 tok/s | **346.3 tok/s** | **+0.8%** | 346.2–346.5 | 82.1% | 31.4 ms |
+| Cyber-Frost v2 · Sampled | 344.0 tok/s | **345.0 tok/s** | **+0.3%** | 345.0–345.1 | 83.6% | 31.5 ms |
+| Cyber-Frost v2 · Greedy | 346.6 tok/s | **349.7 tok/s** | **+0.9%** | 349.6–349.9 | 83.8% | 31.5 ms |
 
 Speedups over `b45135d` come from specializing single-token routed experts in speculative verification batches (`moe_grouped.hip`), sampling MTP shortlist drafts directly from the selected 128 blocks, unifying split-K reduction order (`exl3_gemv.hip`), and separating variable-length speculative RNG draws (`sampling.hip`).
 
@@ -60,14 +62,14 @@ Reference fidelity and competition suite numbers ([quality-fidelity.json](data/q
 
 ### HTTP Cold Prefill & 1-Token Warm Extension
 
-Measured via `scripts/bench_prefix_cache.py` on Qwen4 v3 with Vision enabled and 8 prefix-cache slots ([prefill-sweep.csv](data/prefill-sweep.csv)). Doubling prefill chunks from 512 → 2,048 rows, widening routed MoE prefill tiles to 64 rows, and batching 96 QSA indexer queries together cut cold prefill latency across every multi-kilotoken prompt:
+Measured via `scripts/bench_prefix_cache.py` on Qwen4 v3 with Vision enabled and 8 prefix-cache slots ([prefill-sweep.csv](data/prefill-sweep.csv)). Doubling prefill chunks from 512 → 2,048 rows, widening routed MoE prefill tiles to 64 rows, batching 96 QSA indexer queries, and accelerating 2,048-row Hyper-Connection down-projections with ROCm 10.2 `hipBLASLt 1.5.0` INT8 TN Origami (`QWEN4_HC_ORIGAMI=1`) cut cold prefill latency across every multi-kilotoken prompt:
 
 | Prompt Tokens | Cold TTFT (`b45135d`) | Cold TTFT (Current) | Effective Prefill (Current) | Gain | 1-Token Warm Extension |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4,282 | 970.4 ms | **812.9 ms** | 5,267 tok/s | +19.4% | 10.88 ms |
-| 8,281 | 1,890.7 ms | **1,500.0 ms** | 5,521 tok/s | +26.0% | 10.70 ms |
-| 16,737 | 3,814.1 ms | **3,252.0 ms** | 5,147 tok/s | +17.3% | 10.36 ms |
-| 33,738 | 7,662.7 ms | **6,436.2 ms** | **5,242 tok/s** | **+19.1%** | **9.35 ms** |
+| 4,282 | 970.4 ms | **817.6 ms** | 5,237 tok/s | +18.7% | 11.20 ms |
+| 8,281 | 1,890.7 ms | **1,503.2 ms** | 5,509 tok/s | +25.8% | 10.97 ms |
+| 16,737 | 3,814.1 ms | **3,235.9 ms** | 5,172 tok/s | +17.9% | 10.67 ms |
+| 33,738 | 7,662.7 ms | **6,294.3 ms** | **5,360 tok/s** | **+21.7%** | **9.78 ms** |
 
 ### 8K–320K LongBench v2 Sweep & Shared-Repository Question Reuse
 
@@ -96,23 +98,23 @@ Fixed-position HIP Graph microbenchmark timed 5 tokens before the allocated cont
 
 | Context Window | M=1 Decode | MTP Draft | M=4 Verify | K=3 Step Total | Free VRAM (`--no-vision`) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4K | 163.2 tok/s (6.13 ms) | 0.37 ms | 7.06 ms | 8.19 ms | 3.40 GiB |
-| 16K | 161.5 tok/s (6.19 ms) | 0.38 ms | 7.09 ms | 8.25 ms | 3.29 GiB |
-| 32K | 161.1 tok/s (6.21 ms) | 0.38 ms | 7.08 ms | 8.22 ms | 3.20 GiB |
-| 64K | 160.6 tok/s (6.23 ms) | 0.38 ms | 7.11 ms | 8.26 ms | 3.00 GiB |
-| 128K | 158.8 tok/s (6.30 ms) | 0.39 ms | 7.18 ms | 8.36 ms | 2.59 GiB |
-| 256K | 155.7 tok/s (6.42 ms) | 0.40 ms | 7.31 ms | 8.52 ms | 1.77 GiB |
-| 320K | 154.2 tok/s (6.49 ms) | 0.41 ms | 7.37 ms | 8.60 ms | 1.37 GiB |
+| 4K | 158.9 tok/s (6.29 ms) | 0.39 ms | 7.50 ms | 8.66 ms | 3.40 GiB |
+| 16K | 158.0 tok/s (6.33 ms) | 0.39 ms | 7.52 ms | 8.68 ms | 3.29 GiB |
+| 32K | 157.9 tok/s (6.33 ms) | 0.39 ms | 7.51 ms | 8.67 ms | 3.20 GiB |
+| 64K | 157.3 tok/s (6.36 ms) | 0.39 ms | 7.54 ms | 8.71 ms | 3.00 GiB |
+| 128K | 155.0 tok/s (6.45 ms) | 0.40 ms | 7.60 ms | 8.79 ms | 2.59 GiB |
+| 256K | 152.0 tok/s (6.58 ms) | 0.41 ms | 7.74 ms | 8.96 ms | 1.77 GiB |
+| 320K | 150.6 tok/s (6.64 ms) | 0.42 ms | 7.79 ms | 9.04 ms | 1.37 GiB |
 
 At the full **327,680-token** allocation on 15.92 GiB GDDR6 ([vram-modes.csv](data/vram-modes.csv)):
 
 | Serving Configuration (320K Context) | Loaded VRAM Used | Free After Load | Free During Layer-Streamed Vision |
 | :--- | ---: | ---: | ---: |
 | Text-only (`--no-vision`, `batch=1`) | 14.55 GiB | **1.37 GiB** | — |
-| Vision enabled (`batch=1`, default) | 14.68 GiB | **1.24 GiB** | **~1.18 GiB** (58.5 MiB transient) |
-| Vision + `--continuous-batch 4` | 14.92 GiB | **1.00 GiB** | **~0.94 GiB** (58.5 MiB transient) |
+| Vision enabled (`batch=1`, default) | 14.64 GiB | **1.28 GiB** | **~1.22 GiB** (58.5 MiB transient) |
+| Vision + `--continuous-batch 4` | 14.89 GiB | **1.03 GiB** | **~0.97 GiB** (58.5 MiB transient) |
 
-Increasing `kPrefillRows` from 512 to 2,048 adds ~0.27 GiB of static activation/MoE arena VRAM; enabling `--continuous-batch 4` adds ~0.24 GiB for per-lane recurrent/KV state. All three modes leave comfortable headroom on 16 GiB cards.
+Migrating the Vision encoder from `rocBLAS` to direct `hipBLASLt 1.5.0` recovered ~30–40 MiB of loaded VRAM headroom (`1.24 → 1.28 GiB` at `batch=1`, `1.00 → 1.03 GiB` at `batch=4`). All three modes leave comfortable headroom on 16 GiB cards.
 
 ---
 
@@ -146,11 +148,11 @@ Measured on the standalone server using **GuideLLM 0.9.0** against streaming `/v
 
 | Request Pattern | Baseline (`b45135d`, 2 slots) | Current (8 slots) | Cached / Total Tokens |
 | :--- | ---: | ---: | ---: |
-| First branch (cold) | 756.5 ms | **494.4 ms** | 0 / 2,684 (was 2,913) |
-| Second branch (shared tools) | 744.4 ms | **178.1 ms** | 2,033 / 2,684 |
-| Median of next 4 alternating calls | 831.9 ms | **39.2 ms** | 2,666 / 2,708–2,732 |
-| Cold 48-turn history (1,364 tok) | 2,960.5 ms | **259.2 ms** | 3 snapshots (was 99) |
-| History follow-up | 51.2 ms | **28.6 ms** | 1,346 / 1,381 |
+| First branch (cold) | 756.5 ms | **495.7 ms** | 0 / 2,684 (was 2,913) |
+| Second branch (shared tools) | 744.4 ms | **179.7 ms** | 2,033 / 2,684 |
+| Median of next 4 alternating calls | 831.9 ms | **40.4 ms** | 2,666 / 2,708–2,732 |
+| Cold 48-turn history (1,364 tok) | 2,960.5 ms | **260.4 ms** | 3 snapshots (was 99) |
+| History follow-up | 51.2 ms | **29.5 ms** | 1,346 / 1,381 |
 
 ### Tokenizer Parity & Tool-Path Accuracy
 
@@ -164,12 +166,27 @@ Aligning the native pre-tokenizer and `ignore_merges` handling with Hugging Face
 
 ### Near-Limit Context Branching, Cold Startup & Scoped Lease Reuse
 
-- **Branching at 320K (`scripts/bench_agent_context.py`, [agent-context-limit.csv](data/agent-context-limit.csv)):** After a 327,440-token prompt (69.2 s cold), three 327,658-token branches each reused 327,443 tokens via CoW page recycling and reached first output in **96–97 ms**, followed by a clean cold recovery request.
+- **Branching at 320K (`scripts/bench_agent_context.py`, [agent-context-limit.csv](data/agent-context-limit.csv)):** After a 327,440-token prompt (**62.86 s** cold at **5,209 tok/s**, 6.33 s / **+10.1%** faster than 69.19 s on ROCm 10.1; 32K prompt: **5.99 s** vs 6.59 s, **+10.0%**), three 327,658-token branches each reused 327,443 tokens via CoW page recycling and reached first output in **95.0–95.7 ms**, followed by a clean cold recovery request.
 - **Cold worker startup ([agent-startup.csv](data/agent-startup.csv)):** Overlapping tokenizer load with HIP init, unmapping uploaded shards, and asynchronous Engram preload reduced median launch-to-ready time from **8.41 s to 5.55 s** and estimated launch-to-first-token from **9.44 s to 6.49 s**.
 
 ---
 
-## 5. Reproduce
+## 5. ROCm 10.2 Vision & Hardware Acceleration
+
+Measured on `gfx1201` with ROCm 10.2.0 (`hipBLASLt 1.5.0`, `rocJPEG 1.13.0`, [rocm102-features.csv](data/rocm102-features.csv)):
+
+| Operation | Before (ROCm 10.1 / CPU) | ROCm 10.2 | Speedup | Implementation |
+| :--- | ---: | ---: | ---: | :--- |
+| Vision ViT cold encode (`128×128` PNG, first call) | 446.00 ms | **319.96 ms** | **1.39×** | `hipBLASLt 1.5.0` fused `BIAS+Res` / `GELU_BIAS` + plan cache |
+| Vision ViT warm encode (`128×128` pJPEG) | 29.95 ms | **24.00 ms** | **1.25×** | 81 fewer kernel launches/image, bit-exact stream vs whole-tower |
+| Vision ViT `256×256` (64 tok, layer-streamed) | 44.69 ms | **31.84 ms** | **1.40×** | 58.52 MiB transient VRAM (`max_abs=0.000000`, `cos=1.0000000`) |
+| Vision ViT `1024×768` (768 tok, layer-streamed) | 435.06 ms | **425.63 ms** | **1.02×** | 58.52 MiB transient VRAM (`max_abs=0.000000`, `cos=1.0000000`) |
+| `HC_down` prefill `M=2048` (`[2048×8192×256]`) | 0.360 ms | **0.110 ms** | **3.28×** | `hipBLASLt 1.5.0` INT8 TN Origami + fused SiLU dequant (`0` extra VRAM) |
+| `2048×1536` Baseline JPEG decode | 120.21 ms | **5.31 ms** | **22.6×** | `rocJPEG 1.13.0` VCN hardware decode + `rocJpegGetDecoderCaps` |
+
+---
+
+## 6. Reproduce
 
 ### Offline Validation & Figure Generation (No GPU Required)
 

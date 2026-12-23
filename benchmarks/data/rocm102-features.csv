@@ -1,0 +1,7 @@
+feature,baseline_ms,rocm102_ms,speedup,notes
+"Vision ViT cold encode (128x128 PNG, first call)",446.00,319.96,1.39x,hipBLASLt 1.5.0 fused Bias+Residual / GELU+Bias + plan cache
+Vision ViT warm encode (128x128 pJPEG),29.95,24.00,1.25x,"81 fewer kernel launches/image, bit-exact stream vs whole-tower"
+"Vision ViT 256x256 (64 tok, layer-streamed)",44.69,31.84,1.40x,"58.52 MiB transient VRAM (max_abs=0.000000, cos=1.0000000)"
+"Vision ViT 1024x768 (768 tok, layer-streamed)",435.06,425.63,1.02x,"58.52 MiB transient VRAM (max_abs=0.000000, cos=1.0000000)"
+HC_down prefill M=2048 [2048x8192x256],0.360,0.110,3.28x,"hipBLASLt 1.5.0 INT8 TN Origami + fused SiLU dequant, 0 extra VRAM"
+2048x1536 Baseline JPEG decode,120.21,5.31,22.64x,rocJPEG 1.13.0 VCN hardware decode + rocJpegGetDecoderCaps

@@ -3155,7 +3155,11 @@ size_t dense_gemm_i8_origami_scratch_bytes(int M, int K, int N) {
 void warmup_dense_gemm_i8_origami() {
     auto& cache = origami_i8_cache();
     std::lock_guard<std::mutex> lock(cache.mu);
-    (void)cache.ensure_handle_locked();
+    if (cache.ensure_handle_locked()) {
+        // Pre-decompress ROCm 10.2 INT8 .dat.zlib catalog and cache the bulk 2048-row plan
+        // so the first long-context prefill request avoids one-time catalog decompression latency.
+        (void)cache.get_plan_locked(kPrefillRows, 8192, 256, OrigamiI8Cache::kDefaultWsBytes);
+    }
 }
 
 bool dense_gemm_i8_origami_silu_scale(
