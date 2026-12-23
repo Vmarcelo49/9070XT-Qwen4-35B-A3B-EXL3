@@ -5,8 +5,12 @@
 #include "core/hip_utils.hpp"
 #include "core/prefill.hpp"
 
+#include <hipblaslt/hipblaslt.h>
+
 #include <cmath>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace qwen4 {
 
@@ -1194,17 +1198,19 @@ void hc_norm_and_inject_proj_2k_kernel(
 
     if (tid == 0) {
         __threadfence();
-        const uint32_t done = __hip_atomic_fetch_add(
-            &g_hc_inj_done[bank][m], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        const uint32_t done = __scoped_atomic_fetch_add(
+            &g_hc_inj_done[bank][m], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) + 1u;
         if (done == 4u) {
-            __hip_atomic_store(&g_hc_inj_done[bank][m], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __scoped_atomic_store_n(&g_hc_inj_done[bank][m], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 float sum = 0.0f;
                 #pragma unroll
                 for (int gg = 0; gg < 4; ++gg) {
-                    sum += __hip_atomic_load(&g_hc_inj_part[bank][m][gg][c],
-                                             __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    const uint32_t bits = __scoped_atomic_load_n(
+                        reinterpret_cast<uint32_t*>(&g_hc_inj_part[bank][m][gg][c]),
+                        __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                    sum += __uint_as_float(bits);
                 }
                 inject_w[static_cast<size_t>(m) * 4 + c] = 2.0f * sigmoid_f32(sum * 0.25f);
             }
@@ -1474,11 +1480,14 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
     return v;
 }
 
-// Bit-exact RDNA 4 unpack of 4 offset-128 uint8 bytes into 2x __half2 (4x fp16 in [-128..127]):
-//   2x v_perm_b32 (0x6400 | b_i = 1024 + b_i) + 2x v_pk_add_f16 (-1152.0) = 1 inst/weight!
+// Bit-exact RDNA 4 unpack of 4 signed int8 bytes [-127..127] into 2x __half2:
+//   MSB flip (u = b ^ 0x80808080) maps int8 -> offset-128 u8, then
+//   2x v_perm_b32 (0x6400 | u_i = 1024 + u_i) + 2x v_pk_add_f16 (-1152.0) = exact FP16!
+// Storing native signed int8 lets ROCm 10.2 hipBLASLt INT8 TN Origami consume weights directly.
 __device__ __forceinline__ void unpack_u8x4_to_h2(uint32_t b, __half2& h01, __half2& h23) {
-    const uint32_t lo_u32 = __builtin_amdgcn_perm(0x64006400u, b, 0x05010500u);
-    const uint32_t hi_u32 = __builtin_amdgcn_perm(0x64006400u, b, 0x05030502u);
+    const uint32_t u = b ^ 0x80808080u;
+    const uint32_t lo_u32 = __builtin_amdgcn_perm(0x64006400u, u, 0x05010500u);
+    const uint32_t hi_u32 = __builtin_amdgcn_perm(0x64006400u, u, 0x05030502u);
     const uint32_t bias_u32 = 0xe480e480u;  // -1152.0f in both FP16 lanes
     const __half2 bias = *reinterpret_cast<const __half2*>(&bias_u32);
     h01 = __hadd2(*reinterpret_cast<const __half2*>(&lo_u32), bias);
@@ -1530,7 +1539,7 @@ void quantize_fp16_to_u8_per_row_kernel(
     auto qbyte = [&](float v) -> uint32_t {
         int qi = __float2int_rn(v * inv_scale);
         qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
-        return static_cast<uint32_t>(qi + 128);
+        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
     };
 
     for (int k = lane * 8; k < K; k += 256) {
@@ -1875,7 +1884,7 @@ void dense_gemm_wmma_u8_kernel(
             const bool has_nxt = (kb + 1 < tiles_k);
 
             uint4 ax = make_uint4(0u, 0u, 0u, 0u);
-            uint2 bq = make_uint2(0x80808080u, 0x80808080u);
+            uint2 bq = make_uint2(0u, 0u);
             if (has_nxt) {
                 const int k_off_nxt = (kb + 1) << 4;
                 if (a_in_bounds) ax = *reinterpret_cast<const uint4*>(x_ptr + k_off_nxt);
@@ -2920,6 +2929,313 @@ void dense_gemv_u8(
             d_x, d_q, d_scales, d_y, M, K, N);
     }
     HIP_CHECK(hipGetLastError());
+}
+
+__global__ __launch_bounds__(256)
+void quant_rows_fp16_to_i8_kernel(
+    const __half* __restrict__ x,
+    int8_t* __restrict__ q,
+    float* __restrict__ scales,
+    int M,
+    int K)
+{
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    const __half* xr = x + static_cast<size_t>(row) * K;
+    int8_t* qr = q + static_cast<size_t>(row) * K;
+
+    float amax = 0.0f;
+    for (int k = threadIdx.x * 8; k < K; k += 256 * 8) {
+        const uint4 v = *reinterpret_cast<const uint4*>(xr + k);
+        const __half2* h2 = reinterpret_cast<const __half2*>(&v);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __half22float2(h2[i]);
+            amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+    }
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    amax = warp_reduce_max(amax);
+    __shared__ float s_max[8];
+    if (lane == 0) s_max[warp] = amax;
+    hc_lds_barrier();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_max[lane] : 0.0f;
+        v = fmaxf(v, __shfl_xor(v, 4, 32));
+        v = fmaxf(v, __shfl_xor(v, 2, 32));
+        v = fmaxf(v, __shfl_xor(v, 1, 32));
+        if (lane == 0) s_max[0] = v;
+    }
+    hc_lds_barrier();
+    amax = s_max[0];
+
+    const float scale = amax * (1.0f / 127.0f);
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (threadIdx.x == 0) scales[row] = scale;
+
+    auto qb = [&](float v) -> uint32_t {
+        int qi = __float2int_rn(v * inv);
+        qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
+    };
+
+    for (int k = threadIdx.x * 8; k < K; k += 256 * 8) {
+        const uint4 v = *reinterpret_cast<const uint4*>(xr + k);
+        const __half2* h2 = reinterpret_cast<const __half2*>(&v);
+        const float2 f0 = __half22float2(h2[0]);
+        const float2 f1 = __half22float2(h2[1]);
+        const float2 f2 = __half22float2(h2[2]);
+        const float2 f3 = __half22float2(h2[3]);
+        const uint32_t p0 = qb(f0.x) | (qb(f0.y) << 8) | (qb(f1.x) << 16) | (qb(f1.y) << 24);
+        const uint32_t p1 = qb(f2.x) | (qb(f2.y) << 8) | (qb(f3.x) << 16) | (qb(f3.y) << 24);
+        *reinterpret_cast<uint2*>(qr + k) = make_uint2(p0, p1);
+    }
+}
+
+template <bool ApplySilu>
+__global__ __launch_bounds__(256)
+void dequant_i32_to_fp16_kernel(
+    const int32_t* __restrict__ in,
+    const float* __restrict__ s_row,
+    const float* __restrict__ s_col,
+    __half* __restrict__ out,
+    int M,
+    int N,
+    float silu_scale)
+{
+    const int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    const int tot = M * N;
+    if (idx >= tot) return;
+    const int m = idx / N;
+    const int n = idx - m * N;
+    const float sr = s_row[m];
+    const int4 v = *reinterpret_cast<const int4*>(in + idx);
+    const float4 sc = *reinterpret_cast<const float4*>(s_col + n);
+
+    float r0 = static_cast<float>(v.x) * sr * sc.x;
+    float r1 = static_cast<float>(v.y) * sr * sc.y;
+    float r2 = static_cast<float>(v.z) * sr * sc.z;
+    float r3 = static_cast<float>(v.w) * sr * sc.w;
+    if constexpr (ApplySilu) {
+        r0 = silu_f32(r0 * silu_scale);
+        r1 = silu_f32(r1 * silu_scale);
+        r2 = silu_f32(r2 * silu_scale);
+        r3 = silu_f32(r3 * silu_scale);
+    }
+    uint2 out_v;
+    __half2* h2 = reinterpret_cast<__half2*>(&out_v);
+    h2[0] = __floats2half2_rn(r0, r1);
+    h2[1] = __floats2half2_rn(r2, r3);
+    *reinterpret_cast<uint2*>(out + idx) = out_v;
+}
+
+struct OrigamiI8PlanKey {
+    int M, K, N;
+    bool operator==(const OrigamiI8PlanKey& o) const { return M == o.M && K == o.K && N == o.N; }
+};
+struct OrigamiI8PlanHash {
+    size_t operator()(const OrigamiI8PlanKey& k) const {
+        return (static_cast<size_t>(k.M) * 1000003u) ^ (static_cast<size_t>(k.K) * 1009u) ^ static_cast<size_t>(k.N);
+    }
+};
+struct OrigamiI8Plan {
+    hipblasLtMatmulDesc_t desc = nullptr;
+    hipblasLtMatrixLayout_t layA = nullptr;
+    hipblasLtMatrixLayout_t layB = nullptr;
+    hipblasLtMatrixLayout_t layC = nullptr;
+    hipblasLtMatmulAlgo_t algo{};
+    size_t required_ws = 0;
+    bool valid = false;
+};
+
+struct OrigamiI8Cache {
+    static constexpr size_t kDefaultWsBytes = 4u * 1024u * 1024u;
+    std::mutex mu;
+    hipblasLtHandle_t handle = nullptr;
+    bool init_failed = false;
+    std::unordered_map<OrigamiI8PlanKey, OrigamiI8Plan, OrigamiI8PlanHash> plans;
+
+    ~OrigamiI8Cache() {
+        for (auto& kv : plans) {
+            if (kv.second.layA) (void)hipblasLtMatrixLayoutDestroy(kv.second.layA);
+            if (kv.second.layB) (void)hipblasLtMatrixLayoutDestroy(kv.second.layB);
+            if (kv.second.layC) (void)hipblasLtMatrixLayoutDestroy(kv.second.layC);
+            if (kv.second.desc) (void)hipblasLtMatmulDescDestroy(kv.second.desc);
+        }
+        plans.clear();
+        if (handle) {
+            (void)hipblasLtDestroy(handle);
+            handle = nullptr;
+        }
+    }
+
+    bool ensure_handle_locked() {
+        if (handle) return true;
+        if (init_failed) return false;
+        if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS || !handle) {
+            handle = nullptr;
+            init_failed = true;
+            return false;
+        }
+        return true;
+    }
+
+    const OrigamiI8Plan* get_plan_locked(int M, int K, int N, size_t max_ws) {
+        OrigamiI8PlanKey key{M, K, N};
+        auto it = plans.find(key);
+        if (it != plans.end()) {
+            return it->second.valid ? &it->second : nullptr;
+        }
+        OrigamiI8Plan plan{};
+        if (!ensure_handle_locked()) {
+            plans.emplace(key, plan);
+            return nullptr;
+        }
+        hipblasOperation_t opT = HIPBLAS_OP_T;
+        hipblasOperation_t opN = HIPBLAS_OP_N;
+        hipblasLtMatmulPreference_t pref = nullptr;
+        auto cleanup_fail = [&]() {
+            if (pref) (void)hipblasLtMatmulPreferenceDestroy(pref);
+            if (plan.layA) (void)hipblasLtMatrixLayoutDestroy(plan.layA);
+            if (plan.layB) (void)hipblasLtMatrixLayoutDestroy(plan.layB);
+            if (plan.layC) (void)hipblasLtMatrixLayoutDestroy(plan.layC);
+            if (plan.desc) (void)hipblasLtMatmulDescDestroy(plan.desc);
+            plan = {};
+            plans.emplace(key, plan);
+            return nullptr;
+        };
+        if (hipblasLtMatmulDescCreate(&plan.desc, HIPBLAS_COMPUTE_32I, HIP_R_32I) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatmulDescSetAttribute(plan.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatmulDescSetAttribute(plan.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatrixLayoutCreate(&plan.layA, HIP_R_8I, K, N, K) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatrixLayoutCreate(&plan.layB, HIP_R_8I, K, M, K) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatrixLayoutCreate(&plan.layC, HIP_R_32I, N, M, N) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatmulPreferenceCreate(&pref) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                  &max_ws, sizeof(max_ws)) != HIPBLAS_STATUS_SUCCESS) {
+            return cleanup_fail();
+        }
+        hipblasLtMatmulHeuristicResult_t heur{};
+        int returned = 0;
+        hipblasStatus_t st = hipblasLtMatmulAlgoGetHeuristic(
+            handle, plan.desc, plan.layA, plan.layB, plan.layC, plan.layC,
+            pref, 1, &heur, &returned);
+        (void)hipblasLtMatmulPreferenceDestroy(pref);
+        pref = nullptr;
+        if (st != HIPBLAS_STATUS_SUCCESS || returned <= 0) {
+            return cleanup_fail();
+        }
+        plan.algo = heur.algo;
+        plan.required_ws = heur.workspaceSize;
+        plan.valid = true;
+        auto [ins_it, _] = plans.emplace(key, plan);
+        return &ins_it->second;
+    }
+};
+
+OrigamiI8Cache& origami_i8_cache() {
+    static OrigamiI8Cache cache;
+    return cache;
+}
+
+inline size_t hc_align256(size_t n) {
+    return (n + 255u) & ~size_t(255);
+}
+
+size_t dense_gemm_i8_origami_scratch_bytes(int M, int K, int N) {
+    if (M <= 0 || K <= 0 || N <= 0) return 0;
+    const size_t x_q_bytes = hc_align256(static_cast<size_t>(M) * static_cast<size_t>(K));
+    const size_t x_sc_bytes = hc_align256(static_cast<size_t>(M) * sizeof(float));
+    const size_t i32_bytes = hc_align256(static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(int32_t));
+    return x_q_bytes + x_sc_bytes + i32_bytes + OrigamiI8Cache::kDefaultWsBytes;
+}
+
+void warmup_dense_gemm_i8_origami() {
+    auto& cache = origami_i8_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    (void)cache.ensure_handle_locked();
+}
+
+bool dense_gemm_i8_origami_silu_scale(
+    const __half* d_x,
+    const uint8_t* d_q,
+    const float* d_w_scales,
+    __half* d_y,
+    int M,
+    int K,
+    int N,
+    void* d_scratch,
+    size_t scratch_bytes,
+    bool apply_silu_scale,
+    float silu_scale,
+    hipStream_t stream)
+{
+    if (M <= 0 || K <= 0 || N <= 0) return true;
+    if (!d_scratch || (K & 15) != 0 || (N & 15) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(d_x) & 15) != 0 ||
+        (reinterpret_cast<uintptr_t>(d_q) & 15) != 0 ||
+        (reinterpret_cast<uintptr_t>(d_scratch) & 15) != 0) {
+        return false;
+    }
+
+    const size_t x_q_bytes = hc_align256(static_cast<size_t>(M) * static_cast<size_t>(K));
+    const size_t x_sc_bytes = hc_align256(static_cast<size_t>(M) * sizeof(float));
+    const size_t i32_bytes = hc_align256(static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(int32_t));
+    const size_t base_bytes = x_q_bytes + x_sc_bytes + i32_bytes;
+    if (scratch_bytes < base_bytes + OrigamiI8Cache::kDefaultWsBytes) {
+        return false;
+    }
+
+    auto* base = static_cast<uint8_t*>(d_scratch);
+    auto* d_x_q = reinterpret_cast<int8_t*>(base);
+    auto* d_x_scales = reinterpret_cast<float*>(base + x_q_bytes);
+    auto* d_out_i32 = reinterpret_cast<int32_t*>(base + x_q_bytes + x_sc_bytes);
+    void* d_ws = base + base_bytes;
+    const size_t avail_ws = scratch_bytes - base_bytes;
+    const size_t plan_ws = std::min(avail_ws, OrigamiI8Cache::kDefaultWsBytes);
+
+    auto& cache = origami_i8_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    const OrigamiI8Plan* plan = cache.get_plan_locked(M, K, N, plan_ws);
+    if (!plan || plan->required_ws > avail_ws) {
+        return false;
+    }
+
+    quant_rows_fp16_to_i8_kernel<<<dim3(M), dim3(256), 0, stream>>>(
+        d_x, d_x_q, d_x_scales, M, K);
+    HIP_CHECK(hipGetLastError());
+
+    const int32_t alpha = 1;
+    const int32_t beta = 0;
+    hipblasStatus_t st = hipblasLtMatmul(
+        cache.handle,
+        plan->desc,
+        &alpha,
+        reinterpret_cast<const int8_t*>(d_q), plan->layA,
+        d_x_q, plan->layB,
+        &beta,
+        d_out_i32, plan->layC,
+        d_out_i32, plan->layC,
+        &plan->algo,
+        d_ws, avail_ws,
+        stream);
+    if (st != HIPBLAS_STATUS_SUCCESS) {
+        return false;
+    }
+
+    const int vec4_total = (M * N) / 4;
+    const int blocks = (vec4_total + 255) / 256;
+    if (apply_silu_scale) {
+        dequant_i32_to_fp16_kernel<true><<<dim3(blocks), dim3(256), 0, stream>>>(
+            d_out_i32, d_x_scales, d_w_scales, d_y, M, N, silu_scale);
+    } else {
+        dequant_i32_to_fp16_kernel<false><<<dim3(blocks), dim3(256), 0, stream>>>(
+            d_out_i32, d_x_scales, d_w_scales, d_y, M, N, 1.0f);
+    }
+    HIP_CHECK(hipGetLastError());
+    return true;
 }
 
 void dense_hc_up_u8_silu_gated_mix_fp16(

@@ -24,9 +24,9 @@ __device__ __forceinline__ int gemv_ptr_bank(const void* p) {
 }
 
 __device__ __forceinline__ float2 gemv_load_l2_f2(const float* p) {
-    uint64_t u = __hip_atomic_load(
+    uint64_t u = __scoped_atomic_load_n(
         reinterpret_cast<uint64_t*>(const_cast<float*>(p)),
-        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
     return *reinterpret_cast<const float2*>(&u);
 }
 
@@ -927,11 +927,11 @@ void exl3_gemv_splitk_kernel(
     if (threadIdx.x == 0) {
         __threadfence();
         const int bank = gemv_ptr_bank(partial_out);
-        const uint32_t done = __hip_atomic_fetch_add(
-            &g_gemv_sk_done[bank][blockIdx.x], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        const uint32_t done = __scoped_atomic_fetch_add(
+            &g_gemv_sk_done[bank][blockIdx.x], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) + 1u;
         if (done == static_cast<uint32_t>(k_splits)) {
-            __hip_atomic_store(&g_gemv_sk_done[bank][blockIdx.x], 0u,
-                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __scoped_atomic_store_n(&g_gemv_sk_done[bank][blockIdx.x], 0u,
+                                    __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
             s_is_last = 1;
         } else {
             s_is_last = 0;
@@ -1119,10 +1119,10 @@ void exl3_hc_up_silu_gated_mix_kernel(
     __shared__ uint32_t s_is_second;
     if (tid == 0) {
         __threadfence();
-        const uint32_t done = __hip_atomic_fetch_add(
-            &g_hc_up_done[bank][blk], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        const uint32_t done = __scoped_atomic_fetch_add(
+            &g_hc_up_done[bank][blk], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) + 1u;
         if (done == 2u) {
-            __hip_atomic_store(&g_hc_up_done[bank][blk], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __scoped_atomic_store_n(&g_hc_up_done[bank][blk], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
             s_is_second = 1u;
         } else {
             s_is_second = 0u;

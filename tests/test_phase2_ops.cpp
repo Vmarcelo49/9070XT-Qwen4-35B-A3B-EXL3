@@ -1,3 +1,4 @@
+#include "core/hip_graph.hpp"
 #include "core/hip_utils.hpp"
 #include "kernels/deltanet.hpp"
 #include "kernels/exl3_codebook.cuh"
@@ -1461,6 +1462,58 @@ bool test_hc_int8_parity() {
             HIP_CHECK(hipFree(d_y_fp16));
             HIP_CHECK(hipFree(d_y_u8));
         }
+
+        // Also verify ROCm 10.2 hipBLASLt INT8 TN Origami path (raw + fused SiLU + HIP Graph capture/update)
+        {
+            constexpr int M = kPrefillRows;
+            std::vector<uint16_t> h_x(static_cast<size_t>(M) * K);
+            for (auto& v : h_x) v = f32_to_fp16_bits(dist(rng));
+            __half *d_x = nullptr, *d_y_ref = nullptr, *d_y_ori = nullptr;
+            void* d_scratch = nullptr;
+            const size_t sc_bytes = dense_gemm_i8_origami_scratch_bytes(M, K, N);
+            HIP_CHECK(hipMalloc(&d_x, h_x.size() * 2));
+            HIP_CHECK(hipMalloc(&d_y_ref, static_cast<size_t>(M) * N * 2));
+            HIP_CHECK(hipMalloc(&d_y_ori, static_cast<size_t>(M) * N * 2));
+            HIP_CHECK(hipMalloc(&d_scratch, sc_bytes));
+            HIP_CHECK(hipMemcpy(d_x, h_x.data(), h_x.size() * 2, hipMemcpyHostToDevice));
+
+            hipStream_t st = nullptr;
+            HIP_CHECK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
+            warmup_dense_gemm_i8_origami();
+
+            dense_gemv_fp16(d_x, d_w, d_y_ref, M, K, N, st);
+            silu_scale_inplace_fp16(d_y_ref, M * N, 0.25f, st);
+
+            HipGraphRunner graph;
+            bool ran = false;
+            graph.capture(st, [&](hipStream_t s) {
+                ran = dense_gemm_i8_origami_silu_scale(
+                    d_x, d_q, d_sc, d_y_ori, M, K, N, d_scratch, sc_bytes, true, 0.25f, s);
+            });
+            // Exercise HIP 7.17 hipGraphExecUpdate path on recapture
+            graph.capture(st, [&](hipStream_t s) {
+                ran = ran && dense_gemm_i8_origami_silu_scale(
+                    d_x, d_q, d_sc, d_y_ori, M, K, N, d_scratch, sc_bytes, true, 0.25f, s);
+            });
+            graph.launch(st);
+            HIP_CHECK(hipStreamSynchronize(st));
+
+            std::vector<uint16_t> h_ref(static_cast<size_t>(M) * N), h_got(static_cast<size_t>(M) * N);
+            HIP_CHECK(hipMemcpy(h_ref.data(), d_y_ref, h_ref.size() * 2, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_got.data(), d_y_ori, h_got.size() * 2, hipMemcpyDeviceToHost));
+            double rl2 = rel_l2_fp16(h_ref, h_got);
+            bool pass = ran && std::isfinite(rl2) && rl2 < 0.02;
+            std::printf("[HC_INT8_ORIGAMI] M=%d K=%d N=%d fused_silu+graph_update rel_l2=%.5f %s\n",
+                        M, K, N, rl2, pass ? "PASS" : "FAIL");
+            ok &= pass;
+
+            (void)hipStreamDestroy(st);
+            HIP_CHECK(hipFree(d_scratch));
+            HIP_CHECK(hipFree(d_x));
+            HIP_CHECK(hipFree(d_y_ref));
+            HIP_CHECK(hipFree(d_y_ori));
+        }
+
         HIP_CHECK(hipFree(d_w));
         HIP_CHECK(hipFree(d_q));
         HIP_CHECK(hipFree(d_sc));

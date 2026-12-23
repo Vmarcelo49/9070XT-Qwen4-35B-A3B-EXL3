@@ -43,12 +43,15 @@ __device__ __forceinline__ int ptr_bank(const void* p) {
 }
 
 __device__ __forceinline__ float load_l2_f32(const float* p) {
-    return __hip_atomic_load(const_cast<float*>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    uint32_t u = __scoped_atomic_load_n(
+        reinterpret_cast<uint32_t*>(const_cast<float*>(p)),
+        __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+    return __uint_as_float(u);
 }
 __device__ __forceinline__ float2 load_l2_f2(const float* p) {
-    uint64_t u = __hip_atomic_load(
+    uint64_t u = __scoped_atomic_load_n(
         reinterpret_cast<uint64_t*>(const_cast<float*>(p)),
-        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
     return *reinterpret_cast<const float2*>(&u);
 }
 
@@ -320,10 +323,10 @@ void moe_router_and_shared_gu_kernel(
         if (tid == 0) {
             __threadfence();
             const int bank = ptr_bank(router_logits);
-            const uint32_t done = __hip_atomic_fetch_add(
-                &g_router_done[bank], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+            const uint32_t done = __scoped_atomic_fetch_add(
+                &g_router_done[bank], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) + 1u;
             if (done == static_cast<uint32_t>(router_wgs)) {
-                __hip_atomic_store(&g_router_done[bank], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __scoped_atomic_store_n(&g_router_done[bank], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                 s_is_last = 1;
             } else {
                 s_is_last = 0;
@@ -539,10 +542,10 @@ void moe_router_and_shared_gu_kernel(
         if (tid == 0) {
             __threadfence();
             const int bank = ptr_bank(down_partials_batch);
-            const uint32_t done = __hip_atomic_fetch_add(
-                &g_shared_gu_done[bank][n_chunk], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+            const uint32_t done = __scoped_atomic_fetch_add(
+                &g_shared_gu_done[bank][n_chunk], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) + 1u;
             if (done == 8u) {
-                __hip_atomic_store(&g_shared_gu_done[bank][n_chunk], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __scoped_atomic_store_n(&g_shared_gu_done[bank][n_chunk], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                 s_is_last = 1;
             } else {
                 s_is_last = 0;
@@ -756,10 +759,10 @@ void moe_routed_gate_up_sk2_512t_kernel(
     if (tid == 0) {
         __threadfence();
         const int ctr_idx = (m * layer.top_k + slot) * 2 + half_n;
-        const uint32_t done = __hip_atomic_fetch_add(
-            &g_routed_gu_done[bank][ctr_idx], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        const uint32_t done = __scoped_atomic_fetch_add(
+            &g_routed_gu_done[bank][ctr_idx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) + 1u;
         if (done == 4u) {
-            __hip_atomic_store(&g_routed_gu_done[bank][ctr_idx], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __scoped_atomic_store_n(&g_routed_gu_done[bank][ctr_idx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
             s_is_last = 1;
         } else {
             s_is_last = 0;
@@ -933,10 +936,10 @@ void moe_down_reduce_fused_kernel(
             int is_last_m = 0;
             if (lane_id == 0) {
                 const int ctr_idx = m * n_chunks + n_chunk;
-                const uint32_t done = __hip_atomic_fetch_add(
-                    &g_down_done[bank][ctr_idx], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+                const uint32_t done = __scoped_atomic_fetch_add(
+                    &g_down_done[bank][ctr_idx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) + 1u;
                 if (done == static_cast<uint32_t>(num_slots)) {
-                    __hip_atomic_store(&g_down_done[bank][ctr_idx], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    __scoped_atomic_store_n(&g_down_done[bank][ctr_idx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                     is_last_m = 1;
                 }
             }
@@ -1047,10 +1050,10 @@ void moe_down_reduce_fused_kernel(
             int is_last_m = 0;
             if (lane_id == 0) {
                 const int ctr_idx = m * n_chunks + n_chunk;
-                const uint32_t done = __hip_atomic_fetch_add(
-                    &g_down_done[bank][ctr_idx], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+                const uint32_t done = __scoped_atomic_fetch_add(
+                    &g_down_done[bank][ctr_idx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) + 1u;
                 if (done == static_cast<uint32_t>(num_slots)) {
-                    __hip_atomic_store(&g_down_done[bank][ctr_idx], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    __scoped_atomic_store_n(&g_down_done[bank][ctr_idx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                     is_last_m = 1;
                 }
             }
@@ -1284,10 +1287,10 @@ void moe_routed_gate_up_dedup_kernel(
     if (tid == 0) {
         __threadfence();
         const int ctr_idx = u * 2 + half_n;
-        const uint32_t done = __hip_atomic_fetch_add(
-            &g_routed_gu_done[bank][ctr_idx], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        const uint32_t done = __scoped_atomic_fetch_add(
+            &g_routed_gu_done[bank][ctr_idx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) + 1u;
         if (done == 4u) {
-            __hip_atomic_store(&g_routed_gu_done[bank][ctr_idx], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __scoped_atomic_store_n(&g_routed_gu_done[bank][ctr_idx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
             s_is_last = 1;
         } else {
             s_is_last = 0;
@@ -1464,10 +1467,10 @@ void moe_down_reduce_dedup_kernel(
             int is_last_m = 0;
             if (lane_id == 0) {
                 const int ctr_idx = m * n_chunks + n_chunk;
-                const uint32_t done = __hip_atomic_fetch_add(
-                    &g_down_done[bank][ctr_idx], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+                const uint32_t done = __scoped_atomic_fetch_add(
+                    &g_down_done[bank][ctr_idx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) + 1u;
                 if (done == static_cast<uint32_t>(num_slots)) {
-                    __hip_atomic_store(&g_down_done[bank][ctr_idx], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    __scoped_atomic_store_n(&g_down_done[bank][ctr_idx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                     is_last_m = 1;
                 }
             }
@@ -1622,10 +1625,10 @@ void moe_down_reduce_dedup_kernel(
             int is_last_m = 0;
             if (lane_id == 0) {
                 const int ctr_idx = m * n_chunks + n_chunk;
-                const uint32_t done = __hip_atomic_fetch_add(
-                    &g_down_done[bank][ctr_idx], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+                const uint32_t done = __scoped_atomic_fetch_add(
+                    &g_down_done[bank][ctr_idx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) + 1u;
                 if (done == static_cast<uint32_t>(num_slots)) {
-                    __hip_atomic_store(&g_down_done[bank][ctr_idx], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    __scoped_atomic_store_n(&g_down_done[bank][ctr_idx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                     is_last_m = 1;
                 }
             }

@@ -3,13 +3,20 @@
 #include <webp/decode.h>
 #include <zlib.h>
 
+#ifdef QWEN4_HAVE_ROCJPEG
+#include <hip/hip_runtime.h>
+#include <rocjpeg/rocjpeg.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -1772,6 +1779,216 @@ bool parse_data_image_uri(std::string_view uri, ParsedImageUri& out, std::string
     return base64_decode(payload, out.bytes, err);
 }
 
+#ifdef QWEN4_HAVE_ROCJPEG
+enum class RocJpegMode : uint8_t {
+    Disabled = 0,
+    Auto = 1,
+    Force = 2,
+};
+
+RocJpegMode get_rocjpeg_mode() {
+    const char* env = std::getenv("QWEN4_ROCJPEG");
+    if (!env || env[0] == '\0') return RocJpegMode::Auto;
+    std::string_view v(env);
+    if (v == "0" || iequals(v, "off") || iequals(v, "false") || iequals(v, "no")) {
+        return RocJpegMode::Disabled;
+    }
+    if (v == "1" || iequals(v, "on") || iequals(v, "true") || iequals(v, "yes")) {
+        return RocJpegMode::Force;
+    }
+    return RocJpegMode::Auto;
+}
+
+// Fast zero-allocation JPEG header pre-check so progressive/CMYK/small JPEGs skip VCN entirely.
+bool is_baseline_jpeg_eligible_for_vcn(const uint8_t* data, size_t size, size_t min_pixels) {
+    if (size < 4 || data[0] != 0xFF || data[1] != 0xD8) return false;
+    size_t pos = 2;
+    bool has_adobe_rgb = false;
+    while (pos < size) {
+        while (pos < size && data[pos] != 0xFF) ++pos;
+        while (pos < size && data[pos] == 0xFF) ++pos;
+        if (pos >= size) return false;
+        const uint8_t marker = data[pos++];
+        if (marker == 0xD9 || marker == 0xDA) return false;  // EOI or SOS before SOF
+        if (marker == 0x00 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+        if (pos + 2 > size) return false;
+        const uint16_t seg_len = read_be16(data + pos);
+        if (seg_len < 2 || pos + seg_len > size) return false;
+        const uint8_t* seg = data + pos + 2;
+        const size_t payload_len = seg_len - 2;
+        pos += seg_len;
+        if (marker == 0xEE && payload_len >= 12 && std::memcmp(seg, "Adobe", 5) == 0) {
+            if (seg[11] == 0) has_adobe_rgb = true;
+        } else if (marker == 0xC0) {
+            if (payload_len < 6) return false;
+            const int precision = seg[0];
+            const int h = read_be16(seg + 1);
+            const int w = read_be16(seg + 3);
+            const int ncomp = seg[5];
+            if (precision != 8 || w <= 0 || h <= 0 || (ncomp != 1 && ncomp != 3)) return false;
+            if (ncomp == 3 && has_adobe_rgb) return false;
+            return static_cast<size_t>(w) * static_cast<size_t>(h) >= min_pixels;
+        } else if (marker == 0xC1 || marker == 0xC2 || marker == 0xC3) {
+            return false;  // Extended, progressive, or lossless -> use CPU decoder
+        }
+    }
+    return false;
+}
+
+class RocJpegHwDecoder {
+public:
+    static RocJpegHwDecoder& instance() {
+        static RocJpegHwDecoder inst;
+        return inst;
+    }
+
+    ~RocJpegHwDecoder() {
+        if (stream_) {
+            (void)rocJpegStreamDestroy(stream_);
+            stream_ = nullptr;
+        }
+        if (handle_) {
+            (void)rocJpegDestroy(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+    bool try_decode(const uint8_t* data, size_t size, DecodedImage& out, RocJpegMode mode) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!ensure_init_locked(mode)) return false;
+
+        if (rocJpegStreamParse(data, size, stream_) != ROCJPEG_STATUS_SUCCESS) {
+            return false;
+        }
+        uint8_t ncomp = 0;
+        RocJpegChromaSubsampling sub = ROCJPEG_CSS_UNKNOWN;
+        uint32_t widths[ROCJPEG_MAX_COMPONENT]{};
+        uint32_t heights[ROCJPEG_MAX_COMPONENT]{};
+        if (rocJpegGetImageInfo(handle_, stream_, &ncomp, &sub, widths, heights) != ROCJPEG_STATUS_SUCCESS) {
+            return false;
+        }
+        if ((ncomp != 1 && ncomp != 3) || sub == ROCJPEG_CSS_UNKNOWN) {
+            return false;
+        }
+        const uint32_t w = widths[0];
+        const uint32_t h = heights[0];
+        if (w == 0 || h == 0 || w > 16384 || h > 16384) {
+            return false;
+        }
+#ifdef QWEN4_HAVE_ROCJPEG_CAPS
+        if (caps_valid_) {
+            if (w < caps_.min_width || h < caps_.min_height ||
+                w > caps_.max_width || h > caps_.max_height) {
+                return false;
+            }
+            const uint32_t sub_idx = static_cast<uint32_t>(sub);
+            if (sub_idx >= ROCJPEG_NUM_CHROMA_SUBSAMPLINGS ||
+                (caps_.subsampling_mask & (1u << sub_idx)) == 0) {
+                return false;
+            }
+        }
+#endif
+
+        const size_t rgb_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+        size_t free_b = 0, total_b = 0;
+        if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || free_b < rgb_bytes + (64u << 20)) {
+            return false;
+        }
+
+        void* d_rgb = nullptr;
+        if (hipMalloc(&d_rgb, rgb_bytes) != hipSuccess || !d_rgb) {
+            (void)hipGetLastError();
+            return false;
+        }
+        struct DevBufGuard {
+            void* p;
+            ~DevBufGuard() { if (p) (void)hipFree(p); }
+        } guard{d_rgb};
+
+        RocJpegImage img{};
+        img.channel[0] = static_cast<uint8_t*>(d_rgb);
+        img.pitch[0] = w * 3u;
+        RocJpegDecodeParams params{};
+        params.output_format = ROCJPEG_OUTPUT_RGB;
+
+        if (rocJpegDecode(handle_, stream_, &params, &img) != ROCJPEG_STATUS_SUCCESS) {
+            return false;
+        }
+
+        out.width = static_cast<int>(w);
+        out.height = static_cast<int>(h);
+        out.channels = 3;
+        out.format = "jpeg";
+        out.rgb.resize(rgb_bytes);
+        if (hipMemcpy(out.rgb.data(), d_rgb, rgb_bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+            out.rgb.clear();
+            (void)hipGetLastError();
+            return false;
+        }
+        return true;
+    }
+
+private:
+    bool ensure_init_locked(RocJpegMode mode) {
+        if (handle_ && stream_) return true;
+        if (init_failed_) return false;
+
+        // Guard VRAM headroom before initializing VCN context (~146 MiB resident once created).
+        const size_t min_free = (mode == RocJpegMode::Force) ? (256u << 20) : (512u << 20);
+        size_t free_b = 0, total_b = 0;
+        if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || free_b < min_free) {
+            return false;  // Temporary skip (don't latch init_failed_ in case VRAM frees later)
+        }
+
+        if (rocJpegCreate(ROCJPEG_BACKEND_HARDWARE, 0, &handle_) != ROCJPEG_STATUS_SUCCESS || !handle_) {
+            handle_ = nullptr;
+            init_failed_ = true;
+            return false;
+        }
+#ifdef QWEN4_HAVE_ROCJPEG_CAPS
+        if (rocJpegGetDecoderCaps(handle_, &caps_) == ROCJPEG_STATUS_SUCCESS) {
+            caps_valid_ = true;
+            const bool supports_baseline =
+                caps_.is_supported != 0 &&
+                (caps_.coding_process_mask & (1u << ROCJPEG_CODING_PROCESS_BASELINE)) != 0 &&
+                (caps_.output_format_mask & (1u << ROCJPEG_OUTPUT_RGB)) != 0;
+            if (!supports_baseline) {
+                (void)rocJpegDestroy(handle_);
+                handle_ = nullptr;
+                init_failed_ = true;
+                return false;
+            }
+        }
+#endif
+        if (rocJpegStreamCreate(&stream_) != ROCJPEG_STATUS_SUCCESS || !stream_) {
+            stream_ = nullptr;
+            (void)rocJpegDestroy(handle_);
+            handle_ = nullptr;
+            init_failed_ = true;
+            return false;
+        }
+        return true;
+    }
+
+    std::mutex mu_;
+    RocJpegHandle handle_ = nullptr;
+    RocJpegStreamHandle stream_ = nullptr;
+#ifdef QWEN4_HAVE_ROCJPEG_CAPS
+    RocJpegDecodeCaps caps_{};
+    bool caps_valid_ = false;
+#endif
+    bool init_failed_ = false;
+};
+
+bool try_decode_jpeg_rocjpeg(const uint8_t* data, size_t size, DecodedImage& out) {
+    const RocJpegMode mode = get_rocjpeg_mode();
+    if (mode == RocJpegMode::Disabled) return false;
+    const size_t min_pixels = (mode == RocJpegMode::Force) ? 1u : (512u * 512u);
+    if (!is_baseline_jpeg_eligible_for_vcn(data, size, min_pixels)) return false;
+    return RocJpegHwDecoder::instance().try_decode(data, size, out, mode);
+}
+#endif
+
 // ============================================================================
 // Unified Image Decoding
 // ============================================================================
@@ -1787,7 +2004,15 @@ bool decode_image(const uint8_t* data, size_t size, DecodedImage& out, std::stri
     if (size >= 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47) {
         ok = decode_png(data, size, out, err);
     } else if (data[0] == 0xFF && data[1] == 0xD8) {
+#ifdef QWEN4_HAVE_ROCJPEG
+        ok = try_decode_jpeg_rocjpeg(data, size, out);
+        if (!ok) {
+            out = {};
+            ok = decode_jpeg(data, size, out, err);
+        }
+#else
         ok = decode_jpeg(data, size, out, err);
+#endif
     } else if (size >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0) {
         ok = decode_webp(data, size, out, err);
     } else if (data[0] == 'B' && data[1] == 'M') {

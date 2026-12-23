@@ -27,7 +27,7 @@ Upstream BF16 fidelity for `Qwen4-35B-A3B-EXL3-v3-16GB` (`2.5 bpw`, `12.03 GiB` 
 See [DESIGN.md](DESIGN.md) for the full architectural deep dive.
 
 - **RDNA 4 (`gfx1201`) EXL3 v3/v2 Kernels & Mixed-BPW MoE:** Custom Wave32 EXL3 GEMV and `gfx12` `16×16×16` WMMA kernels supporting both `mul1` (`__builtin_amdgcn_sad_u8`) and `mcg` codebooks across `2 / 2.5 / 3 / 4 / 5 / 6 / 8 bpw`, prefill chunks up to 2,048 tokens, 16-, 32- or 64-row routed MoE tiles, and template-pruned decode dispatch.
-- **Load-Time INT8 Hyper-Connections (`QWEN4_HC_INT8`):** Quantizes the dense FP16/BF16 Hyper-Connection projections to per-row offset-128 INT8 at load time (`QWEN4_HC_INT8=1` default) with fused RDNA 4 GEMV/WMMA kernels, cutting decode memory traffic and freeing VRAM.
+- **Load-Time INT8 Hyper-Connections (`QWEN4_HC_INT8`, `QWEN4_HC_ORIGAMI`):** Quantizes the dense FP16/BF16 Hyper-Connection projections to per-row signed INT8 at load time (`QWEN4_HC_INT8=1` default) with fused RDNA 4 GEMV/WMMA kernels for decode and ROCm 10.2 `hipBLASLt 1.5.0` INT8 TN Origami acceleration (`QWEN4_HC_ORIGAMI=1`) for prefill down-projections, cutting memory traffic and accelerating long-context prefill with zero extra VRAM.
 - **3:1 Hybrid Attention + Exact Dynamic QSA Indexer:**
   - `30` **Gated DeltaNet** linear-attention layers with `O(1)` FP32 recurrent state (`~61 MiB` total across any context length).
   - `10` **Full-Attention + QSA** layers (`16` Q / `2` KV heads, `head_dim=256`, INT4 group-32 paged KV cache) with exact `fdot2` + `11/10/11-bit` warp radix + Wave32 bitonic **Top-512** block selection (`>2K` context).
@@ -35,7 +35,7 @@ See [DESIGN.md](DESIGN.md) for the full architectural deep dive.
   - The MTP draft head uses a 60.6 MiB sign index to rank vocabulary blocks, then computes the original EXL3 logits on 128 selected blocks. Sampling uses the draft distribution actually proposed. The target still checks every vocabulary entry. Draft choices and generated text can change, including with a fixed seed. Set `QWEN4_MTP_SHORTLIST=0` to use the full draft head.
 - **100% RAM-Resident GPU-Decoded Trellis Engram:** Loads the compact `9.83 GiB` `ngram_embedding.safetensors` (`160M` rows, `4.2×` smaller than `40.96 GB` BF16 `engram.bin`) into host RAM in `~1.8 s` (`5.7–6.0 GB/s`) via 2-thread 4 MiB `O_DIRECT` preload after releasing uploaded GPU shard pages (`MADV_DONTNEED`), then decodes rows bit-exactly on GPU (`2.26 µs` RDNA 4 kernel, `max_abs=0.000000`) for `100.0%` hit rate and `0` runtime NVMe reads (with automatic `QD=256` `io_uring` + S3-FIFO fallback on smaller-RAM hosts and legacy `engram.bin` support).
 - **Effort-Invariant Prefix Cache:** `32`-slot pre-pooled pinned-RAM snapshot cache supporting mid-conversation thinking-level switches (`off`/`low`/`high`/`xhigh`) without invalidating prior turn KV/recurrent state.
-- **Layer-Streamed Qwen4-VL Vision:** Offloads the `0.83 GiB` BF16 Vision tower (`model.visual.*`) to pinned host RAM and streams weights layer-by-layer (`58.52 MiB` transient VRAM vs. `851.77 MiB` whole-tower, bit-exact parity) with PNG, JPEG, WebP, BMP, PPM, and GIF decoding.
+- **Layer-Streamed Qwen4-VL Vision:** Offloads the `0.83 GiB` BF16 Vision tower (`model.visual.*`) to pinned host RAM and streams weights layer-by-layer (`58.52 MiB` transient VRAM vs. `851.77 MiB` whole-tower, bit-exact parity) via direct `hipBLASLt 1.5.0` fused Bias/GELU/Residual GEMMs with PNG, JPEG (including optional `rocJPEG 1.13.0` VCN hardware decode), WebP, BMP, PPM, and GIF decoding.
 - **Multi-Model Auto-Discovery & Hot-Swap:** Point `--model-dir` at a root folder containing multiple EXL3 checkpoints (e.g. `Qwen4-35B-A3B-EXL3-v3-16GB` and `Cyber-Frost-35B-EXL3-v2-16GB`) to discover them automatically and hot-swap dynamically via HTTP `"model"` parameter.
 
 ---
@@ -47,7 +47,7 @@ See [DESIGN.md](DESIGN.md) for the full architectural deep dive.
 - **GPU:** AMD Radeon RX 9070 XT (`gfx1201`, RDNA 4, 16 GiB GDDR6, 640 GB/s, PCIe 5.0 x16)
 - **CPU / Host RAM:** Intel Core Ultra 5 230F (10C), 22 GiB system RAM
 - **Storage:** Samsung SSD 990 EVO Plus 2 TB NVMe
-- **Software:** **ROCm 10.1.0 (`HIP 7.16.26385`)**, rocPRIM headers, AMD Clang 24, CMake `>= 3.21` (tested `4.2.3`), Ninja (`1.13.2`)
+- **Software:** **ROCm 10.2.0 (`HIP 7.17.26434`, `hipBLASLt 1.5.0`, `rocBLAS 5.8.0`, `rocPRIM 4.8.0`, optional `rocJPEG 1.13.0`)**, AMD Clang 24, CMake `>= 3.21` (tested `4.2.3`), Ninja (`1.13.2`)
 - **System Libraries:** `zlib` (`-lz`), `libwebpdecoder` (`-lwebpdecoder`)
 
 ### Build Commands
@@ -115,6 +115,8 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `--extra-model <id=dir>` | — | Register extra checkpoint(s) for HTTP hot-swap |
 | `--no-prefix-cache` / `--no-hip-graph` / `--no-batched-prefill` / `--no-speculative` | enabled | Disable individual runtime subsystems for ablation/debugging |
 | `QWEN4_HC_INT8` | `1` | Load-time per-row INT8 Hyper-Connection projections (`1` enabled, `0` FP16) |
+| `QWEN4_HC_ORIGAMI` | `1` | Use ROCm 10.2 `hipBLASLt 1.5.0` INT8 TN Origami for prefill Hyper-Connection down-projections (`1` enabled, `0` WMMA fallback) |
+| `QWEN4_ROCJPEG` | `auto` | Hardware VCN baseline JPEG decode via `rocJPEG 1.13.0` (`auto`: large images >= 512×512 with >= 512 MiB free VRAM, `1` force, `0` CPU only) |
 | `QWEN4_ENGRAM_FORMAT` | `auto` | Engram table loader selection: `auto` (prefers `ngram_embedding.safetensors`), `trellis`, or `bf16` |
 | `QWEN4_ENGRAM_RAM` | `auto` | Trellis Engram residency: `auto` (async `O_DIRECT` RAM preload when host RAM fits, else S3-FIFO), `async`, `sync` (block until loaded), or `s3fifo` |
 | `QWEN4_MTP_TARGET_K` | `auto` | Speculative draft depth: `auto` (adaptive EMA `1..3`) or fixed `1`, `2`, `3` |

@@ -11,10 +11,24 @@ if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
     set(CMAKE_HIP_ARCHITECTURES "gfx1201")
 endif()
 
-find_package(hip REQUIRED PATHS /opt/rocm)
-find_package(rocblas REQUIRED PATHS /opt/rocm)
-find_package(rocprim REQUIRED PATHS /opt/rocm)
-set(CMAKE_BUILD_RPATH "/opt/rocm/lib")
+# ROCm installation root (supports ROCM_PATH env var or CMake cache, defaults to /opt/rocm)
+if(NOT DEFINED ROCM_PATH OR ROCM_PATH STREQUAL "")
+    if(DEFINED ENV{ROCM_PATH} AND NOT "$ENV{ROCM_PATH}" STREQUAL "")
+        set(ROCM_PATH "$ENV{ROCM_PATH}")
+    else()
+        set(ROCM_PATH "/opt/rocm")
+    endif()
+endif()
+
+list(PREPEND CMAKE_PREFIX_PATH "${ROCM_PATH}")
+
+find_package(hip REQUIRED)
+find_package(rocblas REQUIRED)
+find_package(hipblaslt REQUIRED)
+find_package(rocprim REQUIRED)
+find_package(rocjpeg QUIET)
+set(CMAKE_BUILD_RPATH "${ROCM_PATH}/lib")
+set(CMAKE_INSTALL_RPATH "${ROCM_PATH}/lib")
 
 add_library(qwen4_engine STATIC
     src/loader/safetensors.cpp
@@ -45,7 +59,7 @@ add_library(qwen4_engine STATIC
 
 target_include_directories(qwen4_engine PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
-    /opt/rocm/include
+    ${ROCM_PATH}/include
 )
 
 target_compile_options(qwen4_engine PRIVATE
@@ -54,16 +68,26 @@ target_compile_options(qwen4_engine PRIVATE
 )
 
 target_link_directories(qwen4_engine PUBLIC
-    /opt/rocm/lib
+    ${ROCM_PATH}/lib
 )
 
 target_link_libraries(qwen4_engine PUBLIC
     hip::host
     roc::rocblas
+    roc::hipblaslt
     z
     webpdecoder
 )
 target_link_libraries(qwen4_engine PRIVATE roc::rocprim)
+
+if(rocjpeg_FOUND)
+    message(STATUS "Found rocJPEG ${rocjpeg_VERSION}: enabling hardware VCN JPEG decode support")
+    target_link_libraries(qwen4_engine PRIVATE rocjpeg::rocjpeg)
+    target_compile_definitions(qwen4_engine PRIVATE QWEN4_HAVE_ROCJPEG=1)
+    if(rocjpeg_VERSION VERSION_GREATER_EQUAL "1.13.0")
+        target_compile_definitions(qwen4_engine PRIVATE QWEN4_HAVE_ROCJPEG_CAPS=1)
+    endif()
+endif()
 
 # Phase 1 Parity Test
 add_executable(test_exl3_parity tests/test_exl3_parity.cpp)

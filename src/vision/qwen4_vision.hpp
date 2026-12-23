@@ -124,9 +124,11 @@ void add_bias_bf16_to_fp16(
 
 }  // namespace vision_kernels
 
+struct HipBlasLtVisionContext;
+
 // Qwen4 Vision Transformer Encoder:
 //   - Streams BF16 ViT weights (~852 MiB) from pinned host RAM on demand via OnDemandVisionStreamer
-//   - Executes full 27-layer ViT + bilinear pos_embed + 2D RoPE + 2x2 spatial merger via rocBLAS & HIP kernels
+//   - Executes full 27-layer ViT + bilinear pos_embed + 2D RoPE + 2x2 spatial merger via hipBLASLt & HIP kernels
 //   - Releases GPU weights and scratch buffers immediately via RAII after returning VisualEmbedSpan
 //   - Supports synthetic deterministic encoding when checkpoint weights are not loaded
 class Qwen4VisionEncoder {
@@ -189,7 +191,7 @@ private:
     OnDemandVisionStreamer* streamer_ = nullptr;
     std::unique_ptr<OnDemandVisionStreamer> owned_streamer_;
     std::unique_ptr<SafetensorsRepo> owned_repo_;
-    void* rocblas_handle_ = nullptr;
+    std::unique_ptr<HipBlasLtVisionContext> blas_ctx_;
     hipStream_t compute_stream_ = nullptr;
     hipStream_t dma_stream_ = nullptr;
     hipEvent_t dma_done_ev_[2] = {nullptr, nullptr};

@@ -503,6 +503,8 @@ private:
 
     // Contiguous GPU recurrent state slab (~61.5 MiB) + GPU D2D speculative rollback slab (~61.5 MiB)
     uint8_t* d_sublayer_arena_ = nullptr;
+    size_t sublayer_arena_bytes_ = 0;
+    bool hc_origami_enabled_ = true;
     uint8_t* d_recurrent_slab_ = nullptr;
     VerifyLayer* d_verify_layers_ = nullptr;
     uint8_t* d_recurrent_backup_ = nullptr;

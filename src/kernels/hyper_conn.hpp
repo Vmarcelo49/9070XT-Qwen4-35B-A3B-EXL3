@@ -230,26 +230,51 @@ void dense_hc_up_silu_gated_mix_fp16(
     int M,
     hipStream_t stream = nullptr);
 
-// On-GPU load-time per-row symmetric INT8 quantization (stored as uint8 q = round(w/scale) + 128):
-// Quantizes W [N, K] FP16 -> d_q [N, K] uint8_t + d_scales [N] float (K % 8 == 0).
+// On-GPU load-time per-row symmetric INT8 quantization (stored as signed int8 bit pattern):
+// Quantizes W [N, K] FP16 -> d_q [N, K] uint8_t (int8 in [-127, 127]) + d_scales [N] float (K % 8 == 0).
 void quantize_fp16_to_u8_per_row(
     const __half* d_w_fp16,   // [N, K] FP16
-    uint8_t* d_q,             // [N, K] uint8 (q - 128 in [-127, 127])
+    uint8_t* d_q,             // [N, K] signed int8 bit pattern ([-127, 127])
     float* d_scales,          // [N] FP32
     int N,
     int K,
     hipStream_t stream = nullptr);
 
-// Per-row INT8 (offset-128 uint8) Dense GEMV/WMMA: y[m, n] = scales[n] * dot(x[m], q[n] - 128).
+// Per-row INT8 Dense GEMV/WMMA: y[m, n] = scales[n] * dot(x[m], int8(q[n])).
 // Supports both decode (M in 1..4, 128-bit coalesced split-K=4) and prefill (M > 4, native gfx12 WMMA).
 void dense_gemv_u8(
     const __half* d_x,        // [M, K] FP16
-    const uint8_t* d_q,       // [N, K] uint8 (offset-128)
+    const uint8_t* d_q,       // [N, K] signed int8 bit pattern
     const float* d_scales,    // [N] FP32
     __half* d_y,              // [M, N] FP16
     int M,
     int K,
     int N,
+    hipStream_t stream = nullptr);
+
+// Required scratch bytes (256B aligned) for dense_gemm_i8_origami_silu_scale.
+size_t dense_gemm_i8_origami_scratch_bytes(int M, int K, int N);
+
+// Pre-initialize hipBLASLt handle outside HIP Graph capture (safe to call repeatedly).
+void warmup_dense_gemm_i8_origami();
+
+// ROCm 10.2 hipBLASLt 1.5.0 INT8 TN Origami GEMM (W8A8) with optional fused SiLU(x * silu_scale):
+//   1. Dynamic per-row symmetric INT8 quantization of d_x [M, K] -> int8 + row_scales[M]
+//   2. hipBLASLt INT8 TN Origami matmul (I8 x I8 -> I32, HIPBLAS_COMPUTE_32I, HIP-Graph capturable)
+//   3. Fused INT32 -> FP16 dequantization (+ optional silu(val * silu_scale))
+// Returns true if executed via hipBLASLt Origami; returns false if caller should fall back.
+bool dense_gemm_i8_origami_silu_scale(
+    const __half* d_x,        // [M, K] FP16
+    const uint8_t* d_q,       // [N, K] signed int8 bit pattern from quantize_fp16_to_u8_per_row
+    const float* d_w_scales,  // [N] FP32
+    __half* d_y,              // [M, N] FP16
+    int M,
+    int K,
+    int N,
+    void* d_scratch,          // >= dense_gemm_i8_origami_scratch_bytes(M, K, N)
+    size_t scratch_bytes,
+    bool apply_silu_scale = false,
+    float silu_scale = 0.25f,
     hipStream_t stream = nullptr);
 
 // Fused Per-Row INT8 Hyper-Connection Up-Projection (K=256, N=8192) + Scaled SiLU + Gated Stream Mix.

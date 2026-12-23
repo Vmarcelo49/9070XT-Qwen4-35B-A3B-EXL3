@@ -1,15 +1,171 @@
 #include "vision/qwen4_vision.hpp"
 
-#include <rocblas/rocblas.h>
+#include <hipblaslt/hipblaslt.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 namespace qwen4 {
+
+struct HipBlasLtVisionContext {
+    static constexpr size_t kWorkspaceBytes = 4u * 1024u * 1024u;
+
+    enum class EpiKind : uint8_t {
+        Default = 0,
+        Bias = 1,
+        GeluBias = 2,
+    };
+
+    struct PlanKey {
+        int M, K, N;
+        EpiKind epi;
+        bool operator==(const PlanKey& o) const {
+            return M == o.M && K == o.K && N == o.N && epi == o.epi;
+        }
+    };
+    struct PlanHash {
+        size_t operator()(const PlanKey& k) const {
+            return (static_cast<size_t>(k.M) * 1000003u) ^
+                   (static_cast<size_t>(k.K) * 1009u) ^
+                   (static_cast<size_t>(k.N) * 37u) ^
+                   static_cast<size_t>(k.epi);
+        }
+    };
+    struct Plan {
+        hipblasLtMatmulDesc_t desc = nullptr;
+        hipblasLtMatrixLayout_t layA = nullptr;
+        hipblasLtMatrixLayout_t layB = nullptr;
+        hipblasLtMatrixLayout_t layC = nullptr;
+        hipblasLtMatmulAlgo_t algo{};
+        size_t required_ws = 0;
+        bool valid = false;
+    };
+
+    hipblasLtHandle_t handle = nullptr;
+    std::unordered_map<PlanKey, Plan, PlanHash> plans;
+
+    HipBlasLtVisionContext() {
+        hipblasStatus_t st = hipblasLtCreate(&handle);
+        if (st != HIPBLAS_STATUS_SUCCESS || !handle) {
+            throw std::runtime_error("Qwen4VisionEncoder: hipblasLtCreate failed");
+        }
+    }
+
+    ~HipBlasLtVisionContext() {
+        for (auto& kv : plans) {
+            if (kv.second.layA) (void)hipblasLtMatrixLayoutDestroy(kv.second.layA);
+            if (kv.second.layB) (void)hipblasLtMatrixLayoutDestroy(kv.second.layB);
+            if (kv.second.layC) (void)hipblasLtMatrixLayoutDestroy(kv.second.layC);
+            if (kv.second.desc) (void)hipblasLtMatmulDescDestroy(kv.second.desc);
+        }
+        plans.clear();
+        if (handle) {
+            (void)hipblasLtDestroy(handle);
+            handle = nullptr;
+        }
+    }
+
+    Plan* get_plan(int M, int K, int N, EpiKind epi, size_t max_ws) {
+        PlanKey key{M, K, N, epi};
+        auto it = plans.find(key);
+        if (it != plans.end()) {
+            return it->second.valid ? &it->second : nullptr;
+        }
+        Plan p{};
+        hipblasOperation_t opT = HIPBLAS_OP_T;
+        hipblasOperation_t opN = HIPBLAS_OP_N;
+        hipblasLtEpilogue_t lt_epi = HIPBLASLT_EPILOGUE_DEFAULT;
+        if (epi == EpiKind::Bias) lt_epi = HIPBLASLT_EPILOGUE_BIAS;
+        else if (epi == EpiKind::GeluBias) lt_epi = HIPBLASLT_EPILOGUE_GELU_BIAS;
+
+        hipblasLtMatmulPreference_t pref = nullptr;
+        auto fail = [&]() -> Plan* {
+            if (pref) (void)hipblasLtMatmulPreferenceDestroy(pref);
+            if (p.layA) (void)hipblasLtMatrixLayoutDestroy(p.layA);
+            if (p.layB) (void)hipblasLtMatrixLayoutDestroy(p.layB);
+            if (p.layC) (void)hipblasLtMatrixLayoutDestroy(p.layC);
+            if (p.desc) (void)hipblasLtMatmulDescDestroy(p.desc);
+            p = {};
+            plans.emplace(key, p);
+            return nullptr;
+        };
+
+        if (hipblasLtMatmulDescCreate(&p.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_EPILOGUE, &lt_epi, sizeof(lt_epi)) != HIPBLAS_STATUS_SUCCESS) {
+            return fail();
+        }
+        if (epi != EpiKind::Default) {
+            hipDataType bias_dt = HIP_R_16BF;
+            if (hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                                                &bias_dt, sizeof(bias_dt)) != HIPBLAS_STATUS_SUCCESS) {
+                return fail();
+            }
+        }
+        if (hipblasLtMatrixLayoutCreate(&p.layA, HIP_R_16BF, K, N, K) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatrixLayoutCreate(&p.layB, HIP_R_16BF, K, M, K) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatrixLayoutCreate(&p.layC, HIP_R_16BF, N, M, N) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatmulPreferenceCreate(&pref) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                  &max_ws, sizeof(max_ws)) != HIPBLAS_STATUS_SUCCESS) {
+            return fail();
+        }
+        hipblasLtMatmulHeuristicResult_t heur{};
+        int returned = 0;
+        hipblasStatus_t st = hipblasLtMatmulAlgoGetHeuristic(
+            handle, p.desc, p.layA, p.layB, p.layC, p.layC, pref, 1, &heur, &returned);
+        (void)hipblasLtMatmulPreferenceDestroy(pref);
+        pref = nullptr;
+        if (st != HIPBLAS_STATUS_SUCCESS || returned <= 0) {
+            return fail();
+        }
+        p.algo = heur.algo;
+        p.required_ws = heur.workspaceSize;
+        p.valid = true;
+        auto [ins_it, _] = plans.emplace(key, p);
+        return &ins_it->second;
+    }
+
+    bool run_bf16(const uint16_t* d_x,
+                  const uint16_t* d_w,
+                  const uint16_t* d_bias,
+                  const uint16_t* d_c,
+                  uint16_t* d_d,
+                  int M, int K, int N,
+                  float beta,
+                  EpiKind epi,
+                  void* workspace,
+                  size_t ws_bytes,
+                  hipStream_t stream) {
+        Plan* p = get_plan(M, K, N, epi, ws_bytes);
+        if (!p || p->required_ws > ws_bytes) return false;
+        if (epi != EpiKind::Default) {
+            const void* bp = d_bias;
+            if (hipblasLtMatmulDescSetAttribute(p->desc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER,
+                                                &bp, sizeof(bp)) != HIPBLAS_STATUS_SUCCESS) {
+                return false;
+            }
+        }
+        const float alpha = 1.0f;
+        hipblasStatus_t st = hipblasLtMatmul(
+            handle, p->desc, &alpha,
+            d_w, p->layA,
+            d_x, p->layB,
+            &beta,
+            d_c, p->layC,
+            d_d, p->layC,
+            &p->algo,
+            workspace, ws_bytes,
+            stream);
+        return st == HIPBLAS_STATUS_SUCCESS;
+    }
+};
 
 namespace {
 
@@ -70,34 +226,63 @@ struct StreamSyncGuard {
     StreamSyncGuard& operator=(const StreamSyncGuard&) = delete;
 };
 
-void gemm_bf16(rocblas_handle handle,
+using LtCtx = HipBlasLtVisionContext;
+
+void gemm_bf16(LtCtx& ctx,
                const uint16_t* d_x,  // [M, K]
                const uint16_t* d_w,  // [N, K]
                uint16_t* d_y,        // [M, N]
-               int M, int K, int N) {
-    const float alpha = 1.0f;
-    const float beta = 0.0f;
-    rocblas_status st = rocblas_gemm_ex(
-        handle,
-        rocblas_operation_transpose,
-        rocblas_operation_none,
-        N, M, K,
-        &alpha,
-        d_w, rocblas_datatype_bf16_r, K,
-        d_x, rocblas_datatype_bf16_r, K,
-        &beta,
-        d_y, rocblas_datatype_bf16_r, N,
-        d_y, rocblas_datatype_bf16_r, N,
-        rocblas_datatype_f32_r,
-        rocblas_gemm_algo_standard, 0, 0);
-    if (st != rocblas_status_success) {
-        throw std::runtime_error("Qwen4VisionEncoder: rocblas_gemm_ex failed with status " +
-                                 std::to_string(static_cast<int>(st)));
+               int M, int K, int N,
+               void* workspace, size_t ws_bytes,
+               hipStream_t stream) {
+    if (!ctx.run_bf16(d_x, d_w, nullptr, d_y, d_y, M, K, N, 0.0f,
+                      LtCtx::EpiKind::Default, workspace, ws_bytes, stream)) {
+        throw std::runtime_error("Qwen4VisionEncoder: hipblasLtMatmul (BF16 default) failed");
+    }
+}
+
+void gemm_bf16_bias_residual(LtCtx& ctx,
+                             const uint16_t* d_x,
+                             const uint16_t* d_w,
+                             const uint16_t* d_bias,
+                             uint16_t* d_residual,
+                             uint16_t* d_fallback_tmp,
+                             int M, int K, int N,
+                             void* workspace, size_t ws_bytes,
+                             hipStream_t stream) {
+    // Fused D = W^T * X + 1.0 * residual + bias via ROCm 10.2 hipBLASLt 1.5.0
+    if (ctx.run_bf16(d_x, d_w, d_bias, d_residual, d_residual, M, K, N, 1.0f,
+                     LtCtx::EpiKind::Bias, workspace, ws_bytes, stream)) {
+        return;
+    }
+    gemm_bf16(ctx, d_x, d_w, d_fallback_tmp, M, K, N, workspace, ws_bytes, stream);
+    vision_kernels::add_bias_residual_bf16(d_residual, d_fallback_tmp, d_bias, M, N, stream);
+}
+
+void gemm_bf16_bias_gelu(LtCtx& ctx,
+                         const uint16_t* d_x,
+                         const uint16_t* d_w,
+                         const uint16_t* d_bias,
+                         uint16_t* d_y,
+                         int M, int K, int N,
+                         bool exact_gelu,
+                         void* workspace, size_t ws_bytes,
+                         hipStream_t stream) {
+    // Fused D = GELU(W^T * X + bias) via ROCm 10.2 hipBLASLt 1.5.0
+    if (ctx.run_bf16(d_x, d_w, d_bias, d_y, d_y, M, K, N, 0.0f,
+                     LtCtx::EpiKind::GeluBias, workspace, ws_bytes, stream)) {
+        return;
+    }
+    gemm_bf16(ctx, d_x, d_w, d_y, M, K, N, workspace, ws_bytes, stream);
+    if (exact_gelu) {
+        vision_kernels::bias_gelu_exact_bf16(d_y, d_bias, M, N, stream);
+    } else {
+        vision_kernels::bias_gelu_tanh_bf16(d_y, d_bias, M, N, stream);
     }
 }
 
 template <typename PtrFn>
-void run_vit_block(rocblas_handle handle,
+void run_vit_block(LtCtx& ctx,
                    const VisionBlockSlices& blk,
                    const Qwen4VisionConfig& cfg,
                    const PreprocessedImage& img,
@@ -110,6 +295,8 @@ void run_vit_block(rocblas_handle handle,
                    uint16_t* d_v,
                    uint16_t* d_mlp_h,
                    uint16_t* d_proj_out,
+                   void* workspace,
+                   size_t ws_bytes,
                    PtrFn&& wptr,
                    hipStream_t stream) {
     const int D = cfg.hidden_size;
@@ -118,23 +305,26 @@ void run_vit_block(rocblas_handle handle,
     // Attention sub-block
     vision_kernels::layernorm_bf16(
         d_x, wptr(blk.norm1_w), wptr(blk.norm1_b), d_x_norm, N, D, cfg.norm_eps, stream);
-    gemm_bf16(handle, d_x_norm, wptr(blk.qkv_w), d_qkv, N, D, 3 * D);
+    gemm_bf16(ctx, d_x_norm, wptr(blk.qkv_w), d_qkv, N, D, 3 * D, workspace, ws_bytes, stream);
     vision_kernels::qkv_bias_rope_bf16(
         d_qkv, wptr(blk.qkv_b), d_q, d_k, d_v,
         N, img.grid_h, img.grid_w, cfg.spatial_merge_size,
         cfg.num_heads, cfg.head_dim, cfg.rotary_dim, cfg.rope_theta, stream);
     vision_kernels::flash_attn_bidirectional_bf16(
         d_q, d_k, d_v, d_proj_out, N, cfg.num_heads, cfg.head_dim, stream);
-    gemm_bf16(handle, d_proj_out, wptr(blk.proj_w), d_x_norm, N, D, D);
-    vision_kernels::add_bias_residual_bf16(d_x, d_x_norm, wptr(blk.proj_b), N, D, stream);
+    gemm_bf16_bias_residual(
+        ctx, d_proj_out, wptr(blk.proj_w), wptr(blk.proj_b), d_x, d_x_norm,
+        N, D, D, workspace, ws_bytes, stream);
 
-    // MLP sub-block (gelu_pytorch_tanh)
+    // MLP sub-block (fused GEMM + Bias + GELU and GEMM + Bias + Residual)
     vision_kernels::layernorm_bf16(
         d_x, wptr(blk.norm2_w), wptr(blk.norm2_b), d_x_norm, N, D, cfg.norm_eps, stream);
-    gemm_bf16(handle, d_x_norm, wptr(blk.fc1_w), d_mlp_h, N, D, I);
-    vision_kernels::bias_gelu_tanh_bf16(d_mlp_h, wptr(blk.fc1_b), N, I, stream);
-    gemm_bf16(handle, d_mlp_h, wptr(blk.fc2_w), d_proj_out, N, I, D);
-    vision_kernels::add_bias_residual_bf16(d_x, d_proj_out, wptr(blk.fc2_b), N, D, stream);
+    gemm_bf16_bias_gelu(
+        ctx, d_x_norm, wptr(blk.fc1_w), wptr(blk.fc1_b), d_mlp_h,
+        N, D, I, /*exact_gelu=*/false, workspace, ws_bytes, stream);
+    gemm_bf16_bias_residual(
+        ctx, d_mlp_h, wptr(blk.fc2_w), wptr(blk.fc2_b), d_x, d_proj_out,
+        N, I, D, workspace, ws_bytes, stream);
 }
 
 }  // namespace
@@ -160,20 +350,12 @@ Qwen4VisionEncoder::~Qwen4VisionEncoder() {
         (void)hipStreamDestroy(compute_stream_);
         compute_stream_ = nullptr;
     }
-    if (rocblas_handle_) {
-        (void)rocblas_destroy_handle(static_cast<rocblas_handle>(rocblas_handle_));
-        rocblas_handle_ = nullptr;
-    }
+    blas_ctx_.reset();
 }
 
 void Qwen4VisionEncoder::ensure_runtime_resources() {
-    if (!rocblas_handle_) {
-        rocblas_handle h = nullptr;
-        rocblas_status st = rocblas_create_handle(&h);
-        if (st != rocblas_status_success) {
-            throw std::runtime_error("Qwen4VisionEncoder: rocblas_create_handle failed");
-        }
-        rocblas_handle_ = h;
+    if (!blas_ctx_) {
+        blas_ctx_ = std::make_unique<HipBlasLtVisionContext>();
     }
     if (!compute_stream_) {
         HIP_CHECK(hipStreamCreateWithFlags(&compute_stream_, hipStreamNonBlocking));
@@ -192,18 +374,24 @@ void Qwen4VisionEncoder::ensure_runtime_resources() {
 }
 
 void Qwen4VisionEncoder::warmup_projection() {
-    // Resolve rocBLAS BF16 kernels during upload, without advancing the
-    // decoder or storing an image in the prompt/embedding caches.
+    // Pre-decompress ROCm 10.2 hipBLASLt .dat.zlib BF16 catalogs (default, bias, gelu+bias)
+    // during startup so the first real image request avoids one-time catalog load latency.
     ensure_runtime_resources();
-    auto handle = static_cast<rocblas_handle>(rocblas_handle_);
-    if (rocblas_set_stream(handle, compute_stream_) != rocblas_status_success)
-        throw std::runtime_error("Cannot initialize vision projection stream");
     constexpr size_t m = 256, k = 1536, n = 1152;
-    constexpr size_t bytes = (m * k + k * n + m * n) * sizeof(uint16_t);
-    VramArena scratch(bytes);
-    auto* x = static_cast<uint16_t*>(scratch.alloc(bytes));
-    HIP_CHECK(hipMemsetAsync(x, 0, bytes, compute_stream_));
-    gemm_bf16(handle, x, x + m * k, x + m * k + k * n, m, k, n);
+    const size_t data_bytes = align256((m * k + k * n + m * n + n) * sizeof(uint16_t));
+    const size_t ws_bytes = HipBlasLtVisionContext::kWorkspaceBytes;
+    VramArena scratch(data_bytes + ws_bytes + 512);
+    auto* x = static_cast<uint16_t*>(scratch.alloc(data_bytes));
+    void* ws = scratch.alloc(ws_bytes);
+    HIP_CHECK(hipMemsetAsync(x, 0, data_bytes, compute_stream_));
+    auto* w = x + m * k;
+    auto* y = w + k * n;
+    auto* b = y + m * n;
+    gemm_bf16(*blas_ctx_, x, w, y, m, k, n, ws, ws_bytes, compute_stream_);
+    (void)blas_ctx_->run_bf16(x, w, b, y, y, m, k, n, 1.0f,
+                              LtCtx::EpiKind::Bias, ws, ws_bytes, compute_stream_);
+    (void)blas_ctx_->run_bf16(x, w, b, y, y, m, k, n, 0.0f,
+                              LtCtx::EpiKind::GeluBias, ws, ws_bytes, compute_stream_);
     HIP_CHECK(hipStreamSynchronize(compute_stream_));
 }
 
@@ -242,10 +430,7 @@ void Qwen4VisionEncoder::init_synthetic(const Qwen4VisionConfig& cfg) {
     owned_streamer_.reset();
     owned_repo_.reset();
     streamer_ = nullptr;
-    if (rocblas_handle_) {
-        (void)rocblas_destroy_handle(static_cast<rocblas_handle>(rocblas_handle_));
-        rocblas_handle_ = nullptr;
-    }
+    blas_ctx_.reset();
     cfg_ = cfg;
 }
 
@@ -307,8 +492,7 @@ VisualEmbedSpan Qwen4VisionEncoder::encode_real_gpu(
 
     ensure_runtime_resources();
     hipStream_t exec_stream = (stream != nullptr) ? stream : compute_stream_;
-    rocblas_handle handle = static_cast<rocblas_handle>(rocblas_handle_);
-    (void)rocblas_set_stream(handle, exec_stream);
+    auto& lt_ctx = *blas_ctx_;
 
     const int N = img.num_patches();
     const int merge_sq = cfg_.spatial_merge_size * cfg_.spatial_merge_size;
@@ -339,7 +523,8 @@ VisualEmbedSpan Qwen4VisionEncoder::encode_real_gpu(
                                                    static_cast<size_t>(M_merged) * D_out) * sizeof(uint16_t));
     const size_t out_bytes     = align256(static_cast<size_t>(M_merged) * D_out * sizeof(uint16_t));
 
-    const size_t arena_bytes = x_bytes * 5 + qkv_bytes + mlp_bytes + proj_bytes + out_bytes + 4096;
+    const size_t ws_bytes      = HipBlasLtVisionContext::kWorkspaceBytes;
+    const size_t arena_bytes   = x_bytes * 5 + qkv_bytes + mlp_bytes + proj_bytes + out_bytes + ws_bytes + 4096;
     VramArena scratch(arena_bytes);
 
     auto* d_x         = static_cast<uint16_t*>(scratch.alloc(x_bytes));
@@ -351,6 +536,7 @@ VisualEmbedSpan Qwen4VisionEncoder::encode_real_gpu(
     auto* d_mlp_h     = static_cast<uint16_t*>(scratch.alloc(mlp_bytes));
     auto* d_proj_out  = static_cast<uint16_t*>(scratch.alloc(proj_bytes));
     auto* d_out_fp16  = static_cast<uint16_t*>(scratch.alloc(out_bytes));
+    void* d_lt_ws     = scratch.alloc(ws_bytes);
 
     VisualEmbedSpan span;
     span.start_pos = start_pos;
@@ -381,21 +567,24 @@ VisualEmbedSpan Qwen4VisionEncoder::encode_real_gpu(
         HIP_CHECK(hipMemcpyAsync(d_qkv, img.patches_bf16.data(),
                                  static_cast<size_t>(N) * P_dim * sizeof(uint16_t),
                                  hipMemcpyHostToDevice, exec_stream));
-        gemm_bf16(handle, d_qkv, wptr(wi.patch_embed_w), d_x, N, P_dim, D);
+        gemm_bf16(lt_ctx, d_qkv, wptr(wi.patch_embed_w), d_x, N, P_dim, D, d_lt_ws, ws_bytes, exec_stream);
         vision_kernels::add_patch_bias_and_pos_embed_bf16(
             d_x, wptr(wi.patch_embed_b), wptr(wi.pos_embed_w),
             N, img.grid_h, img.grid_w, cfg_.spatial_merge_size, cfg_.pos_embed_grid_side, D, exec_stream);
 
         for (int b = 0; b < depth; ++b) {
-            run_vit_block(handle, wi.blocks[static_cast<size_t>(b)], cfg_, img, N,
-                          d_x, d_x_norm, d_qkv, d_q, d_k, d_v, d_mlp_h, d_proj_out, wptr, exec_stream);
+            run_vit_block(lt_ctx, wi.blocks[static_cast<size_t>(b)], cfg_, img, N,
+                          d_x, d_x_norm, d_qkv, d_q, d_k, d_v, d_mlp_h, d_proj_out,
+                          d_lt_ws, ws_bytes, wptr, exec_stream);
         }
 
         vision_kernels::layernorm_bf16(
             d_x, wptr(wi.merger_norm_w), wptr(wi.merger_norm_b), d_x_norm, N, D, cfg_.norm_eps, exec_stream);
-        gemm_bf16(handle, d_x_norm, wptr(wi.merger_fc1_w), d_mlp_h, M_merged, D_merge, D_merge);
-        vision_kernels::bias_gelu_exact_bf16(d_mlp_h, wptr(wi.merger_fc1_b), M_merged, D_merge, exec_stream);
-        gemm_bf16(handle, d_mlp_h, wptr(wi.merger_fc2_w), d_proj_out, M_merged, D_merge, D_out);
+        gemm_bf16_bias_gelu(
+            lt_ctx, d_x_norm, wptr(wi.merger_fc1_w), wptr(wi.merger_fc1_b), d_mlp_h,
+            M_merged, D_merge, D_merge, /*exact_gelu=*/true, d_lt_ws, ws_bytes, exec_stream);
+        gemm_bf16(lt_ctx, d_mlp_h, wptr(wi.merger_fc2_w), d_proj_out,
+                  M_merged, D_merge, D_out, d_lt_ws, ws_bytes, exec_stream);
         vision_kernels::add_bias_bf16_to_fp16(
             d_proj_out, wptr(wi.merger_fc2_b), d_out_fp16, M_merged, D_out, exec_stream);
 
@@ -443,7 +632,7 @@ VisualEmbedSpan Qwen4VisionEncoder::encode_real_gpu(
                                  hipMemcpyHostToDevice, exec_stream));
         HIP_CHECK(hipStreamWaitEvent(exec_stream, dma_done_ev_[0], 0));
         auto embed_wptr = make_wptr(slot_ptr[0], wi.embed_span.host_offset);
-        gemm_bf16(handle, d_qkv, embed_wptr(wi.patch_embed_w), d_x, N, P_dim, D);
+        gemm_bf16(lt_ctx, d_qkv, embed_wptr(wi.patch_embed_w), d_x, N, P_dim, D, d_lt_ws, ws_bytes, exec_stream);
         vision_kernels::add_patch_bias_and_pos_embed_bf16(
             d_x, embed_wptr(wi.patch_embed_b), embed_wptr(wi.pos_embed_w),
             N, img.grid_h, img.grid_w, cfg_.spatial_merge_size, cfg_.pos_embed_grid_side, D, exec_stream);
@@ -462,9 +651,9 @@ VisualEmbedSpan Qwen4VisionEncoder::encode_real_gpu(
             HIP_CHECK(hipStreamWaitEvent(exec_stream, dma_done_ev_[cur_slot], 0));
             auto blk_wptr = make_wptr(
                 slot_ptr[cur_slot], wi.block_spans[static_cast<size_t>(b)].host_offset);
-            run_vit_block(handle, wi.blocks[static_cast<size_t>(b)], cfg_, img, N,
+            run_vit_block(lt_ctx, wi.blocks[static_cast<size_t>(b)], cfg_, img, N,
                           d_x, d_x_norm, d_qkv, d_q, d_k, d_v, d_mlp_h, d_proj_out,
-                          blk_wptr, exec_stream);
+                          d_lt_ws, ws_bytes, blk_wptr, exec_stream);
             HIP_CHECK(hipEventRecord(compute_done_ev_[cur_slot], exec_stream));
         }
 
@@ -481,10 +670,11 @@ VisualEmbedSpan Qwen4VisionEncoder::encode_real_gpu(
         vision_kernels::layernorm_bf16(
             d_x, merger_wptr(wi.merger_norm_w), merger_wptr(wi.merger_norm_b),
             d_x_norm, N, D, cfg_.norm_eps, exec_stream);
-        gemm_bf16(handle, d_x_norm, merger_wptr(wi.merger_fc1_w), d_mlp_h, M_merged, D_merge, D_merge);
-        vision_kernels::bias_gelu_exact_bf16(
-            d_mlp_h, merger_wptr(wi.merger_fc1_b), M_merged, D_merge, exec_stream);
-        gemm_bf16(handle, d_mlp_h, merger_wptr(wi.merger_fc2_w), d_proj_out, M_merged, D_merge, D_out);
+        gemm_bf16_bias_gelu(
+            lt_ctx, d_x_norm, merger_wptr(wi.merger_fc1_w), merger_wptr(wi.merger_fc1_b), d_mlp_h,
+            M_merged, D_merge, D_merge, /*exact_gelu=*/true, d_lt_ws, ws_bytes, exec_stream);
+        gemm_bf16(lt_ctx, d_mlp_h, merger_wptr(wi.merger_fc2_w), d_proj_out,
+                  M_merged, D_merge, D_out, d_lt_ws, ws_bytes, exec_stream);
         vision_kernels::add_bias_bf16_to_fp16(
             d_proj_out, merger_wptr(wi.merger_fc2_b), d_out_fp16, M_merged, D_out, exec_stream);
 

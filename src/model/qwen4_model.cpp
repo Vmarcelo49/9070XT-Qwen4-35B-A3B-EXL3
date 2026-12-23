@@ -172,6 +172,7 @@ void Qwen4DecodeEngine::free_all() {
     d_ple_conv_state_ = nullptr;
     d_step_meta_ = nullptr;
     d_sublayer_arena_ = nullptr;
+    sublayer_arena_bytes_ = 0;
     d_recurrent_slab_ = nullptr;
     d_lane_states_ = nullptr;
     d_lane_pages_ = nullptr;
@@ -248,6 +249,11 @@ void Qwen4DecodeEngine::init_ngram_draft_table() {
 }
 
 void Qwen4DecodeEngine::reset_ngram_draft_cache() {
+    hc_origami_enabled_ = true;
+    if (const char* ho = std::getenv("QWEN4_HC_ORIGAMI")) {
+        hc_origami_enabled_ = (std::atoi(ho) != 0);
+    }
+
     init_ngram_draft_table();
     spec_drafted_total_ = 0;
     spec_accepted_total_ = 0;
@@ -370,8 +376,8 @@ void Qwen4DecodeEngine::update_ngram_draft_table(
 void Qwen4DecodeEngine::allocate_runtime_buffers() {
     const int width = cfg_.max_decode_batch;
     if (width < 1 || width > kMaxDecodeM) throw std::invalid_argument("Decode batch must be in [1,4]");
-    HIP_CHECK(hipStreamCreate(&compute_stream_));
-    HIP_CHECK(hipStreamCreate(&dma_stream_));
+    HIP_CHECK(hipStreamCreateWithFlags(&compute_stream_, hipStreamNonBlocking));
+    HIP_CHECK(hipStreamCreateWithFlags(&dma_stream_, hipStreamNonBlocking));
     HIP_CHECK(hipEventCreateWithFlags(&engram_ready_ev_, hipEventDisableTiming));
     HIP_CHECK(hipEventCreateWithFlags(&engram_consumed_ev_, hipEventDisableTiming));
     HIP_CHECK(hipEventCreateWithFlags(&backup_start_ev_, hipEventDisableTiming));
@@ -402,6 +408,11 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     mtp_case1_recovery_ = true;
     if (const char* cr = std::getenv("QWEN4_MTP_CASE1_RECOVERY")) {
         mtp_case1_recovery_ = (std::atoi(cr) != 0);
+    }
+
+    hc_origami_enabled_ = true;
+    if (const char* ho = std::getenv("QWEN4_HC_ORIGAMI")) {
+        hc_origami_enabled_ = (std::atoi(ho) != 0);
     }
 
     init_ngram_draft_table();
@@ -435,6 +446,7 @@ void Qwen4DecodeEngine::allocate_runtime_buffers() {
     const size_t tail_bytes      = std::max(hc_mix_bytes, idx_score_bytes);
     const size_t arena_bytes     = std::max(moe_arena_bytes, sub_off_hcm + tail_bytes);
     d_sublayer_arena_            = gpu_alloc<uint8_t>(arena_bytes);
+    sublayer_arena_bytes_        = arena_bytes;
 
     d_streams_       = gpu_alloc<__half>(PM * hc_dim);
     d_hc_normed_     = gpu_alloc<__half>(PM * hc_dim);
@@ -1720,14 +1732,26 @@ void Qwen4DecodeEngine::run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipS
                                      d_hc_normed_, d_hc_inject_w_, M, D, cfg_.rms_eps, stream);
     }
     if (hc.input_mix_down_u8 != nullptr) {
-        dense_gemv_u8(d_hc_normed_, hc.input_mix_down_u8, hc.input_mix_down_scales,
-                      d_hc_mid_, M, hc_dim, 256, stream);
         if (M <= kMaxDecodeM && D == 2048 && cfg_.hc_count == 4) {
+            dense_gemv_u8(d_hc_normed_, hc.input_mix_down_u8, hc.input_mix_down_scales,
+                          d_hc_mid_, M, hc_dim, 256, stream);
             dense_hc_up_u8_silu_gated_mix_fp16(hc.input_mix_up_u8, hc.input_mix_up_scales,
                                                d_hc_mid_, d_hc_normed_, d_x_norm_,
                                                0.25f, M, stream);
         } else {
-            silu_scale_inplace_fp16(d_hc_mid_, M * 256, 1.0f / static_cast<float>(cfg_.hc_count), stream);
+            const float inv_hc = 1.0f / static_cast<float>(cfg_.hc_count);
+            const bool used_origami =
+                hc_origami_enabled_ && M >= 256 &&
+                dense_gemm_i8_origami_silu_scale(
+                    d_hc_normed_, hc.input_mix_down_u8, hc.input_mix_down_scales,
+                    d_hc_mid_, M, hc_dim, 256,
+                    d_sublayer_arena_, sublayer_arena_bytes_,
+                    /*apply_silu_scale=*/true, inv_hc, stream);
+            if (!used_origami) {
+                dense_gemv_u8(d_hc_normed_, hc.input_mix_down_u8, hc.input_mix_down_scales,
+                              d_hc_mid_, M, hc_dim, 256, stream);
+                silu_scale_inplace_fp16(d_hc_mid_, M * 256, inv_hc, stream);
+            }
             dense_gemv_u8(d_hc_mid_, hc.input_mix_up_u8, hc.input_mix_up_scales,
                           d_hc_mix_logits_, M, 256, hc_dim, stream);
             hc_gated_mix_mean_fp16(d_hc_normed_, d_hc_mix_logits_, d_x_norm_, M, D, stream);
@@ -2552,6 +2576,11 @@ void Qwen4DecodeEngine::prefill_chunk_wmma(
         engram_->try_stage_cached_batch(tok_m2, tok_m1, tok_cur, M, d_engram_vec_, compute_stream_);
 
     // Lazily capture ONLY the needed branch's 40-layer WMMA prefill graph BEFORE queueing async stream work
+    if (hc_origami_enabled_ && M >= 256 &&
+        ((inline_engram && bucket >= 0 && !prefill_graph_full_captured_[bucket]) ||
+         (!inline_engram && bucket >= 0 && !prefill_graph_split_captured_[bucket]))) {
+        warmup_dense_gemm_i8_origami();
+    }
     if (inline_engram && bucket >= 0 && !prefill_graph_full_captured_[bucket]) {
         HIP_CHECK(hipStreamSynchronize(compute_stream_));
         graph_prefill_full_[bucket].capture(compute_stream_, [&](hipStream_t s) {

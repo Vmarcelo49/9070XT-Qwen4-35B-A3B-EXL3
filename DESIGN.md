@@ -18,7 +18,7 @@ Every architectural decision in this engine is derived from the exact measured c
 | **CPU** | **Intel Core Ultra 5 230F** (10C: 6P+4E, 5.0 GHz, AVX2, AVX-VNNI, F16C, 24 MiB L3) | Dedicated thread pool for tokenizer, Engram n-gram hashing, `io_uring` NVMe I/O, and AVX2 row gather. |
 | **Host RAM** | **22 GiB total** (~18 GiB available) + 15 GiB swap, 11.36 GiB GTT | **CRITICAL BOTTLENECK:** Layer-2 Engram table is **40.96 GB** — **cannot fit in RAM**. Requires tiered NVMe + Zipfian LRU cache. |
 | **Storage** | **Samsung SSD 990 EVO Plus 2 TB NVMe** (1.5 TB free, ~1M+ random 4K IOPS) | Fast enough for ~100–150 µs parallel `io_uring` `O_DIRECT` random reads of cold Engram rows, hidden behind Layers 0–1. |
-| **Software Stack** | ROCm 7.x / HIP `7.16`, AMD Clang 24 (`hipcc`), `hipBLASLt`, `rocBLAS`, `ck_tile` | Build as a standalone **C++20 + HIP (`--offload-arch=gfx1201`)** native engine with zero Python overhead in the hot path. |
+| **Software Stack** | ROCm 10.2.0 / HIP `7.17`, AMD Clang 24 (`hipcc`), `hipBLASLt 1.5.0`, `rocBLAS 5.8.0`, `rocPRIM 4.8.0`, `rocJPEG 1.13.0` | Build as a standalone **C++20 + HIP (`--offload-arch=gfx1201`)** native engine with zero Python overhead in the hot path. |
 
 ---
 
