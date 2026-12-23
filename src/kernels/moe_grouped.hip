@@ -74,7 +74,8 @@ __device__ __forceinline__ const uint32_t* readfirstlane_u32_ptr(const uint32_t*
     uintptr_t v = reinterpret_cast<uintptr_t>(p);
     uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v));
     uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v >> 32));
-    return reinterpret_cast<const uint32_t*>(
+    using GlobalU32 = const __attribute__((address_space(1))) uint32_t;
+    return (const uint32_t*)(GlobalU32*)(
         static_cast<uintptr_t>(lo) | (static_cast<uintptr_t>(hi) << 32));
 }
 
@@ -2652,7 +2653,8 @@ void moe_decode_exl3_batch(
     const bool uniform_mul1 = !layer.mixed && layer.up_bpw == layer.gate_bpw &&
         ((layer.shared_bpw == 5 && layer.gate_bpw == kExl3Bpw2_5 && layer.down_bpw == kExl3Bpw2_5) ||
          (layer.shared_bpw == 5 && layer.gate_bpw == 3 && layer.down_bpw == 3) ||
-         (layer.shared_bpw == 4 && layer.gate_bpw == 4 && layer.down_bpw == 4));
+         (layer.shared_bpw == 4 && layer.gate_bpw == 4 && layer.down_bpw == 4) ||
+         (layer.shared_bpw == 4 && layer.gate_bpw == 2 && layer.down_bpw == 2));
     const bool use_meta = layer.codebook == Exl3Codebook::Mul1 && !uniform_mul1;
     if (use_meta) {
         check_routed_bpw(layer, "moe_decode_exl3_batch");
@@ -2739,6 +2741,10 @@ void moe_decode_exl3_batch(
                     launch_k1.template operator()<4>();
                     launch_k2.template operator()<4>();
                     launch_k3.template operator()<4, 4>();
+                } else if (layer.shared_bpw == 4 && layer.gate_bpw == 2 && layer.down_bpw == 2) {
+                    launch_k1.template operator()<4>();
+                    launch_k2.template operator()<2>();
+                    launch_k3.template operator()<2, 4>();
                 } else {
                     throw std::invalid_argument("moe_decode_exl3_batch: unsupported mul1 (shared, gate, down) bpw combo");
                 }

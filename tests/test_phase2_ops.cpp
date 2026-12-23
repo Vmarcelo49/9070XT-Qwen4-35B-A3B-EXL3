@@ -1405,6 +1405,42 @@ bool test_qwen4_exact_ops() {
     return ok;
 }
 
+// MTP projects 4 streams per drafted row, so M = 8 and 12 have their own instances. They must match
+// the same rows computed 4 at a time.
+bool test_dense_gemv_mtp_rows() {
+    constexpr int K = 2048, N = 2048;
+    std::mt19937 rng(77);
+    std::normal_distribution<float> dist(0.0f, 0.25f);
+    std::vector<uint16_t> h_w(static_cast<size_t>(N) * K), h_x(12 * K);
+    for (auto& v : h_w) v = f32_to_fp16_bits(dist(rng));
+    for (auto& v : h_x) v = f32_to_fp16_bits(dist(rng));
+    __half *d_w = nullptr, *d_x = nullptr, *d_y = nullptr;
+    HIP_CHECK(hipMalloc(&d_w, h_w.size() * 2));
+    HIP_CHECK(hipMalloc(&d_x, h_x.size() * 2));
+    HIP_CHECK(hipMalloc(&d_y, 12 * N * 2));
+    HIP_CHECK(hipMemcpy(d_w, h_w.data(), h_w.size() * 2, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_x, h_x.data(), h_x.size() * 2, hipMemcpyHostToDevice));
+
+    bool ok = true;
+    std::vector<uint16_t> ref(12 * N), got(12 * N);
+    for (int m = 0; m < 12; m += 4) dense_gemv_fp16(d_x + m * K, d_w, d_y + m * N, 4, K, N);
+    HIP_CHECK(hipDeviceSynchronize());
+    HIP_CHECK(hipMemcpy(ref.data(), d_y, ref.size() * 2, hipMemcpyDeviceToHost));
+    for (int M : {8, 12}) {
+        HIP_CHECK(hipMemset(d_y, 0xff, got.size() * 2));
+        dense_gemv_fp16(d_x, d_w, d_y, M, K, N);
+        HIP_CHECK(hipDeviceSynchronize());
+        HIP_CHECK(hipMemcpy(got.data(), d_y, got.size() * 2, hipMemcpyDeviceToHost));
+        const bool pass = std::equal(ref.begin(), ref.begin() + M * N, got.begin());
+        std::printf("[DENSE_GEMV]    M=%2d K=N=2048 matches M=4 calls bit for bit %s\n", M, pass ? "PASS" : "FAIL");
+        ok &= pass;
+    }
+    HIP_CHECK(hipFree(d_w));
+    HIP_CHECK(hipFree(d_x));
+    HIP_CHECK(hipFree(d_y));
+    return ok;
+}
+
 bool test_hc_int8_parity() {
     bool ok = true;
     std::mt19937 rng(202604);
@@ -1686,6 +1722,7 @@ int main() {
     ok &= test_hc_norm_repeatability();
     ok &= test_ple_gate_conv_fuse();
     ok &= test_qwen4_exact_ops();
+    ok &= test_dense_gemv_mtp_rows();
     ok &= test_hc_int8_parity();
     ok &= test_engram_trellis_decode_parity();
     std::printf("--------------------------------------------------------------------------------\n");
