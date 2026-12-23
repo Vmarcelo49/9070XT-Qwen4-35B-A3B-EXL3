@@ -3405,8 +3405,9 @@ void mtp_chain_prep_next_step_kernel(
     }
 }
 
+template <int BITS>
 __global__ __launch_bounds__(32)
-void engram_decode_mul1_k4_kernel(
+void engram_decode_mul1_kernel(
     const uint16_t* __restrict__ packed_rows,
     const __half* __restrict__ head_bias,
     __half* __restrict__ out_fp16,
@@ -3416,26 +3417,40 @@ void engram_decode_mul1_k4_kernel(
     const int lane    = static_cast<int>(threadIdx.x);  // 0..31 -> elements [4*lane .. 4*lane+3]
     const int head    = row_idx % num_heads;
 
-    const uint16_t* row_ptr = packed_rows + static_cast<size_t>(row_idx) * 33u;
+    const uint16_t* row_ptr = packed_rows + static_cast<size_t>(row_idx) * (1u + 8u * BITS);
     const uint16_t scale_u16 = row_ptr[0];
     const __half scale_h = *reinterpret_cast<const __half*>(&scale_u16);
     const __half2 scale2 = __half2half2(scale_h);
 
-    const uint32_t cur  = static_cast<uint32_t>(row_ptr[1 + lane]);
-    const uint32_t prev = static_cast<uint32_t>(__shfl(static_cast<int>(cur), (lane - 1) & 31, 32));
+    // 16-bit state of element i: its symbol and the ones before it, on a 128-symbol ring.
+    uint32_t st0, st1, st2, st3;
+    if constexpr (BITS == 4) {
+        const uint32_t cur  = static_cast<uint32_t>(row_ptr[1 + lane]);
+        const uint32_t prev = static_cast<uint32_t>(__shfl(static_cast<int>(cur), (lane - 1) & 31, 32));
 
-    const uint32_t p1 = (prev >> 4) & 0xFu;
-    const uint32_t p2 = (prev >> 8) & 0xFu;
-    const uint32_t p3 = (prev >> 12) & 0xFu;
-    const uint32_t s0 = cur & 0xFu;
-    const uint32_t s1 = (cur >> 4) & 0xFu;
-    const uint32_t s2 = (cur >> 8) & 0xFu;
-    const uint32_t s3 = (cur >> 12) & 0xFu;
+        const uint32_t p1 = (prev >> 4) & 0xFu;
+        const uint32_t p2 = (prev >> 8) & 0xFu;
+        const uint32_t p3 = (prev >> 12) & 0xFu;
+        const uint32_t s0 = cur & 0xFu;
+        const uint32_t s1 = (cur >> 4) & 0xFu;
+        const uint32_t s2 = (cur >> 8) & 0xFu;
+        const uint32_t s3 = (cur >> 12) & 0xFu;
 
-    const uint32_t st0 = s0 | (p3 << 4) | (p2 << 8) | (p1 << 12);
-    const uint32_t st1 = s1 | (s0 << 4) | (p3 << 8) | (p2 << 12);
-    const uint32_t st2 = s2 | (s1 << 4) | (s0 << 8) | (p3 << 12);
-    const uint32_t st3 = s3 | (s2 << 4) | (s1 << 8) | (s0 << 12);
+        st0 = s0 | (p3 << 4) | (p2 << 8) | (p1 << 12);
+        st1 = s1 | (s0 << 4) | (p3 << 8) | (p2 << 12);
+        st2 = s2 | (s1 << 4) | (s0 << 8) | (p3 << 12);
+        st3 = s3 | (s2 << 4) | (s1 << 8) | (s0 << 12);
+    } else {
+        static_assert(BITS == 8);
+        const uint32_t w0 = row_ptr[1 + 2 * lane];
+        const uint32_t w1 = row_ptr[2 + 2 * lane];
+        const uint32_t prev = static_cast<uint32_t>(__shfl(static_cast<int>(w1), (lane - 1) & 31, 32));
+        const uint32_t s0 = w0 & 0xFFu, s1 = w0 >> 8, s2 = w1 & 0xFFu, s3 = w1 >> 8;
+        st0 = s0 | (prev & 0xFF00u);
+        st1 = s1 | (s0 << 8);
+        st2 = s2 | (s1 << 8);
+        st3 = s3 | (s2 << 8);
+    }
 
     auto dec_mul1_2 = [](uint32_t w0, uint32_t w1) -> __half2 {
         const uint32_t x0 = (w0 & 0xffffu) * 0x83DCD12Du;
@@ -3475,8 +3490,9 @@ void engram_decode_mul1_k4_kernel(
 
 }  // namespace
 
-void engram_decode_mul1_k4_fp16(
+void engram_decode_mul1_fp16(
     const uint16_t* d_packed_rows,
+    int bits,
     const __half* d_head_bias,
     __half* d_out_fp16,
     int M,
@@ -3484,8 +3500,14 @@ void engram_decode_mul1_k4_fp16(
     hipStream_t stream)
 {
     if (!d_packed_rows || !d_out_fp16 || M <= 0 || num_heads <= 0) return;
-    engram_decode_mul1_k4_kernel<<<dim3(static_cast<unsigned>(M * num_heads)), dim3(32), 0, stream>>>(
-        d_packed_rows, d_head_bias, d_out_fp16, num_heads);
+    const dim3 grid(static_cast<unsigned>(M * num_heads));
+    if (bits == 4) {
+        engram_decode_mul1_kernel<4><<<grid, dim3(32), 0, stream>>>(d_packed_rows, d_head_bias, d_out_fp16, num_heads);
+    } else if (bits == 8) {
+        engram_decode_mul1_kernel<8><<<grid, dim3(32), 0, stream>>>(d_packed_rows, d_head_bias, d_out_fp16, num_heads);
+    } else {
+        throw std::invalid_argument("engram_decode_mul1_fp16: bits must be 4 or 8");
+    }
     HIP_CHECK(hipGetLastError());
 }
 

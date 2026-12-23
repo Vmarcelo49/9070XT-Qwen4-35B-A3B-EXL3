@@ -1321,6 +1321,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     std::string engram_file_path;
     uint64_t engram_trellis_offset = 0;
     uint64_t engram_total_rows = 0;
+    size_t engram_row_words = 0;
     std::vector<uint16_t> engram_head_bias_copy;
 
     // QWEN4_ENGRAM_CACHE_MB: optional size of the streamed (non full-RAM) S3-FIFO cache; default 8 GiB.
@@ -1348,11 +1349,15 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         for (int s = 0; s < 128; ++s) {
             const TensorMeta* m = repo.find(ng_pfx + "shard_" + std::to_string(s) + ".trellis");
             if (!m) break;
-            if (m->shape.size() != 2 || m->shape[1] != 33) {
+            if (s == 0 && m->shape.size() == 2) {
+                engram_cfg.trellis_bits = static_cast<size_t>(m->shape[1]) == engram_trellis_row_words(8) ? 8 : 4;
+                engram_row_words = engram_trellis_row_words(engram_cfg.trellis_bits);
+            }
+            if (m->shape.size() != 2 || static_cast<size_t>(m->shape[1]) != engram_row_words) {
                 throw std::runtime_error("Unsupported ngram trellis shard shape: " + m->name);
             }
             const uint16_t* ptr = static_cast<const uint16_t*>(repo.data_ptr(*m));
-            if (m->shard_idx != sh0->shard_idx || ptr != base_ptr + engram_total_rows * 33ULL) {
+            if (m->shard_idx != sh0->shard_idx || ptr != base_ptr + engram_total_rows * engram_row_words) {
                 throw std::runtime_error("Non-contiguous ngram trellis shard: " + m->name);
             }
             engram_total_rows += static_cast<uint64_t>(m->shape[0]);
@@ -1858,10 +1863,11 @@ void Qwen4DecodeEngine::load_from_checkpoint(
             owned_engram_->init_trellis(engram_file_path, engram_trellis_offset,
                                         hb, engram_total_rows, engram_cfg);
             engram_ = owned_engram_.get();
-            std::printf("[LOADER] Mounted Native GPU-Decoded Trellis Engram (K=4 mul1): %llu rows (%.2f GiB %s)\n",
+            std::printf("[LOADER] Mounted Native GPU-Decoded Trellis Engram (K=%d mul1): %llu rows (%.2f GiB %s)\n",
+                        engram_cfg.trellis_bits,
                         static_cast<unsigned long long>(engram_total_rows),
-                        static_cast<double>(engram_total_rows * 33ULL * 2ULL) / 1073741824.0,
-                        owned_engram_->is_full_ram_mode() ? "100% RAM-resident O_DIRECT preload" : "NVMe io_uring + 8 GiB S3-FIFO");
+                        static_cast<double>(engram_total_rows * engram_row_words * 2ULL) / 1073741824.0,
+                        owned_engram_->is_full_ram_mode() ? "100% RAM-resident O_DIRECT preload" : "NVMe io_uring + S3-FIFO RAM cache");
         } else {
             owned_engram_->init(engram_file_path, engram_total_rows, engram_cfg);
             engram_ = owned_engram_.get();

@@ -125,6 +125,121 @@ bool test_trellis_preload(const std::string& tmp_file) {
     return ok;
 }
 
+// Packed rows of both formats, from RAM and from disk, decoded on the CPU and on the GPU, against a
+// reference computed from the bytes that were written. The table starts off a page boundary, as in a real file.
+bool test_trellis_formats(const std::string& tmp_file, int bits) {
+    constexpr uint64_t rows = 40000;
+    constexpr size_t kHeader = 1234;
+    constexpr int M = TieredEngramStore::kMaxBatchM, H = 16, D = 128;
+    const size_t words = engram_trellis_row_words(bits);
+    const int per_word = 16 / bits;
+    std::mt19937 rng(static_cast<uint32_t>(bits));
+    std::vector<uint16_t> table(rows * words), bias(H * D);
+    for (size_t i = 0; i < table.size(); ++i) {
+        table[i] = i % words == 0 ? f32_to_fp16_bits(0.05f + 0.01f * static_cast<float>(rng() % 32)) : static_cast<uint16_t>(rng());
+    }
+    for (auto& b : bias) b = f32_to_fp16_bits(0.001f * static_cast<float>(static_cast<int>(rng() % 200) - 100));
+    {
+        std::ofstream ofs(tmp_file, std::ios::binary | std::ios::trunc);
+        const std::vector<char> pad(4096, 0);
+        ofs.write(pad.data(), kHeader);
+        ofs.write(reinterpret_cast<const char*>(table.data()), static_cast<std::streamsize>(table.size() * 2));
+        ofs.write(pad.data(), 4096);
+    }
+    EngramConfig cfg;
+    cfg.trellis_bits = bits;
+    cfg.lru_cache_bytes = 2ULL << 20;  // smaller than the table, so rows get evicted and read again
+    for (int h = 0; h < H; ++h) {
+        cfg.head_vocab_sizes[h] = rows / H;
+        cfg.head_offsets[h] = h * static_cast<int64_t>(rows / H);
+    }
+
+    __half* d_out = nullptr;
+    hipStream_t stream = nullptr;
+    hipEvent_t ready = nullptr;
+    HIP_CHECK(hipMalloc(&d_out, static_cast<size_t>(M) * H * D * 2));
+    HIP_CHECK(hipStreamCreate(&stream));
+    HIP_CHECK(hipEventCreate(&ready));
+    const char* previous = std::getenv("QWEN4_ENGRAM_RAM");
+    const std::string saved = previous ? previous : "";
+    bool ok = true;
+    for (const char* mode : {"sync", "s3fifo"}) {
+        setenv("QWEN4_ENGRAM_RAM", mode, 1);
+        TieredEngramStore store;
+        store.init_trellis(tmp_file, kHeader, reinterpret_cast<const __half*>(bias.data()), rows, cfg);
+        bool cpu = store.is_full_ram_mode() == (std::string(mode) == "sync"), gpu = true;
+        for (int step = 0; step < 12; ++step) {
+            const int m = step % 3 == 0 ? M : 1 + step % 4;
+            std::vector<int32_t> t0(m), t1(m), t2(m);
+            for (int i = 0; i < m; ++i) {
+                t0[i] = static_cast<int32_t>(rng() % 5000);
+                t1[i] = static_cast<int32_t>(rng() % 5000);
+                t2[i] = static_cast<int32_t>(rng() % 5000);
+            }
+            std::vector<uint16_t> want(static_cast<size_t>(m) * H * D), got(want.size());
+            for (int i = 0; i < m; ++i) {
+                uint64_t ids[H];
+                int count = 0;
+                store.hash_ngrams(t0[i], t1[i], t2[i], ids, count);
+                for (int h = 0; h < count; ++h) {
+                    const uint16_t* row = table.data() + (ids[h] % rows) * words;
+                    auto sym = [&](int k) { k &= 127; return (static_cast<uint32_t>(row[1 + k / per_word]) >> (k % per_word * bits)) & ((1u << bits) - 1u); };
+                    for (int k = 0; k < D; ++k) {
+                        uint32_t st = 0;
+                        for (int j = 0; j < per_word; ++j) st |= sym(k - j) << (j * bits);
+                        want[(static_cast<size_t>(i) * H + h) * D + k] = f32_to_fp16_bits(
+                            fp16_bits_to_f32(decode_mul1_u16_host(st)) * fp16_bits_to_f32(row[0]) + fp16_bits_to_f32(bias[h * D + k]));
+                    }
+                }
+            }
+            // The GPU path goes first so that it, not the CPU gather, meets the cold rows.
+            HIP_CHECK(hipMemset(d_out, 0xff, want.size() * 2));
+            if (!store.try_stage_cached_batch(t0.data(), t1.data(), t2.data(), m, d_out, stream)) {
+                store.prefetch_batch_async(t0.data(), t1.data(), t2.data(), m, d_out, stream, ready);
+                store.wait_prefetch_submitted();
+            }
+            HIP_CHECK(hipStreamSynchronize(stream));
+            HIP_CHECK(hipMemcpy(got.data(), d_out, got.size() * 2, hipMemcpyDeviceToHost));
+            for (size_t i = 0; i < want.size(); ++i) {
+                gpu &= std::abs(fp16_bits_to_f32(got[i]) - fp16_bits_to_f32(want[i])) <= 1e-3f;  // false for NaN
+            }
+            store.gather_batch_to_host(t0.data(), t1.data(), t2.data(), m, reinterpret_cast<__half*>(got.data()));
+            cpu &= got == want;
+        }
+        std::printf("[ENGRAM_FORMAT] K=%d %s: CPU gather bit parity %s, GPU decode %s (%llu disk reads)\n", bits, mode,
+                    cpu ? "PASS" : "FAIL", gpu ? "PASS" : "FAIL", static_cast<unsigned long long>(store.stats().nvme_reads));
+        ok &= cpu && gpu;
+    }
+    {
+        // Prefill reads the rows of the next chunk ahead. The chunk must then be served from the cache.
+        cfg.lru_cache_bytes = 256ULL << 20;
+        TieredEngramStore store;
+        store.init_trellis(tmp_file, kHeader, reinterpret_cast<const __half*>(bias.data()), rows, cfg);
+        std::vector<int32_t> t(M + 2);
+        for (auto& v : t) v = static_cast<int32_t>(rng() % 5000);
+        const bool cold = !store.try_stage_cached_batch(t.data(), t.data() + 1, t.data() + 2, M, d_out, stream);
+        store.prewarm_window_async(t.data(), t.data() + 1, t.data() + 2, M);
+        const bool warm = store.try_stage_cached_batch(t.data(), t.data() + 1, t.data() + 2, M, d_out, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<uint16_t> got(static_cast<size_t>(M) * H * D), want(got.size());
+        HIP_CHECK(hipMemcpy(got.data(), d_out, got.size() * 2, hipMemcpyDeviceToHost));
+        store.gather_batch_to_host(t.data(), t.data() + 1, t.data() + 2, M, reinterpret_cast<__half*>(want.data()));
+        bool same = true;
+        for (size_t i = 0; i < want.size(); ++i) {
+            same &= std::abs(fp16_bits_to_f32(got[i]) - fp16_bits_to_f32(want[i])) <= 1e-3f;
+        }
+        std::printf("[ENGRAM_FORMAT] K=%d read-ahead of a full chunk %s\n", bits, cold && warm && same ? "PASS" : "FAIL");
+        ok &= cold && warm && same;
+    }
+    if (previous) setenv("QWEN4_ENGRAM_RAM", saved.c_str(), 1);
+    else unsetenv("QWEN4_ENGRAM_RAM");
+    HIP_CHECK(hipEventDestroy(ready));
+    HIP_CHECK(hipStreamDestroy(stream));
+    HIP_CHECK(hipFree(d_out));
+    std::filesystem::remove(tmp_file);
+    return ok;
+}
+
 bool test_continuous_decode(Qwen4DecodeEngine& engine) {
     constexpr int count = 7;
     std::array<std::vector<int32_t>, count> prompts, serial, streamed;
@@ -194,6 +309,8 @@ int main() {
     const std::string tmp_engram = "build/test_engram.bin";
     bool ok = test_engram_uring_and_lru(tmp_engram);
     ok &= test_trellis_preload(tmp_engram);
+    ok &= test_trellis_formats("build/test_engram_trellis.bin", 4);
+    ok &= test_trellis_formats("build/test_engram_trellis.bin", 8);
 
     // Attach TieredEngramStore to full 40-layer Qwen4DecodeEngine
     EngramConfig ecfg;

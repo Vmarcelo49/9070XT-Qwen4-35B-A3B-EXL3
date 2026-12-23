@@ -123,7 +123,7 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `QWEN4_HC_ORIGAMI` | `1` | Use ROCm 10.2 `hipBLASLt 1.5.0` INT8 TN Origami for prefill Hyper-Connection down-projections (`1` enabled, `0` WMMA fallback) |
 | `QWEN4_ROCJPEG` | `auto` | Hardware VCN baseline JPEG decode via `rocJPEG 1.13.0` (`auto`: large images >= 512×512 with >= 512 MiB free VRAM, `1` force, `0` CPU only) |
 | `QWEN4_ENGRAM_FORMAT` | `auto` | Engram table loader selection: `auto` (prefers `ngram_embedding.safetensors`), `trellis`, or `bf16` |
-| `QWEN4_ENGRAM_RAM` | `auto` | Trellis Engram residency: `auto` (async `O_DIRECT` RAM preload when host RAM fits, else S3-FIFO), `async`, `sync` (block until loaded), or `s3fifo` |
+| `QWEN4_ENGRAM_RAM` | `auto` | Trellis Engram residency: `auto` (async `O_DIRECT` RAM preload for tables up to 12 GiB when host RAM fits, else S3-FIFO), `async`, `sync` (block until loaded), or `s3fifo` (read rows from the NVMe drive and cache them in RAM). A table that does not fit in the available RAM is always read from the drive. |
 | `QWEN4_ENGRAM_CACHE_MB` | `8192` | RAM cache limit of the `s3fifo` mode |
 | `QWEN4_MTP_TARGET_K` | `auto` | Speculative draft depth: `auto` (adaptive EMA `1..3`) or fixed `1`, `2`, `3` |
 | `QWEN4_MTP_SHORTLIST` | `128` | Number of 128-token blocks to rescore per draft. Set to `0` for full-vocabulary drafts. The index is skipped with `--no-speculative`, unsupported heads or insufficient VRAM. |
@@ -154,6 +154,10 @@ one of the same size in any layer. Prefill reads host-resident experts over PCIe
 the cache alone, since one 2048-token chunk uses most experts of a layer. The kernels can
 read either place, so the setting changes speed and memory but not the output. Loading
 stops with an error when the experts and the n-gram table do not fit in the available RAM.
+
+The n-gram table can be a 4-bit (9.83 GiB) or an 8-bit (19.37 GiB) `exl3_ngram_trellis`;
+the loader reads the width from the file. With `QWEN4_ENGRAM_RAM=s3fifo` only the cache
+takes host RAM. Each token needs 16 rows.
 
 For standalone servers handling overlapping text requests, try `--continuous-batch 4`.
 The server admits requests in arrival order when their combined input and output budgets

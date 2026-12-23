@@ -17,6 +17,9 @@
 
 namespace qwen4 {
 
+// uint16 words of one packed exl3_ngram_trellis row: the FP16 scale and 128 weights.
+constexpr size_t engram_trellis_row_words(int bits) { return 1 + 8 * static_cast<size_t>(bits); }
+
 struct EngramConfig {
     int ngram_size = 3;
     int heads_per_ngram = 8;
@@ -28,6 +31,7 @@ struct EngramConfig {
     // Exact Qwen4MoeTextNGramEmbedding mode (16 heads x 128 BF16 concatenated -> 2048 FP16,
     // reading 4 KiB-aligned pages from flat [total_rows, 128] BF16 engram.bin with zero SSD writes).
     bool qwen4_concat_mode = false;
+    int trellis_bits = 4;                       // init_trellis: bits per weight of the packed rows, 4 or 8
     int head_dim = 128;
     int32_t eos_token_id = 248044;
     int64_t layer_multipliers[3] = {23703573157769LL, 20109073645365LL, 8052911324071LL};
@@ -182,10 +186,10 @@ public:
               uint64_t total_rows,
               const EngramConfig& cfg = {});
 
-    // Native GPU-decoded ExLlamaV3 exl3_ngram_trellis (K=4, mul1, 66 B/row) mode:
-    // Uses 4 KiB S3-FIFO RAM cache (62 rows/page = 4x coverage vs BF16) + parallel QD=256 io_uring
-    // O_DIRECT on cold misses, gathers 66B rows into pinned host staging (~540 KiB), and decodes
-    // directly on GPU via engram_decode_mul1_k4_fp16.
+    // Native GPU-decoded ExLlamaV3 exl3_ngram_trellis (mul1, K=4 with 66 B/row or K=8 with 130 B/row) mode:
+    // Uses 4 KiB S3-FIFO RAM cache (62 or 31 rows/page) + parallel QD=256 io_uring O_DIRECT on cold
+    // misses, gathers the packed rows into pinned host staging, and decodes directly on GPU via
+    // engram_decode_mul1_fp16.
     void init_trellis(const std::string& trellis_file_path,
                       uint64_t trellis_file_offset,
                       const __half* head_bias_fp16,
@@ -243,7 +247,7 @@ private:
         uint32_t slot0 = 0;
         uint32_t slot1 = 0;
         uint16_t off0 = 0;
-        uint16_t len0 = 66;
+        uint16_t len0 = 0;
     };
 
     void reset_state();
@@ -255,7 +259,7 @@ private:
                                       int M, bool count_in_stats, bool record_locs);
     void gather_trellis_batch_to_pinned(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
                                         int M, uint16_t* dst_trellis);
-    void decode_trellis_row_host(const uint16_t* packed33, int head, __half* dst128) const;
+    void decode_trellis_row_host(const uint16_t* packed, int head, __half* dst128) const;
     void worker_loop();
     void gather_batch_to_host_impl(const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
                                    int M, __half* dst_fp16);
@@ -303,17 +307,18 @@ private:
     // Pinned host staging buffer for zero-copy PCIe 5.0 DMA (sized for kMaxBatchM * out_vec_bytes_ = 2 MiB)
     __half* pinned_out_ = nullptr;
 
-    // Native GPU-decoded exl3_ngram_trellis (K=4, mul1, 33 uint16 = 66 B/row) state
-    static constexpr size_t kTrellisRowWords = 33;
-    static constexpr size_t kTrellisRowBytes = 66;
+    // Native GPU-decoded exl3_ngram_trellis (mul1) state
+    static constexpr size_t kMaxTrellisRowWords = engram_trellis_row_words(8);
+    size_t trellis_row_words_ = engram_trellis_row_words(4);
+    size_t trellis_row_bytes_ = engram_trellis_row_words(4) * sizeof(uint16_t);
     static constexpr size_t kPreloadChunkBytes = 4ULL << 20;  // 4 MiB sequential O_DIRECT chunks
     bool trellis_mode_ = false;
     bool trellis_full_ram_ = false;
     uint64_t trellis_file_offset_ = 0;
     std::vector<uint16_t> host_head_bias_;        // [16 * 128] FP16 bits for CPU fallback
     std::vector<TrellisRowLoc> scratch_trellis_locs_;
-    uint16_t* pinned_trellis_ = nullptr;          // [kMaxBatchM * 16 * 33] pinned host staging
-    uint16_t* d_trellis_buf_ = nullptr;           // [kMaxBatchM * 16 * 33] GPU staging
+    uint16_t* pinned_trellis_ = nullptr;          // [kMaxBatchM * 16 * trellis_row_words_] pinned host staging
+    uint16_t* d_trellis_buf_ = nullptr;           // [kMaxBatchM * 16 * trellis_row_words_] GPU staging
     __half* d_head_bias_ = nullptr;               // [16 * 128] GPU per-head FP16 bias
 
     // Full-table direct RAM trellis state (zero S3-FIFO / zero hash lookups once preloaded!)
