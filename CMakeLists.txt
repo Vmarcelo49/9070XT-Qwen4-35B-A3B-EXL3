@@ -37,6 +37,7 @@ add_library(qwen4_engine STATIC
     src/engram/engram_store.cpp
     src/cache/prefix_cache.cpp
     src/model/qwen4_model.cpp
+    src/model/kv_stream.cpp
     src/model/continuous_batch.cpp
     src/model/mtp_speculative.cpp
     src/vision/image_decoder.cpp
@@ -53,6 +54,7 @@ add_library(qwen4_engine STATIC
     src/kernels/mtp_shortlist.hip
     src/kernels/deltanet.hip
     src/kernels/qsa_attention.hip
+    src/kernels/kv_ring.hip
     src/kernels/sampling.hip
     src/kernels/speculative_state.hip
 )
@@ -93,6 +95,11 @@ endif()
 add_executable(test_exl3_parity tests/test_exl3_parity.cpp)
 target_link_libraries(test_exl3_parity PRIVATE qwen4_engine)
 target_compile_options(test_exl3_parity PRIVATE -O3 -march=native -Wall -Wextra)
+
+# KV streaming: resident page ring vs direct host-pool attention
+add_executable(test_kv_ring tests/test_kv_ring.cpp)
+target_link_libraries(test_kv_ring PRIVATE qwen4_engine)
+target_compile_options(test_kv_ring PRIVATE -O2 -Wall -Wextra)
 
 # Phase 1 RX 9070 XT Bandwidth & Latency Benchmark
 add_executable(bench_gfx1201 tests/bench_gfx1201.cpp)

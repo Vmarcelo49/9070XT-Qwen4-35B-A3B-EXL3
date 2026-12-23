@@ -16,6 +16,7 @@
 #include "kernels/sampling.hpp"
 #include "kernels/speculative_state.hpp"
 #include "loader/safetensors.hpp"
+#include "model/kv_stream.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -35,7 +36,7 @@ struct Qwen4ModelConfig {
     int hc_count = 4;
     int vocab_size = 248320;
     int ple_layer_id = 1;             // 0-indexed Layer 1 (ple_layer_ids=[2] in 1-indexed config)
-    int max_seq_len = 8192;           // configurable up to 393216 in INT4 KV cache
+    int max_seq_len = 8192;           // configurable; 524288 tested with host-backed KV
     int32_t eos_token_id = 248044;    // <|endoftext|> (used for PLE n-gram boundary padding)
     float rms_eps = 1e-6f;
     float rope_theta = 10000000.0f;
@@ -45,6 +46,13 @@ struct Qwen4ModelConfig {
     PrefixCacheConfig prefix_cache;
     bool enable_mtp_shortlist = true;
     int max_decode_batch = 1;         // 1 keeps the single-request memory footprint
+    // KV streaming (model/kv_stream.hpp). Number of QSA layers, first ones first, whose
+    // K/V pools live in pinned host RAM instead of VRAM: 0 = all in VRAM, < 0 = every
+    // QSA layer.
+    int kv_host_layers = 0;
+    // Resident VRAM page ring per host-backed QSA layer, in tokens. 0 = no ring (decode
+    // reads the host pool directly). Only used with max_decode_batch == 1.
+    int kv_resident_tokens = 0;
 };
 
 struct LinearAttnWeightsGpu {
@@ -80,6 +88,7 @@ struct FullAttnWeightsGpu {
     const __half* k_norm = nullptr;     // [256] (centered 1+w)
     bool has_indexer = false;
     Exl3LinearGpu index_qk_proj;        // 2048 -> 640  @ 6 bpw (4*128 Q + 1*128 K)
+    const __half* index_qk_proj_fp16 = nullptr;  // [640, 2048] FP16 when the checkpoint stores it unquantized
     const __half* idx_q_norm = nullptr; // [128] (centered 1+w)
     const __half* idx_k_norm = nullptr; // [128] (centered 1+w)
 };
@@ -351,6 +360,8 @@ private:
                                    bool use_last_hidden = false);
 
     void run_hc_mix_in(const HyperConnWeightsGpu& hc, int M, hipStream_t stream, bool fuse_prev_inject = false);
+    // d_idx_qk_ = index_qk_proj(d_x_norm_) for M rows from FP16 weights (EXL3-KFC MTP indexer).
+    void project_indexer_fp16(const FullAttnWeightsGpu& fa, int M, hipStream_t stream);
     void run_final_hc_mixer(const FinalHyperConnMixerGpu& mixer, int M, hipStream_t stream);
     void run_output_head(int M, OutputHeadMode head_mode, hipStream_t stream);
     void run_layer_devpos(int l, hipStream_t stream);
@@ -542,6 +553,10 @@ private:
     // Per-layer INT4 Paged KV caches + QSA compressed indexer caches (10 full-attention layers)
     std::vector<Int4Group32*> d_k_pages_;
     std::vector<Int4Group32*> d_v_pages_;
+    // Host-backed K/V pools of the first kv_host_layers QSA layers and their resident
+    // VRAM page rings (model/kv_stream.hpp). d_k_pages_/d_v_pages_ point into it for
+    // those layers.
+    KvStream kv_stream_;
     std::vector<Int8Vec128*> d_idx_k_caches_;
     std::vector<QsaIndexerTailState*> d_idx_k_tails_;
     int max_kv_pages_ = 0;
