@@ -70,6 +70,14 @@ struct MoeLayerExl3Gpu {
 // bpw code (in gate_bpw/down_bpw template parameters) for the per-expert table path.
 inline constexpr int kExl3BpwMixed = -1;
 
+// Bit widths the routed-expert kernels can decode. 2.5, 3.5 and 5 bpw need the mul1 codebook,
+// and 5 bpw exists for down_proj only.
+constexpr bool moe_routed_bpw_supported(int bpw, Exl3Codebook codebook, bool down) {
+    if (bpw == 2 || bpw == 3 || bpw == 4) return true;
+    return codebook == Exl3Codebook::Mul1 &&
+           (bpw == kExl3Bpw2_5 || bpw == kExl3Bpw3_5 || (down && bpw == 5));
+}
+
 // Scratch workspace for decode MoE (tiny: ~80 KiB, stays 100% in L2 / Infinity Cache).
 struct MoeDecodeScratch {
     float* router_logits = nullptr;    // [M, 256] FP32 (1 KiB, L2 resident)

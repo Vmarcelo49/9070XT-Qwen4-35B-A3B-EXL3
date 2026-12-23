@@ -104,12 +104,12 @@ int main(int argc, char** argv) {
     int kv_host_layers = 0;
     int kv_resident_tokens = 0;
     if (const char* env = std::getenv("QWEN4_KV_HOST_LAYERS");
-        env && !parse_int_option(env, -kMaxKvOption, kMaxKvOption, kv_host_layers)) {
+        env && *env && !parse_int_option(env, -kMaxKvOption, kMaxKvOption, kv_host_layers)) {
         std::fprintf(stderr, "Error: QWEN4_KV_HOST_LAYERS expects an integer\n");
         return 1;
     }
     if (const char* env = std::getenv("QWEN4_KV_RESIDENT");
-        env && !parse_int_option(env, 0, kMaxKvOption, kv_resident_tokens)) {
+        env && *env && !parse_int_option(env, 0, kMaxKvOption, kv_resident_tokens)) {
         std::fprintf(stderr, "Error: QWEN4_KV_RESIDENT expects an integer >= 0\n");
         return 1;
     }

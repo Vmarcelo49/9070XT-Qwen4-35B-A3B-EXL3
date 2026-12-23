@@ -104,6 +104,14 @@ void exl3_deltanet_in_proj_fused_fp16(
     __half* d_first_qkv = nullptr,  // optional [8192] for M=4 speculative state recovery
     size_t state_stride_bytes = 0); // nonzero: independent histories, one step per row
 
+// True when exl3_qsa_qkv_idx_proj_fused_fp16 has a kernel instance for these bit widths and codebooks.
+// Pass w_idx = nullptr when the layer has no indexer or its projection is not EXL3.
+bool exl3_qsa_fused_supported(
+    const Exl3LinearGpu& w_q,
+    const Exl3LinearGpu& w_k,
+    const Exl3LinearGpu& w_v,
+    const Exl3LinearGpu* w_idx);
+
 // Fused Full-Attention (QSA) Input Projections: q_proj + k_proj + v_proj + optional index_qk_proj (M in [1..4]):
 // Replaces 4 sequential kernels + split-K L2 atomic reductions with ONE single zero-atomic launch!
 void exl3_qsa_qkv_idx_proj_fused_fp16(

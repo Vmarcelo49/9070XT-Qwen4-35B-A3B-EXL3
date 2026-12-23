@@ -127,6 +127,7 @@ void Qwen4DecodeEngine::free_all() {
     page_table_is_identity_ = true;
 
     mtp_shortlist_ = {};
+    mtp_layer_ = LayerWeightsGpu{};
     has_mtp_layer_ = false;
     has_mtp_hc_mixer_ = false;
     has_mtp_fc_ = false;
@@ -1408,18 +1409,14 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         expert_bits(".up_proj", up_bits);
         expert_bits(".down_proj", down_bits);
         if (gate_bits != up_bits) throw std::runtime_error("Expert gate/up bpw differ in " + layer);
-        auto valid_routed = [](int b, bool down) {
-            return b == 2 || b == kExl3Bpw2_5 || b == 3 || b == kExl3Bpw3_5 || b == 4 || (down && b == 5);
-        };
         bool mixed = false;
         for (int e = 0; e < E; ++e) {
             mixed |= gate_bits[e] != gate_bits[0] || down_bits[e] != down_bits[0];
-        }
-        if (mixed) {
-            for (int e = 0; e < E; ++e) {
-                if (!valid_routed(gate_bits[e], false) || !valid_routed(down_bits[e], true)) {
-                    throw std::runtime_error("Unsupported mixed expert bpw in " + layer + " expert " + std::to_string(e));
-                }
+            if (!moe_routed_bpw_supported(gate_bits[e], moe.codebook, /*down=*/false) ||
+                !moe_routed_bpw_supported(down_bits[e], moe.codebook, /*down=*/true)) {
+                throw std::runtime_error("Unsupported expert bpw in " + layer + " expert " + std::to_string(e) +
+                                         " (gate/up " + std::to_string(gate_bits[e]) + ", down " +
+                                         std::to_string(down_bits[e]) + ")");
             }
         }
         moe.gate_bpw = moe.up_bpw = mixed ? kExl3BpwMixed : gate_bits[0];
@@ -1757,7 +1754,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
             HIP_CHECK(hipStreamSynchronize(compute_stream_));
             std::printf("[MTP] Draft shortlist: %d of %d blocks (%.1f MiB)\n",
                         blocks, lm_head_.N / 128, words * sizeof(uint32_t) / 1048576.0);
-        } else {
+        } else if (blocks > 0 && blocks < lm_head_.N / 128) {
             std::printf("[MTP] Draft shortlist skipped: %.0f MiB free, needs %.0f MiB + %.0f MiB headroom\n",
                         avail / 1048576.0, words * sizeof(uint32_t) / 1048576.0, headroom / 1048576.0);
         }
@@ -1931,19 +1928,13 @@ void Qwen4DecodeEngine::run_layer_devpos(int l, hipStream_t stream) {
     } else {
         const auto& fa = lw.full_attn;
         const bool has_idx = (fa.has_indexer && d_idx_k_caches_[l] != nullptr && d_idx_k_tails_[l] != nullptr);
+        const Exl3LinearGpu* fused_idx = (has_idx && !fa.index_qk_proj_fp16) ? &fa.index_qk_proj : nullptr;
+        // Uniform 4 bpw keeps the separate GEMVs at M=1.
         const bool qsa_fused_ok =
-            (fa.q_proj.bpw == 6 || fa.q_proj.bpw == 5) &&
-            ((fa.k_proj.bpw == fa.q_proj.bpw && fa.v_proj.bpw == fa.q_proj.bpw) ||
-             (fa.q_proj.bpw == 5 && fa.k_proj.bpw == 6 && fa.v_proj.bpw == 6 &&
-              fa.q_proj.codebook == Exl3Codebook::Mul1)) &&
-            fa.k_proj.codebook == fa.q_proj.codebook && fa.v_proj.codebook == fa.q_proj.codebook &&
-            (!has_idx || fa.index_qk_proj_fp16 ||
-             ((fa.index_qk_proj.bpw == 6 || fa.index_qk_proj.bpw == fa.q_proj.bpw) &&
-              fa.index_qk_proj.codebook == fa.q_proj.codebook));
+            fa.q_proj.bpw != 4 && exl3_qsa_fused_supported(fa.q_proj, fa.k_proj, fa.v_proj, fused_idx);
         if (qsa_fused_ok) {
             exl3_qsa_qkv_idx_proj_fused_fp16(
-                fa.q_proj, fa.k_proj, fa.v_proj,
-                (has_idx && !fa.index_qk_proj_fp16) ? &fa.index_qk_proj : nullptr,
+                fa.q_proj, fa.k_proj, fa.v_proj, fused_idx,
                 d_x_norm_, d_q_raw_, d_k_, d_v_, d_idx_qk_, 1, stream);
             if (has_idx && fa.index_qk_proj_fp16) project_indexer_fp16(fa, 1, stream);
         } else {
@@ -2068,22 +2059,12 @@ void Qwen4DecodeEngine::run_layer_batch(
         const int idx_score_stride = per_tok_sel ? max_compressed_blocks_ : 0;
         const int attn_sel_stride  = per_tok_sel ? (cfg_.qsa.indexer_block_budget + 1) : 0;
 
+        const Exl3LinearGpu* fused_idx = (has_idx && !fa.index_qk_proj_fp16) ? &fa.index_qk_proj : nullptr;
         const bool qsa_fused_ok =
-            M <= kMaxDecodeM &&
-            (fa.q_proj.bpw == 6 || fa.q_proj.bpw == 5 ||
-             (fa.q_proj.bpw == 4 && fa.q_proj.codebook == Exl3Codebook::Mul1)) &&
-            ((fa.k_proj.bpw == fa.q_proj.bpw && fa.v_proj.bpw == fa.q_proj.bpw) ||
-             (fa.q_proj.bpw == 5 && fa.k_proj.bpw == 6 && fa.v_proj.bpw == 6 &&
-              fa.q_proj.codebook == Exl3Codebook::Mul1)) &&
-            fa.k_proj.codebook == fa.q_proj.codebook && fa.v_proj.codebook == fa.q_proj.codebook &&
-            (!has_idx || fa.index_qk_proj_fp16 ||
-             ((fa.index_qk_proj.bpw == fa.q_proj.bpw ||
-               (fa.q_proj.bpw == 5 && fa.index_qk_proj.bpw == 6)) &&
-              fa.index_qk_proj.codebook == fa.q_proj.codebook));
+            M <= kMaxDecodeM && exl3_qsa_fused_supported(fa.q_proj, fa.k_proj, fa.v_proj, fused_idx);
         if (qsa_fused_ok) {
             exl3_qsa_qkv_idx_proj_fused_fp16(
-                fa.q_proj, fa.k_proj, fa.v_proj,
-                (has_idx && !fa.index_qk_proj_fp16) ? &fa.index_qk_proj : nullptr,
+                fa.q_proj, fa.k_proj, fa.v_proj, fused_idx,
                 d_x_norm_, d_q_raw_, d_k_, d_v_, d_idx_qk_, M, stream);
             if (has_idx && fa.index_qk_proj_fp16) project_indexer_fp16(fa, M, stream);
         } else {
@@ -3208,7 +3189,7 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                     ++cp_idx;
                     // The next prompt segment is bulk-prefilled through WMMA, which
                     // bypasses the ring resolver (prefill_chunk_wmma invalidates too).
-                    kv_stream_.invalidate(compute_stream_, /*reset_stats=*/false, /*sync=*/true);
+                    kv_stream_.invalidate(compute_stream_, /*reset_stats=*/false, /*sync=*/false);
                 }
             }
             if (opts.should_abort && opts.should_abort()) {
@@ -3326,7 +3307,7 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                     ++cp_idx;
                     // WMMA writes bypass the ring resolver; drop stale entries
                     // before the next prompt segment (prefill_chunk_wmma invalidates too).
-                    kv_stream_.invalidate(compute_stream_, /*reset_stats=*/false, /*sync=*/true);
+                    kv_stream_.invalidate(compute_stream_, /*reset_stats=*/false, /*sync=*/false);
                 }
             }
 

@@ -103,15 +103,15 @@ void KvStream::init(const Options& opt) {
     // More slots than one call can pin, so the clock always finds a victim; never more
     // than the pool has pages.
     slots_ = std::min(std::max(requested, capacity_ + 8), opt.max_pages);
-    ring_layers_ = host_layers_;
+    const int ring_layers = host_layers_;
 
     const size_t page_bytes = static_cast<size_t>(opt.page_groups) * sizeof(Int4Group32);
-    const size_t ring_bytes = static_cast<size_t>(ring_layers_) * static_cast<size_t>(slots_) * page_bytes;
+    const size_t ring_bytes = static_cast<size_t>(ring_layers) * static_cast<size_t>(slots_) * page_bytes;
     HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&ring_k_), ring_bytes));
     HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&ring_v_), ring_bytes));
 
     // Metadata block: [stats][page_slot | slot_page (0xFF)][slot_epoch | slot_ref | ctl (0)][miss lists]
-    const size_t R = static_cast<size_t>(ring_layers_);
+    const size_t R = static_cast<size_t>(ring_layers);
     const size_t S = static_cast<size_t>(slots_);
     const size_t P = static_cast<size_t>(opt.max_pages);
     size_t off = 0;
@@ -145,6 +145,7 @@ void KvStream::init(const Options& opt) {
     for (Layer& layer : layers_) {
         if (layer.host_k != nullptr) layer.ring = ring++;
     }
+    ring_layers_ = ring_layers;  // last: ring_enabled() must not be true after a failed allocation
     std::printf("[KV] Resident page ring: %d pages/layer (~%d tokens/layer), %d layers, %.2f MiB VRAM\n",
                 slots_, slots_ * opt.page_tokens, ring_layers_,
                 static_cast<double>(2 * ring_bytes + meta_bytes) / 1048576.0);

@@ -1,13 +1,17 @@
 #include "core/hip_utils.hpp"
 #include "kernels/exl3_codebook.cuh"
 #include "kernels/exl3_gemv.hpp"
+#include "kernels/exl3_wmma.hpp"
+#include "kernels/moe_grouped.hpp"
 #include "loader/safetensors.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -304,6 +308,178 @@ bool test_half_bit_reference(int bpw) {
     return bad == 0;
 }
 
+// Random EXL3 layer on the device; freed with the object.
+struct RandomLayer {
+    Exl3LinearGpu w;
+    RandomLayer(int K, int N, int bpw, Exl3Codebook cb, std::mt19937& rng) {
+        const size_t words = static_cast<size_t>(K / 16) * (N / 16) * exl3_tile_u16(bpw);
+        std::vector<uint16_t> trellis(words), suh(K), svh(N);
+        for (auto& v : trellis) v = static_cast<uint16_t>(rng());
+        for (auto& v : suh) v = f32_to_fp16_bits((rng() & 1) ? 1.0f : -1.0f);
+        for (auto& v : svh) v = f32_to_fp16_bits((rng() & 1) ? 0.5f : -0.5f);
+        HIP_CHECK(hipMalloc(&buf_, (words + K + N) * sizeof(uint16_t)));
+        HIP_CHECK(hipMemcpy(buf_, trellis.data(), words * 2, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(buf_ + words, suh.data(), suh.size() * 2, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(buf_ + words + K, svh.data(), svh.size() * 2, hipMemcpyHostToDevice));
+        w = {buf_, reinterpret_cast<__half*>(buf_ + words), reinterpret_cast<__half*>(buf_ + words + K),
+             K, N, bpw, cb};
+    }
+    ~RandomLayer() { (void)hipFree(buf_); }
+    RandomLayer(const RandomLayer&) = delete;
+    RandomLayer& operator=(const RandomLayer&) = delete;
+private:
+    uint16_t* buf_ = nullptr;
+};
+
+double rel_l2(const __half* d_got, const __half* d_ref, size_t n) {
+    std::vector<uint16_t> got(n), ref(n);
+    HIP_CHECK(hipMemcpy(got.data(), d_got, n * 2, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(ref.data(), d_ref, n * 2, hipMemcpyDeviceToHost));
+    double err = 0.0, sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double g = fp16_bits_to_f32(got[i]), r = fp16_bits_to_f32(ref[i]);
+        err += (g - r) * (g - r);
+        sum += r * r;
+    }
+    return sum > 0.0 ? std::sqrt(err / sum) : 1.0;  // an all-zero reference is a failure
+}
+
+__half* random_input(size_t n, std::mt19937& rng) {
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    std::vector<uint16_t> h(n);
+    for (auto& v : h) v = f32_to_fp16_bits(dist(rng));
+    __half* d = nullptr;
+    HIP_CHECK(hipMalloc(&d, n * 2));
+    HIP_CHECK(hipMemcpy(d, h.data(), n * 2, hipMemcpyHostToDevice));
+    return d;
+}
+
+// The WMMA prefill path must match the decode GEMV for every mul1 bit width both support.
+bool test_wmma_matches_gemv(int M, int bpw) {
+    constexpr int K = 2048, N = 512;
+    std::mt19937 rng(99 + M + bpw * 1000);
+    RandomLayer layer(K, N, bpw, Exl3Codebook::Mul1, rng);
+    __half* d_x = random_input(static_cast<size_t>(M) * K, rng);
+    __half *d_xr = nullptr, *d_yr = nullptr, *d_wmma = nullptr, *d_gemv = nullptr;
+    float* d_partial = nullptr;
+    HIP_CHECK(hipMalloc(&d_xr, static_cast<size_t>(M) * K * 2));
+    HIP_CHECK(hipMalloc(&d_yr, static_cast<size_t>(M) * N * 2));
+    HIP_CHECK(hipMalloc(&d_wmma, static_cast<size_t>(M) * N * 2));
+    HIP_CHECK(hipMalloc(&d_gemv, static_cast<size_t>(M) * N * 2));
+    HIP_CHECK(hipMalloc(&d_partial, size_t{4} * 16 * N * sizeof(float)));
+    exl3_wmma_forward(layer.w, d_x, d_wmma, d_xr, d_yr, M);
+    for (int m = 0; m < M; m += 4) {
+        exl3_gemv_forward(layer.w, d_x + static_cast<size_t>(m) * K, d_gemv + static_cast<size_t>(m) * N,
+                          d_xr, d_partial, std::min(4, M - m));
+    }
+    HIP_CHECK(hipDeviceSynchronize());
+    const double err = rel_l2(d_wmma, d_gemv, static_cast<size_t>(M) * N);
+    for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_xr), static_cast<void*>(d_yr),
+                    static_cast<void*>(d_wmma), static_cast<void*>(d_gemv), static_cast<void*>(d_partial)}) {
+        HIP_CHECK(hipFree(p));
+    }
+    const bool ok = err < 2e-3;
+    std::printf("[WMMA] mul1 bpw=%d M=%d [%d x %d] vs GEMV: rel_l2=%.6e %s\n", bpw, M, K, N, err, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// exl3_qsa_fused_supported() decides whether the engine takes the fused QSA projection. Every combination
+// it accepts must launch and match the separate GEMVs; every other one must throw instead of launching.
+bool test_qsa_fused_combinations() {
+    constexpr int K = 2048, NQ = 8192, NKV = 512, NI = 640, MAXM = 4;
+    std::mt19937 rng(4242);
+    __half* d_x = random_input(MAXM * K, rng);
+    __half *d_xr = nullptr, *d_out[4]{}, *d_ref[4]{};
+    float* d_partial = nullptr;
+    const int widths[4] = {NQ, NKV, NKV, NI};
+    HIP_CHECK(hipMalloc(&d_xr, MAXM * K * 2));
+    HIP_CHECK(hipMalloc(&d_partial, size_t{MAXM} * 16 * NQ * sizeof(float)));
+    for (int i = 0; i < 4; ++i) {
+        HIP_CHECK(hipMalloc(&d_out[i], static_cast<size_t>(MAXM) * widths[i] * 2));
+        HIP_CHECK(hipMalloc(&d_ref[i], static_cast<size_t>(MAXM) * widths[i] * 2));
+    }
+    int accepted = 0, rejected = 0, bad = 0;
+    bool uniform5 = false;
+    double worst = 0.0;
+    for (Exl3Codebook cb : {Exl3Codebook::Mul1, Exl3Codebook::Mcg}) {
+        for (int q : {4, 5, 6}) for (int kv : {4, 5, 6}) for (int idx : {0, 4, 5, 6}) {
+            RandomLayer lq(K, NQ, q, cb, rng), lk(K, NKV, kv, cb, rng), lv(K, NKV, kv, cb, rng);
+            RandomLayer li(K, NI, idx ? idx : 6, cb, rng);
+            const Exl3LinearGpu* w_idx = idx ? &li.w : nullptr;
+            const bool supported = exl3_qsa_fused_supported(lq.w, lk.w, lv.w, w_idx);
+            if (supported && cb == Exl3Codebook::Mul1 && q == 5 && kv == 5 && idx == 5) uniform5 = true;
+            (supported ? accepted : rejected)++;
+            for (int M : {1, 4}) {
+                bool threw = false;
+                try {
+                    exl3_qsa_qkv_idx_proj_fused_fp16(lq.w, lk.w, lv.w, w_idx, d_x,
+                                                     d_out[0], d_out[1], d_out[2], d_out[3], M);
+                } catch (const std::invalid_argument&) {
+                    threw = true;
+                }
+                bool ok = threw != supported;
+                if (ok && supported) {
+                    const Exl3LinearGpu* parts[4] = {&lq.w, &lk.w, &lv.w, w_idx};
+                    for (int i = 0; i < 4; ++i) {
+                        if (!parts[i]) continue;
+                        exl3_gemv_forward(*parts[i], d_x, d_ref[i], d_xr, d_partial, M);
+                        HIP_CHECK(hipDeviceSynchronize());
+                        const double err = rel_l2(d_out[i], d_ref[i], static_cast<size_t>(M) * widths[i]);
+                        worst = std::max(worst, err);
+                        ok &= err < 2e-3;
+                    }
+                }
+                if (!ok) {
+                    ++bad;
+                    std::printf("  cb=%s q=%d kv=%d idx=%d M=%d: supported=%d threw=%d FAIL\n",
+                                cb == Exl3Codebook::Mul1 ? "mul1" : "mcg", q, kv, idx, M, supported, threw);
+                }
+            }
+        }
+    }
+    HIP_CHECK(hipFree(d_x));
+    HIP_CHECK(hipFree(d_xr));
+    HIP_CHECK(hipFree(d_partial));
+    for (int i = 0; i < 4; ++i) {
+        HIP_CHECK(hipFree(d_out[i]));
+        HIP_CHECK(hipFree(d_ref[i]));
+    }
+    const bool ok = bad == 0 && uniform5;
+    std::printf("[QSA FUSED] %d combinations match the separate GEMVs (worst rel_l2=%.3e), %d rejected: %s\n",
+                accepted, worst, rejected, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// A uniform mul1 layer with a routed bit width the kernels cannot decode must throw. It used to run
+// the per-expert table kernels, which skipped the unknown width and returned zeros.
+bool test_moe_rejects_unsupported_bpw() {
+    static uint2 meta[256]{};  // never dereferenced: the check comes before the first launch
+    int bad = 0;
+    auto throws = [&](int gate, int down) {
+        MoeLayerExl3Gpu layer;
+        layer.codebook = Exl3Codebook::Mul1;
+        layer.shared_bpw = 5;
+        layer.gate_bpw = layer.up_bpw = gate;
+        layer.down_bpw = down;
+        layer.gu_meta = layer.down_meta = meta;
+        MoeDecodeScratch decode;
+        MoePrefillScratch prefill;
+        int n = 0;
+        try { moe_decode_exl3_batch(layer, nullptr, nullptr, decode, 1); } catch (const std::invalid_argument&) { ++n; }
+        try { moe_prefill_wmma_exl3(layer, nullptr, nullptr, prefill, 16); } catch (const std::invalid_argument&) { ++n; }
+        return n == 2;
+    };
+    const int cases[][2] = {{5, 3}, {6, 4}, {8, 4}, {3, 6}, {4, 8}, {kExl3BpwMixed, 3}};
+    for (const auto& c : cases) {
+        if (!throws(c[0], c[1])) {
+            ++bad;
+            std::printf("  gate=%d down=%d was not rejected FAIL\n", c[0], c[1]);
+        }
+    }
+    std::printf("[MOE] unsupported uniform mul1 bpw rejected by decode and prefill: %s\n", bad ? "FAIL" : "PASS");
+    return bad == 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -343,6 +519,12 @@ int main(int argc, char** argv) {
     for (int m : {2, 3, 4}) {
         all_ok &= test_gemv_parity(m, 4096, 2048, 5, true, Exl3Codebook::Mul1);
     }
+    // M = 32, 128 and 512 pick the 16x64, 64x64 and 128x64 WMMA kernels.
+    for (int bpw : {kExl3Bpw2_5, kExl3Bpw3_5, 4, 5, 6}) {
+        for (int m : {32, 128, 512}) all_ok &= test_wmma_matches_gemv(m, bpw);
+    }
+    all_ok &= test_qsa_fused_combinations();
+    all_ok &= test_moe_rejects_unsupported_bpw();
 
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) == "--model-dir") {

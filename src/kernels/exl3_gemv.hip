@@ -2170,6 +2170,24 @@ void exl3_deltanet_in_proj_fused_fp16(
     HIP_CHECK(hipGetLastError());
 }
 
+// Keep in sync with the launch table at the end of exl3_qsa_qkv_idx_proj_fused_fp16.
+bool exl3_qsa_fused_supported(
+    const Exl3LinearGpu& w_q,
+    const Exl3LinearGpu& w_k,
+    const Exl3LinearGpu& w_v,
+    const Exl3LinearGpu* w_idx)
+{
+    const Exl3Codebook cb = w_q.codebook;
+    if (w_k.codebook != cb || w_v.codebook != cb || (w_idx != nullptr && w_idx->codebook != cb)) return false;
+    if (w_k.bpw != w_v.bpw) return false;
+    const int q = w_q.bpw, kv = w_k.bpw;
+    const int idx = (w_idx != nullptr) ? w_idx->bpw : q;
+    if (q == 6 && kv == 6 && idx == 6) return true;
+    if (cb != Exl3Codebook::Mul1) return false;
+    return (q == 5 && (kv == 5 || kv == 6) && (idx == 5 || idx == 6)) ||
+           (q == 4 && kv == 4 && idx == 4);
+}
+
 void exl3_qsa_qkv_idx_proj_fused_fp16(
     const Exl3LinearGpu& w_q,
     const Exl3LinearGpu& w_k,
@@ -2183,6 +2201,9 @@ void exl3_qsa_qkv_idx_proj_fused_fp16(
     int M,
     hipStream_t stream)
 {
+    if (!exl3_qsa_fused_supported(w_q, w_k, w_v, w_idx)) {
+        throw std::invalid_argument("exl3_qsa_qkv_idx_proj_fused_fp16: unsupported bpw/codebook combination");
+    }
     const int N_i = (w_idx != nullptr) ? w_idx->N : 0;
     const int total_blks = (w_q.N + w_k.N + w_v.N + N_i) >> 7;
     const size_t x_lds_bytes = static_cast<size_t>(M) * w_q.K * sizeof(__half);
@@ -2224,6 +2245,7 @@ void exl3_qsa_qkv_idx_proj_fused_fp16(
         const bool kv_same = (w_k.bpw == w_q.bpw && w_v.bpw == w_q.bpw);
         const bool kv6 = (w_k.bpw == 6 && w_v.bpw == 6);
         if (kv_same && w_q.bpw == 5 && idx_bpw == 6) launch.template operator()<5, 6, 1>();
+        else if (kv_same && w_q.bpw == 5 && idx_bpw == 5) launch.template operator()<5, 5, 1>();
         else if (kv_same && w_q.bpw == 4 && idx_bpw == 4) launch.template operator()<4, 4, 1>();
         else if (kv_same && w_q.bpw == 6 && idx_bpw == 6) launch.template operator()<6, 6, 1>();
         else if (kv6 && w_q.bpw == 5 && idx_bpw == 6) launch.template operator()<5, 6, 1, 6>();

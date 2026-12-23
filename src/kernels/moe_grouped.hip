@@ -9,6 +9,7 @@
 #include <cfloat>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 
 namespace qwen4 {
 
@@ -740,7 +741,7 @@ void moe_routed_gate_up_sk2_512t_kernel(
     if constexpr (GU_BPW == kExl3BpwMixed) {
         const uint2 meta = layer.gu_meta[eid];
         const uint32_t* t_base = reinterpret_cast<const uint32_t*>(is_up ? layer.up_trellis : layer.gate_trellis) +
-                                 __builtin_amdgcn_readfirstlane(meta.x);
+                                 static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(meta.x));
         moe_switch_bits<false>(meta.y, [&]<int B>() { project.template operator()<B>(t_base); });
     } else {
         const size_t routed_gu_u16_stride = static_cast<size_t>(K / 16) * (I / 16) * exl3_tile_u16(GU_BPW);
@@ -1043,7 +1044,7 @@ void moe_down_reduce_fused_kernel(
         if constexpr (DOWN_BPW == kExl3BpwMixed) {
             const uint2 meta = layer.down_meta[eid];
             const uint32_t* t_base = reinterpret_cast<const uint32_t*>(layer.down_trellis) +
-                                     __builtin_amdgcn_readfirstlane(meta.x);
+                                     static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(meta.x));
             moe_switch_bits<true>(meta.y, [&]<int B>() { project.template operator()<B>(t_base); });
         } else {
             constexpr size_t routed_down_u16_stride = static_cast<size_t>(tiles_k) * tiles_n * exl3_tile_u16(DOWN_BPW);
@@ -1275,7 +1276,7 @@ void moe_routed_gate_up_dedup_kernel(
     if constexpr (GU_BPW == kExl3BpwMixed) {
         const uint2 meta = layer.gu_meta[eid];
         const uint32_t* t_base = reinterpret_cast<const uint32_t*>(is_up ? layer.up_trellis : layer.gate_trellis) +
-                                 __builtin_amdgcn_readfirstlane(meta.x);
+                                 static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(meta.x));
         moe_switch_bits<false>(meta.y, [&]<int B>() { run.template operator()<B>(t_base); });
     } else {
         const size_t routed_gu_u16_stride = static_cast<size_t>(K / 16) * (I / 16) * exl3_tile_u16(GU_BPW);
@@ -1626,7 +1627,7 @@ void moe_down_reduce_dedup_kernel(
         if constexpr (DOWN_BPW == kExl3BpwMixed) {
             const uint2 meta = layer.down_meta[eid];
             const uint32_t* t_base = reinterpret_cast<const uint32_t*>(layer.down_trellis) +
-                                     __builtin_amdgcn_readfirstlane(meta.x);
+                                     static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(meta.x));
             moe_switch_bits<true>(meta.y, [&]<int B>() { run.template operator()<B>(t_base); });
         } else {
             constexpr size_t routed_down_u16_stride = static_cast<size_t>(tiles_k) * tiles_n * exl3_tile_u16(DOWN_BPW);
@@ -2483,8 +2484,8 @@ void moe_grouped_wmma_kernel(
     if constexpr (BITS == kExl3BpwMixed) {
         const uint2 meta = expert_meta[eid];
         const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis_base) +
-                                      __builtin_amdgcn_readfirstlane(meta.x);
-        moe_switch_bits<true>(meta.y, [&]<int B>() { project.template operator()<B>(trellis_u32); });
+                                      static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(meta.x));
+        moe_switch_bits<!IS_GATE_UP>(meta.y, [&]<int B>() { project.template operator()<B>(trellis_u32); });
     } else {
         const size_t expert_u16_stride = static_cast<size_t>(tiles_k) * tiles_n * exl3_tile_u16(BITS);
         project.template operator()<BITS>(reinterpret_cast<const uint32_t*>(
@@ -2618,6 +2619,19 @@ void moe_prefill_final_reduce_wht_kernel(
     out2[1] = __floats2half2_rn(acc2, acc3);
 }
 
+// The per-expert table kernels skip bit widths they do not know, which would leave the output at zero.
+// Mixed layers carry kExl3BpwMixed here; the loader checked every one of their experts.
+void check_routed_bpw(const MoeLayerExl3Gpu& layer, const char* who) {
+    auto ok = [&](int b, bool down) {
+        return (layer.mixed && b == kExl3BpwMixed) || moe_routed_bpw_supported(b, layer.codebook, down);
+    };
+    if (layer.up_bpw != layer.gate_bpw || !ok(layer.gate_bpw, false) || !ok(layer.down_bpw, true)) {
+        throw std::invalid_argument(std::string(who) + ": unsupported routed expert bpw (gate " +
+                                    std::to_string(layer.gate_bpw) + ", up " + std::to_string(layer.up_bpw) +
+                                    ", down " + std::to_string(layer.down_bpw) + ")");
+    }
+}
+
 }  // namespace
 
 void moe_decode_exl3_batch(
@@ -2638,6 +2652,7 @@ void moe_decode_exl3_batch(
          (layer.shared_bpw == 4 && layer.gate_bpw == 4 && layer.down_bpw == 4));
     const bool use_meta = layer.codebook == Exl3Codebook::Mul1 && !uniform_mul1;
     if (use_meta) {
+        check_routed_bpw(layer, "moe_decode_exl3_batch");
         if (!layer.gu_meta || !layer.down_meta) {
             throw std::invalid_argument("moe_decode_exl3_batch: mixed/unsupported bpw layer has no per-expert table");
         }
@@ -2809,6 +2824,7 @@ void moe_prefill_wmma_exl3(
     if (layer.K != 2048 || layer.I != 512 || layer.top_k != 8 || layer.num_experts > 256) {
         throw std::invalid_argument("moe_prefill_wmma_exl3: expected Qwen4 MoE geometry (K=2048, I=512, top_k=8)");
     }
+    check_routed_bpw(layer, "moe_prefill_wmma_exl3");
 
     const int total_assign = M * 8;
     // Large chunks reuse the dequantized weights across four fragments.
