@@ -131,7 +131,7 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `QWEN4_KV_HOST_LAYERS` | `0` | Default for `--kv-host-layers` when the flag is not passed. |
 | `QWEN4_KV_RESIDENT` | `0` | Default for `--kv-resident` when the flag is not passed. |
 | `QWEN4_EXPERT_RAM_MIB` | `0` | Default for `--expert-ram-mib` when the flag is not passed. |
-| `QWEN4_EXPERT_STATS` | off | Set to `1` to print per-request expert cache counters (hits, misses, swaps) to stdout. |
+| `QWEN4_EXPERT_STATS` | off | Set to `1` to print expert cache counters (hits, misses, swaps) to stdout after each request. With `--continuous-batch` they cover a whole batch and are printed when it empties. |
 | `QWEN4_KV_RING_STATS` | off | Set to `1` to print per-request resident-page-ring counters (hits, misses, evictions, unresolved pages, resolve calls) to stdout. `unresolved` must stay `0`. |
 
 With `--kv-host-layers 10 --ctx 524288`, the 3.0bpw checkpoint fits the 512K

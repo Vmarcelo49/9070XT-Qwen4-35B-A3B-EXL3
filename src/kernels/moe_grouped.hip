@@ -2905,7 +2905,9 @@ void moe_prefill_wmma_exl3(
         };
         if (layer.codebook == Exl3Codebook::Mul1) {
             if (layer.mixed || !(bpw == kExl3Bpw2_5 || bpw == 3 || bpw == 4)) {
-                if (!meta) throw std::invalid_argument("moe_prefill_wmma_exl3: unsupported mul1 bpw");
+                if (!meta || (GateUp && !layer.up_meta)) {
+                    throw std::invalid_argument("moe_prefill_wmma_exl3: per-expert tables missing");
+                }
                 project.template operator()<kExl3BpwMixed, 1>();
             }
             else if (bpw == kExl3Bpw2_5) project.template operator()<kExl3Bpw2_5, 1>();

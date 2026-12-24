@@ -13,6 +13,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <vector>
 
 using namespace qwen4;
@@ -146,8 +147,9 @@ void test_random(double share, int steps, const char* name) {
 }
 
 // One expert per call leaves a single valid choice, so residency must follow an exact LRU.
-void test_lru_order() {
+void test_lru_order(unsigned long long start, const char* name) {
     Rig r(0.5);
+    HIP_CHECK(hipMemcpy(r.store.args().epoch, &start, sizeof(start), hipMemcpyHostToDevice));
     std::vector<uint64_t> last(kCount, 0);
     Tables t = r.tables();
     std::vector<int32_t> slot = t.slot;
@@ -170,7 +172,35 @@ void test_lru_order() {
         r.resolve(id / kExperts, {id % kExperts});
         ok = r.tables().slot == slot;
     }
-    check(ok, "eviction order is exact LRU across layers");
+    check(ok, name);
+}
+
+// A budget that rounds to no expert at all must leave the store off instead of paying for an empty host arena.
+void test_tiny_budget() {
+    std::vector<ExpertShape> shapes(kCount, ExpertShape{4096, 4096, 2, 2});
+    const size_t blob = shapes[0].blob_u32() * size_t{4};
+    ExpertStore store;
+    store.init(kLayers, kExperts, shapes, blob / 4);
+    const bool off = !store.enabled() && store.host_bytes() == 0 && store.vram_bytes() == 0;
+    store.init(kLayers, kExperts, shapes, blob);
+    check(off && store.enabled() && store.host_bytes() == blob, "a budget below one expert disables the store");
+}
+
+// The per-expert kernels read all three tables; a missing one must throw instead of reaching the GPU.
+void test_missing_tables() {
+    MoeFixture f(5, std::vector<int>(MoeFixture::E, 3), std::vector<int>(MoeFixture::E, 3));
+    f.random_input(16);
+    bool ok = true;
+    for (int missing = 0; missing < 3; ++missing) {
+        MoeLayerExl3Gpu layer = f.layer;
+        layer.mixed = true;
+        (missing == 0 ? layer.gu_meta : missing == 1 ? layer.up_meta : layer.down_meta) = nullptr;
+        int thrown = 0;
+        try { f.decode(layer, 1); } catch (const std::invalid_argument&) { ++thrown; }
+        try { f.prefill(layer, 16); } catch (const std::invalid_argument&) { ++thrown; }
+        ok &= thrown == 2;
+    }
+    check(ok, "decode and prefill reject a missing per-expert table");
 }
 
 // Mixed bit widths, decode and prefill, against the same layer with all experts in VRAM. Decode also
@@ -242,7 +272,10 @@ int main() {
     test_random(0.25, 400, "25% in RAM");
     test_random(0.6, 400, "60% in RAM");
     test_random(1.0, 200, "one VRAM slot per size");
-    test_lru_order();
+    test_lru_order(0, "eviction order is exact LRU across layers");
+    test_lru_order((1ull << 32) - 30, "eviction order survives the 32-bit wrap of the clock");
+    test_tiny_budget();
+    test_missing_tables();
     test_moe_output(0.5, "MoE, 50% in RAM");
     test_moe_output(1.0, "MoE, one VRAM slot per size");
     std::printf("%s\n", g_failures == 0 ? "ALL PASS" : "FAILURES");

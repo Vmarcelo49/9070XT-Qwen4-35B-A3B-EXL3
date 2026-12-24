@@ -195,6 +195,7 @@ void Qwen4DecodeEngine::generate_continuous(const TakeGeneration& take) {
                 finish(i, error);
             }
         }
+        print_expert_stats();
     } catch (...) {
         // Never strand a caller waiting for a future on a failed graph launch.
         auto error = std::current_exception();

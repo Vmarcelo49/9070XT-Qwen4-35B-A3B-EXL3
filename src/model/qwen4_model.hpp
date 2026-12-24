@@ -302,6 +302,7 @@ private:
                                  const std::function<void(int32_t)>& on_token,
                                  BatchLane* lane);
     void decode_independent(BatchLane* lanes, int M);
+    void print_expert_stats();  // when QWEN4_EXPERT_STATS=1
     void stage_independent_positions(const BatchLane* lanes, int M);
     struct NgramDraftEntry {
         int32_t k2 = -1;

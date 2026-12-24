@@ -22,19 +22,19 @@ void expert_cache_plan_kernel(ExpertCacheArgs a, int layer, const int32_t* __res
     __shared__ int s_miss[kExpertCacheMaxAssign];
     __shared__ int s_num_miss;
     __shared__ int s_hits;
-    __shared__ uint32_t s_epoch;
+    __shared__ unsigned long long s_epoch;
     __shared__ unsigned long long s_best;
     const int tid = threadIdx.x;
 
     if (tid == 0) {
-        s_epoch = a.ctl[0] + 1u;
-        a.ctl[0] = s_epoch;
+        s_epoch = *a.epoch + 1ull;
+        *a.epoch = s_epoch;
         s_num_miss = 0;
         s_hits = 0;
     }
     if (tid < count) s_id[tid] = layer * a.experts_per_layer + topk_ids[tid];
     __syncthreads();
-    const uint32_t epoch = s_epoch;
+    const unsigned long long epoch = s_epoch;
 
     if (tid < count) {
         const int id = s_id[tid];
@@ -63,10 +63,10 @@ void expert_cache_plan_kernel(ExpertCacheArgs a, int layer, const int32_t* __res
         const int end = a.class_begin[cls + 1];
         unsigned long long best = 0ull;
         for (int s = a.class_begin[cls] + tid; s < end; s += kThreads) {
-            const uint32_t age = epoch -
+            const unsigned long long age = epoch -
                 __scoped_atomic_load_n(&a.slot_epoch[s], __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-            if (age == 0u) continue;
-            const unsigned long long key = (static_cast<unsigned long long>(age) << 32) | static_cast<uint32_t>(s);
+            if (age == 0ull) continue;
+            const unsigned long long key = ((age < 0xffffffffull ? age : 0xffffffffull) << 32) | static_cast<uint32_t>(s);
             best = key > best ? key : best;
         }
         if (best != 0ull) atomicMax(&s_best, best);
@@ -97,8 +97,8 @@ void expert_cache_plan_kernel(ExpertCacheArgs a, int layer, const int32_t* __res
     }
 
     if (tid == 0) {
-        a.ctl[1] = swaps;
-        a.ctl[2] = chunks;
+        a.ctl[0] = swaps;
+        a.ctl[1] = chunks;
         a.stats[0] += static_cast<unsigned long long>(s_hits);
         a.stats[1] += static_cast<unsigned long long>(misses);
         a.stats[2] += swaps;
@@ -110,8 +110,8 @@ void expert_cache_plan_kernel(ExpertCacheArgs a, int layer, const int32_t* __res
 __global__ __launch_bounds__(kThreads)
 void expert_cache_swap_kernel(ExpertCacheArgs a)
 {
-    const uint32_t swaps = a.ctl[1];
-    const uint32_t chunks = a.ctl[2];
+    const uint32_t swaps = a.ctl[0];
+    const uint32_t chunks = a.ctl[1];
     for (uint32_t c = blockIdx.x; c < chunks; c += gridDim.x) {
         uint32_t k = 0u;
         while (k + 1u < swaps && a.swaps[k + 1u].first_chunk <= c) ++k;

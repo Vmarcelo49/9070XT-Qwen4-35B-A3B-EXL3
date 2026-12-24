@@ -101,6 +101,14 @@ void ExpertStore::init(int layers, int experts, std::vector<ExpertShape> shapes,
         class_begin.push_back(static_cast<int32_t>(slot_expert.size()));
     }
 
+    if (host_u32_ == 0) {
+        // Rounded to zero in every class. The offload path would only cost speed.
+        std::printf("[EXPERTS] %.2f MiB is too little to move an expert to host RAM: all %zu stay in VRAM\n",
+                    host_bytes / 1048576.0, count);
+        release();
+        return;
+    }
+
     // Pinned pages cannot be reclaimed: running out would stall the whole machine, not just this process.
     const size_t available = host_available_bytes();
     if (available != 0 && available < host_u32_ * 4 + pending_host_bytes + kHostReserveBytes) {
@@ -114,13 +122,11 @@ void ExpertStore::init(int layers, int experts, std::vector<ExpertShape> shapes,
 
     try {
         HIP_CHECK(hipMalloc(&args_.vram, vram_u32_ * 4));
-        if (host_u32_ != 0) {
-            // Only the GPU touches these pages after loading, so they need no coherence with the CPU.
-            HIP_CHECK(hipHostMalloc(&host_alloc_, host_u32_ * 4, hipHostMallocMapped | hipHostMallocNonCoherent));
-            void* dev = nullptr;
-            HIP_CHECK(hipHostGetDevicePointer(&dev, host_alloc_, 0));
-            args_.host = static_cast<uint32_t*>(dev);
-        }
+        // Only the GPU touches these pages after loading, so they need no coherence with the CPU.
+        HIP_CHECK(hipHostMalloc(&host_alloc_, host_u32_ * 4, hipHostMallocMapped | hipHostMallocNonCoherent));
+        void* dev = nullptr;
+        HIP_CHECK(hipHostGetDevicePointer(&dev, host_alloc_, 0));
+        args_.host = static_cast<uint32_t*>(dev);
         HIP_CHECK(hipHostMalloc(&staging_, kStagingBytes, hipHostMallocDefault));
         HIP_CHECK(hipStreamCreateWithFlags(&load_stream_, hipStreamNonBlocking));
 
@@ -148,7 +154,8 @@ void ExpertStore::init(int layers, int experts, std::vector<ExpertShape> shapes,
         const size_t o_eslot = place(slot_.data(), count * sizeof(int32_t));
         const size_t o_eclas = place(expert_class.data(), count * sizeof(int32_t));
         const size_t o_sexp  = place(slot_expert.data(), slots * sizeof(int32_t));
-        const size_t o_sepo  = place(nullptr, slots * sizeof(uint32_t));
+        const size_t o_epoch = place(nullptr, sizeof(unsigned long long));
+        const size_t o_sepo  = place(nullptr, slots * sizeof(unsigned long long));
         const size_t o_cbeg  = place(class_begin.data(), class_begin.size() * sizeof(int32_t));
         const size_t o_cu32  = place(class_u32.data(), class_u32.size() * sizeof(uint32_t));
         const size_t o_ctl   = place(nullptr, kExpertCacheCtlWords * sizeof(uint32_t));
@@ -162,7 +169,8 @@ void ExpertStore::init(int layers, int experts, std::vector<ExpertShape> shapes,
         args_.expert_slot  = reinterpret_cast<int32_t*>(tables_ + o_eslot);
         args_.expert_class = reinterpret_cast<const int32_t*>(tables_ + o_eclas);
         args_.slot_expert  = reinterpret_cast<int32_t*>(tables_ + o_sexp);
-        args_.slot_epoch   = reinterpret_cast<uint32_t*>(tables_ + o_sepo);
+        args_.epoch        = reinterpret_cast<unsigned long long*>(tables_ + o_epoch);
+        args_.slot_epoch   = reinterpret_cast<unsigned long long*>(tables_ + o_sepo);
         args_.class_begin  = reinterpret_cast<const int32_t*>(tables_ + o_cbeg);
         args_.class_u32    = reinterpret_cast<const uint32_t*>(tables_ + o_cu32);
         args_.ctl          = reinterpret_cast<uint32_t*>(tables_ + o_ctl);
@@ -242,6 +250,7 @@ void ExpertStore::print_stats(hipStream_t stream) {
     const unsigned long long used = s[0] + s[1];
     std::printf("[EXPERTS] decode used=%llu hits=%llu misses=%llu hit_rate=%.1f%% swaps=%llu resolves=%llu\n",
                 used, s[0], s[1], used ? 100.0 * s[0] / used : 0.0, s[2], s[3]);
+    std::fflush(stdout);
 }
 
 }  // namespace qwen4

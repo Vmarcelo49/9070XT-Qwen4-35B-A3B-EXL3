@@ -32,9 +32,9 @@ public:
     ExpertStore(const ExpertStore&) = delete;
     ExpertStore& operator=(const ExpertStore&) = delete;
 
-    // shapes: [layers * experts]. At least host_bytes of experts go to host RAM (all but one per
-    // size at most). Throws when they do not fit in the available host RAM next to pending_host_bytes,
-    // which the caller is still going to allocate.
+    // shapes: [layers * experts]. About host_bytes of experts go to host RAM (all but one per size
+    // at most). The store stays disabled when that rounds to none. Throws when they do not fit in the
+    // available host RAM next to pending_host_bytes, which the caller is still going to allocate.
     void init(int layers, int experts, std::vector<ExpertShape> shapes, size_t host_bytes,
               size_t pending_host_bytes = 0);
     void load(int layer, int expert, const void* gate, const void* up, const void* down);

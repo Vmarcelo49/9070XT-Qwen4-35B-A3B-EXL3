@@ -1415,6 +1415,12 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         }
         return bits;
     };
+    // One bit width per expert: the kernels read it once for gate_proj and up_proj.
+    auto gate_up_bits = [&](const std::string& layer) {
+        std::vector<int> bits = expert_bits(layer, ".gate_proj");
+        if (bits != expert_bits(layer, ".up_proj")) throw std::runtime_error("Expert gate/up bpw differ in " + layer);
+        return bits;
+    };
     auto trellis_words = [](int k, int n, int bpw) {
         return static_cast<size_t>(k / 16) * (n / 16) * exl3_tile_u16(bpw);
     };
@@ -1422,7 +1428,12 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         std::vector<ExpertShape> shapes;
         for (int l = 0; l < cfg_.num_layers; ++l) {
             const std::string layer = "model.language_model.layers." + std::to_string(l) + ".";
-            const auto gate = expert_bits(layer, ".gate_proj");
+            // Checked here because init() below allocates every expert.
+            Exl3TensorGroup first;
+            if (!repo.get_exl3_group(layer + "mlp.experts.0.gate_proj", first) || !first.has_mul1) {
+                throw std::runtime_error("--expert-ram-mib needs a checkpoint with the mul1 codebook");
+            }
+            const auto gate = gate_up_bits(layer);
             const auto down = expert_bits(layer, ".down_proj");
             for (int e = 0; e < E; ++e) {
                 shapes.push_back({static_cast<uint32_t>(trellis_words(D, I, gate[e]) / 2),
@@ -1440,13 +1451,8 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     auto upload_experts = [&](const std::string& layer, MoeLayerExl3Gpu& moe, int store_layer) {
         // Per-expert bit widths (EXL3-KFC mixes 2..5 bpw inside one projection). Experts are packed
         // in their original order; uniform layers keep the exact layout of a fixed-stride slab.
-        const std::vector<int> gate_bits = expert_bits(layer, ".gate_proj");
-        const std::vector<int> up_bits   = expert_bits(layer, ".up_proj");
+        const std::vector<int> gate_bits = gate_up_bits(layer);
         const std::vector<int> down_bits = expert_bits(layer, ".down_proj");
-        if (store_layer >= 0 && moe.codebook != Exl3Codebook::Mul1) {
-            throw std::runtime_error("--expert-ram-mib needs a checkpoint with the mul1 codebook");
-        }
-        if (gate_bits != up_bits) throw std::runtime_error("Expert gate/up bpw differ in " + layer);
         bool mixed = false;
         for (int e = 0; e < E; ++e) {
             mixed |= gate_bits[e] != gate_bits[0] || down_bits[e] != down_bits[0];
@@ -1486,6 +1492,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
             std::vector<uint16_t> scales(E * (k + n));
             size_t used = 0, sent = 0;
             auto flush = [&] {
+                if (used == 0) return;
                 HIP_CHECK(hipMemcpy(base + sent, buffer, used * sizeof(uint16_t), hipMemcpyHostToDevice));
                 sent += used;
                 used = 0;
@@ -1525,7 +1532,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         }
         std::vector<uint2> gate_meta, up_meta, down_meta;
         projection(".gate_proj", D, I, gate_bits, moe.gate_trellis, moe.gate_suh, moe.gate_svh, gate_meta);
-        projection(".up_proj", D, I, up_bits, moe.up_trellis, moe.up_suh, moe.up_svh, up_meta);
+        projection(".up_proj", D, I, gate_bits, moe.up_trellis, moe.up_suh, moe.up_svh, up_meta);
         projection(".down_proj", I, D, down_bits, moe.down_trellis, moe.down_suh, moe.down_svh, down_meta);
         if (store_layer >= 0) {
             expert_store_.attach(store_layer, moe);
@@ -2827,11 +2834,15 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
         env && *env && *env != '0') {
         kv_stream_.print_stats(compute_stream_);
     }
+    print_expert_stats();
+    return res;
+}
+
+void Qwen4DecodeEngine::print_expert_stats() {
     if (const char* env = std::getenv("QWEN4_EXPERT_STATS");
         env && *env && *env != '0') {
         expert_store_.print_stats(compute_stream_);
     }
-    return res;
 }
 
 GenerateResult Qwen4DecodeEngine::generate_impl(

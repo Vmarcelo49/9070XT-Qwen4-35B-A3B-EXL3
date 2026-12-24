@@ -25,7 +25,7 @@ inline constexpr uint32_t kExpertBitsMask = 0xffu;
 
 inline constexpr int kExpertCacheMaxAssign = 32;        // 4 rows x top-8 of one decode call
 inline constexpr uint32_t kExpertChunkU32 = 1024;       // unit of the swap kernel; blobs are multiples
-inline constexpr int kExpertCacheCtlWords = 4;          // epoch, swaps, swap chunks, unused
+inline constexpr int kExpertCacheCtlWords = 2;          // swaps, swap chunks
 inline constexpr int kExpertCacheStatWords = 4;         // hits, misses, swaps, resolves
 
 struct ExpertSwap {
@@ -45,7 +45,8 @@ struct ExpertCacheArgs {
     int32_t* expert_slot = nullptr;         // [layers * experts] VRAM slot, -1 = host RAM
     const int32_t* expert_class = nullptr;  // [layers * experts] size class
     int32_t* slot_expert = nullptr;         // [slots]
-    uint32_t* slot_epoch = nullptr;         // [slots] last resolve that used the slot
+    unsigned long long* epoch = nullptr;    // number of resolves so far (64 bits: 32 wrap after days of decoding)
+    unsigned long long* slot_epoch = nullptr;  // [slots] last resolve that used the slot
     const int32_t* class_begin = nullptr;   // [classes + 1] slots are sorted by class
     const uint32_t* class_u32 = nullptr;    // [classes] blob size
     uint32_t* ctl = nullptr;                // [kExpertCacheCtlWords]
