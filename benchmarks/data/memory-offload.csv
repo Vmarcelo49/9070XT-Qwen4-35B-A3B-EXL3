@@ -1,0 +1,6 @@
+mode,ctx,flags,engram_mode,free_vram_gib,m1_decode_tps,step3_ms,live_eval_tps,cold_33k_prefill_tok_s,notes
+320K all-VRAM (ref),327680,--no-vision,ram_sync,1.36,150.7,9.05,351.3,5359.1,33K HTTP prefill ref measured with Vision enabled (8 slots)
+512K KV host (no ring),524288,--no-vision --kv-host-layers 10,ram_sync,2.95,141.7,9.42,,,2.81 GiB pinned host RAM for 10/10 QSA layers
+512K KV host + 80K ring,524288,--no-vision --kv-host-layers 10 --kv-resident 81920,ram_sync,2.51,144.8,9.42,346.4,,"451.85 MiB VRAM page ring; 593 tok, 84.4% spec acc"
+320K expert RAM (3 GiB),327680,--no-vision --expert-ram-mib 3072,ram_sync,4.45,141.5,9.40,248.7,,3.00/9.38 GiB (3277/10240) experts in pinned RAM; 84.4% spec acc
+320K NVMe Engram (2 GiB),327680,--no-vision (s3fifo 2048 MiB),s3fifo_2048m,1.36,,,338.7,5349.0,16K=5152.8 tok/s; --eval 43.0% hit (12.8 us/batch); sweep 98.7% hit

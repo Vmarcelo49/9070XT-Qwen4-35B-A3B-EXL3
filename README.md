@@ -6,19 +6,20 @@ A **C++20 and HIP** inference engine and HTTP server for the **AMD Radeon RX 907
 
 Measured on an **AMD Radeon RX 9070 XT 16 GB** (`ROCm 10.2`, Core Ultra 5 230F, 22 GiB RAM, 100% RAM-resident Trellis Engram). See **[benchmarks/README.md](benchmarks/README.md)** for the full methodology, context scaling, GuideLLM batching, agent reuse, ROCm 10.2 Vision/hardware acceleration, and reproducibility commands.
 
-| Metric | Baseline (`b45135d`) | Current (ROCm 10.2) | Change |
+| Metric | Baseline (`b45135d`) | Current (`f8f0ee4`, ROCm 10.2) | Change |
 | :--- | ---: | ---: | ---: |
-| Qwen4 v3 live decode, sampled / greedy (`--eval`, 320K) | 344.1 / 343.6 tok/s | **351.4 / 346.3 tok/s** | **+2.1% / +0.8%** |
-| Cyber-Frost v2 live decode, sampled / greedy (`--eval`, 320K) | 344.0 / 346.6 tok/s | **345.0 / 349.7 tok/s** | **+0.3% / +0.9%** |
-| 33,738-token cold HTTP prefill (`Vision`, 8 slots) | 7.66 s (4,403 tok/s) | **6.29 s (5,360 tok/s)** | **+21.7%** |
-| 327,440-token cold HTTP prefill (320K limit, `Vision`) | 69.19 s (ROCm 10.1) | **62.86 s (5,209 tok/s)** | **+10.1% (−6.33 s)** |
+| Qwen4 v3 live decode, sampled / greedy (`--eval`, 320K) | 344.1 / 343.6 tok/s | **351.3 / 346.6 tok/s** | **+2.1% / +0.9%** |
+| Cyber-Frost v2 live decode, sampled / greedy (`--eval`, 320K) | 344.0 / 346.6 tok/s | **345.2 / 350.2 tok/s** | **+0.3% / +1.0%** |
+| 33,738-token cold HTTP prefill (`Vision`, 8 slots) | 7.66 s (4,403 tok/s) | **6.30 s (5,359 tok/s)** | **+21.7%** |
+| 327,440-token cold HTTP prefill (320K limit, `Vision`) | 69.19 s (ROCm 10.1) | **62.89 s (5,206 tok/s)** | **+10.0% (−6.30 s)** |
 | 128K shared-repo new question TTFT (warm prefix cache) | 27.9 s | **0.55–0.59 s** | **47–51× faster** |
 | Concurrent serving, 4 short streams (`--continuous-batch 4`) | 226.7 tok/s · 1,680 ms TTFT | **322.5 tok/s · 72.9 ms TTFT** | **+42.3% · 23× TTFT** |
-| Interleaved agent branches, alternating turns | 831.9 ms TTFT | **40.4 ms TTFT** | **21× faster** |
-| 32K / 128K cross-restart TTFT (Tier-2 NVMe prefix cache) | 5.72 s / 26.21 s | **141 ms / 441 ms** | **40.5× / 59.5× faster** |
-| Interleaved 22K sessions in 32K pool (Tier-2 NVMe) | 3,918 ms (0% hits) | **121.5 ms (100% Tier-2)** | **32.3× faster** |
+| Interleaved agent branches, alternating turns | 831.9 ms TTFT | **40.5 ms TTFT** | **21× faster** |
+| 32K / 128K cross-restart TTFT (Tier-2 NVMe prefix cache) | 5.72 s / 26.14 s | **148.1 ms / 428.7 ms** | **38.6× / 61.0× faster** |
+| Interleaved 22K sessions in 32K pool (Tier-2 NVMe) | 3,918.1 ms (1/9 hits) | **123.8 ms (4/4 Tier-2)** | **31.6× faster** |
+| 512K context (`--kv-host-layers 10 --kv-resident 81920`) | — | **346.4 tok/s · 2.51 GiB free** | fits 16 GiB |
 | Vision ViT `256×256` / `2048×1536` Baseline JPEG decode | 44.69 ms / 120.21 ms | **31.84 ms / 5.31 ms** | **1.40× / 22.6×** |
-| Free VRAM at 320K (`Vision`, `batch=1` / `batch=4`) | 1.42 GiB / — | **1.28 GiB / 1.03 GiB** | fits 16 GiB |
+| Free VRAM at 320K (`Vision`, `batch=1` / `batch=4`) | 1.42 GiB / — | **1.24 GiB / 1.00 GiB** | fits 16 GiB |
 
 ![Live speculative decode throughput and 8K-320K prefill scaling on RX 9070 XT](benchmarks/figures/01_overview_decode_and_prefill.png)
 

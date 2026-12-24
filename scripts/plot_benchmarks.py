@@ -402,9 +402,105 @@ def plot_04_agent_reuse_and_accuracy():
     save_figure(fig, "04_agent_reuse_and_accuracy.png", legend_ax=axes[0], legend_ncol=2)
 
 
+def plot_05_tier2_nvme_and_offload():
+    """Tier-2 NVMe SSD prefix cache TTFT (left) + 512K/offload/NVMe Engram modes (right)."""
+    t2 = read_csv("tier2-disk-cache.csv")
+    off = read_csv("memory-offload.csv")
+
+    fig, axes = make_figure(
+        "Tier-2 NVMe Prefix Cache and Host-RAM / NVMe Offload",
+        "Qwen4 EXL3 v3   /   AMD Radeon RX 9070 XT (16 GB)   /   Samsung SSD 990 EVO Plus",
+        "Left: cross-restart Tier-2 NVMe restore vs. cold prefill (log scale, 0 corruption fallbacks). Right: live --eval decode and free VRAM across offload modes.",
+        height=6.2, left=0.17, right=0.96, bottom=0.19, top=0.75, wspace=0.50,
+        gridspec_kw={"width_ratios": [1.05, 1.0]},
+    )
+
+    # Panel A: Tier-2 NVMe prefix cache restore TTFT (ms, log scale)
+    ax = axes[0]
+    ax.set_title("Tier-2 NVMe restore TTFT  ·  ms (log scale)", loc="left",
+                 fontsize=12, weight="bold", color=INK, pad=12)
+    t2_labels = [
+        "4K (3,864 tok)",
+        "16K (15,901 tok)",
+        "32K (31,017 tok)",
+        "128K (119,993 tok)",
+        "Interleaved 22K×2\n(32K pool)",
+    ]
+    y = list(range(len(t2)))
+    cold_ms = [float(r["cold_or_baseline_ms"]) for r in t2]
+    tier2_ms = [float(r["tier2_ms"]) for r in t2]
+    speedups = [float(r["speedup"]) for r in t2]
+
+    h = 0.34
+    ax.barh([i - h / 2 for i in y], cold_ms, height=h, color=BASE_COLOR, label="Cold / no-disk baseline")
+    ax.barh([i + h / 2 for i in y], tier2_ms, height=h, color=CURR_COLOR, label="Tier-2 NVMe restore")
+    ax.set_xscale("log")
+    ax.set_xlim(30, 180000)
+    ax.set_xticks([50, 200, 1000, 5000, 25000])
+    ax.set_xticklabels(["50", "200", "1k", "5k", "25k"])
+    ax.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
+    ax.set_yticks(y, t2_labels)
+    ax.invert_yaxis()
+    ax.grid(axis="x", color=GRID)
+
+    for i, (cm, tm, sp) in enumerate(zip(cold_ms, tier2_ms, speedups)):
+        cm_lbl = f"{cm / 1000:.2f} s" if cm >= 1000 else f"{cm:.0f} ms"
+        ax.text(cm * 1.15, i - h / 2, cm_lbl, va="center", ha="left",
+                fontsize=8.8, color=BASE_COLOR, weight="bold")
+        ax.text(tm * 1.15, i + h / 2, f"{tm:.0f} ms ({sp:.1f}×)", va="center", ha="left",
+                fontsize=8.8, color=CURR_COLOR, weight="bold")
+
+    # Panel B: Offload & 512K scaling (decode throughput + free VRAM annotation)
+    ax = axes[1]
+    ax.set_title("Offload & NVMe Engram  ·  live decode (tok/s)", loc="left",
+                 fontsize=12, weight="bold", color=INK, pad=12)
+    off_map = {r["mode"]: r for r in off}
+    modes = [
+        ("320K all-VRAM (ref)", "320K All-VRAM\n(ref, RAM Engram)", CURR_COLOR),
+        ("512K KV host + 80K ring", "512K KV host\n+ 80K ring", ACCENT),
+        ("320K NVMe Engram (2 GiB)", "320K NVMe Engram\n(s3fifo 2 GiB)", "#0f766e"),
+        ("320K expert RAM (3 GiB)", "320K Expert RAM\n(3 GiB offloaded)", WARN),
+    ]
+    oy = list(range(len(modes)))
+    tps_vals = [float(off_map[k]["live_eval_tps"]) for k, _, _ in modes]
+    vram_vals = [float(off_map[k]["free_vram_gib"]) for k, _, _ in modes]
+    colors = [c for _, _, c in modes]
+
+    ax.barh(oy, tps_vals, height=0.52, color=colors)
+    ax.set_yticks(oy, [lbl for _, lbl, _ in modes])
+    ax.invert_yaxis()
+    ax.set_xlim(0, 505)
+    ax.set_xticks([0, 100, 200, 300, 400])
+    ax.set_xlabel("Live --eval speculative decode (tok/s)", color=MUTED, fontsize=10)
+    ax.grid(axis="x", color=GRID)
+
+    for i, (tps, fv) in enumerate(zip(tps_vals, vram_vals)):
+        ax.text(tps - 12, i, f"{tps:.1f} tok/s", va="center", ha="right",
+                fontsize=9.5, color="white", weight="bold")
+        ax.text(495, i, f"{fv:.2f} GiB free", va="center", ha="right",
+                fontsize=8.6, color=CURR_COLOR, weight="bold",
+                bbox=dict(boxstyle="round,pad=0.25", facecolor=BG_SOFT, edgecolor=GRID, lw=0.8))
+
+    # Note 512K no-ring M=1 comparison & NVMe prefill parity
+    nr = off_map["512K KV host (no ring)"]
+    rr = off_map["512K KV host + 80K ring"]
+    s3 = off_map["320K NVMe Engram (2 GiB)"]
+    ref = off_map["320K all-VRAM (ref)"]
+    note = (
+        f"512K M=1: {nr['m1_decode_tps']} (no ring, {nr['free_vram_gib']} GiB free) "
+        f"→ {rr['m1_decode_tps']} tok/s (+80K ring)  ·  "
+        f"33K prefill: {float(s3['cold_33k_prefill_tok_s']):,.0f} vs. {float(ref['cold_33k_prefill_tok_s']):,.0f} tok/s"
+    )
+    fig.text(0.54, 0.50 / fig.get_figheight(), note, fontsize=8.4, color=MUTED,
+             ha="center", va="bottom")
+
+    save_figure(fig, "05_tier2_nvme_and_offload.png", legend_ax=axes[0], legend_ncol=2)
+
+
 if __name__ == "__main__":
     plot_01_overview()
     plot_02_context_and_vram()
     plot_03_concurrent_serving()
     plot_04_agent_reuse_and_accuracy()
-    print("Rendered 4 figures in benchmarks/figures/")
+    plot_05_tier2_nvme_and_offload()
+    print("Rendered 5 figures in benchmarks/figures/")

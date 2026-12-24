@@ -1,0 +1,6 @@
+scenario,tokens,cold_or_baseline_ms,tier1_ms,tier2_ms,speedup,tier2_tier,parity_ok,notes
+4K,3864,817.7,32.4,96.3,8.5,tier2_disk,true,Cross-restart NVMe restore; exact T1 vs T2 text & spec (31/42) parity
+16K,15901,2877.8,33.7,115.4,24.9,tier2_disk,,Cross-restart NVMe restore; Branch A/B parity verified separately
+32K,31017,5720.1,36.5,148.1,38.6,tier2_disk,,Cross-restart NVMe restore; 0 corruption fallbacks
+128K,119993,26144.1,,428.7,61.0,tier2_disk,,"--kv-host-layers -1, QWEN4_ENGRAM_CACHE_MB=4096"
+Interleaved 22K x2 (32K pool),22000,3918.1,,123.8,31.6,tier2_disk,,4/4 tier2_disk hits; baseline had 1/9 total hits
