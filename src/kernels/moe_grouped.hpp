@@ -3,6 +3,7 @@
 #include "core/prefill.hpp"
 
 #include "kernels/exl3_codebook.cuh"
+#include "kernels/expert_cache.hpp"
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <cstdint>
@@ -62,9 +63,17 @@ struct MoeLayerExl3Gpu {
     // use different bit widths (e.g. EXL3-KFC). gate and up share one table: their bits and packed
     // sizes match per expert. Set by the loader for every layer; uniform layers keep using the
     // compile-time stride above unless their bit combination has no uniform kernel instance.
+    // Bit 8 of .y (kExpertHostBit) selects host_trellis as the base instead of the projection slab.
     const uint2* gu_meta = nullptr;              // [num_experts]
+    const uint2* up_meta = nullptr;              // [num_experts], same table as gu_meta unless offloaded
     const uint2* down_meta = nullptr;            // [num_experts]
     bool mixed = false;                          // some experts differ in gate/up or down bpw
+
+    // Expert RAM offload (model/expert_store.hpp): base of the experts in pinned host RAM, and the
+    // cache that the decode path resolves before running the experts. Null when all are in VRAM.
+    const uint16_t* host_trellis = nullptr;
+    const ExpertCacheArgs* cache = nullptr;      // host pointer, not for kernels
+    int cache_layer = 0;
 };
 
 // bpw code (in gate_bpw/down_bpw template parameters) for the per-expert table path.

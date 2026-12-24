@@ -2823,6 +2823,10 @@ void dense_gemv_fp16(
         dense_gemv_fp16_kernel<3><<<grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
     } else if (M == 4) {
         dense_gemv_fp16_kernel<4><<<grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
+    } else if (M == 8) {
+        dense_gemv_fp16_kernel<8><<<grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
+    } else if (M == 12) {
+        dense_gemv_fp16_kernel<12><<<grid, block, 0, stream>>>(d_x, d_w, d_y, K, N);
     } else if (M >= 16 && (K & 15) == 0 && (N & 15) == 0 &&
                (reinterpret_cast<uintptr_t>(d_x) & 15) == 0 &&
                (reinterpret_cast<uintptr_t>(d_w) & 15) == 0) {

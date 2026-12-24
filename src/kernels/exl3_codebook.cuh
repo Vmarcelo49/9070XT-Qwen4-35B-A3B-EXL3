@@ -295,11 +295,13 @@ struct TrellisRaw {
 
 template <>
 struct TrellisRaw<2> {
+    uint32_t u0;
     uint32_t u1;
 };
 
 template <>
 struct TrellisRaw<4> {
+    uint32_t u0;
     uint32_t u1;
 };
 
@@ -334,7 +336,8 @@ struct TrellisRaw<8> {
 
 // Direct L1D-coalesced trellis fetch per Wave32 tile.
 // For BITS in {2,4,8}, issues only the minimal non-overlapping load per lane so software
-// pipelining stays 100% non-blocking; neighbor word u0 is fetched via wave shuffle in decode_trellis_raw.
+// pipelining stays 100% non-blocking. BITS 2/4 also prefetch the neighbor word u0 directly,
+// avoiding the cross-lane __shfl that otherwise blocks loop unrolling.
 template <int BITS>
 __device__ __forceinline__ TrellisRaw<BITS> load_trellis_raw(
     const uint32_t* __restrict__ ptr,
@@ -343,8 +346,9 @@ __device__ __forceinline__ TrellisRaw<BITS> load_trellis_raw(
     const uint32_t lid = static_cast<uint32_t>(lane_id);
     TrellisRaw<BITS> raw;
     if constexpr (BITS == 2) {
-        // 16 uint32 words (64 bytes): 1 load/lane; neighbor u0 comes from lane (lid-2)&31 during decode.
+        // 16 uint32 words (64 bytes): 1 load/lane; lane (lid-2)&31 reads the same word u0.
         raw.u1 = ptr[lid >> 1];
+        raw.u0 = ptr[((lid - 2u) & 31u) >> 1];
     } else if constexpr (BITS == kExl3Bpw2_5) {
         // 2.5 bpw: 20 uint32 words (80 bytes). All 8 windows per lane span 34 bits inside 2 adjacent words!
         const uint32_t w_start = (20u * lid + 626u) >> 5;
@@ -373,8 +377,9 @@ __device__ __forceinline__ TrellisRaw<BITS> load_trellis_raw(
         raw.u0 = ptr[i0];
         raw.u1 = ptr[i2];
     } else if constexpr (BITS == 4) {
-        // 32 uint32 words (128 bytes): 1 aligned load/lane; neighbor u0 comes from lane (lid-1)&31 during decode.
+        // 32 uint32 words (128 bytes): 1 aligned load/lane; lane (lid-1)&31 reads the same word u0.
         raw.u1 = ptr[lid];
+        raw.u0 = ptr[(lid - 1u) & 31u];
     } else if constexpr (BITS == 5) {
         // 40 uint32 words (160 bytes): 8 weights span 51 bits -> 3 consecutive words.
         const uint32_t idx2 = ((40u * lid + 1319u) >> 5) - 40u;
@@ -412,7 +417,7 @@ __device__ __forceinline__ void decode_trellis_raw(
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
 
     if constexpr (BITS == 2) {
-        const uint32_t u0 = __shfl(raw.u1, (lane_id - 2) & 31, 32);
+        const uint32_t u0 = raw.u0;
         const uint32_t s = static_cast<uint32_t>(((~(lane_id << 3)) & 8) << 1);
         const uint32_t v = rshift_pair(u0, raw.u1, s);
         w7 = v;
@@ -464,7 +469,7 @@ __device__ __forceinline__ void decode_trellis_raw(
         w1 = t3 >> 6;
         w0 = t3 >> 9;
     } else if constexpr (BITS == 4) {
-        const uint32_t u0 = __shfl(raw.u1, (lane_id - 1) & 31, 32);
+        const uint32_t u0 = raw.u0;
         const uint32_t b = raw.u1;
         const uint32_t s = rshift_pair(u0, b, 20u);
         w7 = b;

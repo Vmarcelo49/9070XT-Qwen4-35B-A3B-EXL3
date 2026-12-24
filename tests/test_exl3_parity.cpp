@@ -4,6 +4,7 @@
 #include "kernels/exl3_wmma.hpp"
 #include "kernels/moe_grouped.hpp"
 #include "loader/safetensors.hpp"
+#include "moe_fixture.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -461,7 +462,7 @@ bool test_moe_rejects_unsupported_bpw() {
         layer.shared_bpw = 5;
         layer.gate_bpw = layer.up_bpw = gate;
         layer.down_bpw = down;
-        layer.gu_meta = layer.down_meta = meta;
+        layer.gu_meta = layer.up_meta = layer.down_meta = meta;
         MoeDecodeScratch decode;
         MoePrefillScratch prefill;
         int n = 0;
@@ -478,6 +479,27 @@ bool test_moe_rejects_unsupported_bpw() {
     }
     std::printf("[MOE] unsupported uniform mul1 bpw rejected by decode and prefill: %s\n", bad ? "FAIL" : "PASS");
     return bad == 0;
+}
+
+// Every uniform mul1 (shared, gate/up, down) combination with a dedicated decode instance must match the
+// per-expert table kernels bit for bit.
+bool test_moe_uniform_matches_table() {
+    bool ok = true;
+    const int combos[][3] = {{5, kExl3Bpw2_5, kExl3Bpw2_5}, {5, 3, 3}, {4, 4, 4}, {4, 2, 2}};
+    for (const auto& c : combos) {
+        MoeFixture f(c[0], std::vector<int>(MoeFixture::E, c[1]), std::vector<int>(MoeFixture::E, c[2]));
+        MoeLayerExl3Gpu table = f.layer;
+        table.mixed = true;
+        for (int m = 1; m <= 4; ++m) {
+            f.random_input(m);
+            const auto a = f.decode(f.layer, m);
+            const auto b = f.decode(table, m);
+            const bool pass = a == b && MoeFixture::plausible(a);
+            std::printf("[MOE] uniform (%d,%d,%d) M=%d vs per-expert table: %s\n", c[0], c[1], c[2], m, pass ? "PASS" : "FAIL");
+            ok &= pass;
+        }
+    }
+    return ok;
 }
 
 }  // namespace
@@ -525,6 +547,7 @@ int main(int argc, char** argv) {
     }
     all_ok &= test_qsa_fused_combinations();
     all_ok &= test_moe_rejects_unsupported_bpw();
+    all_ok &= test_moe_uniform_matches_table();
 
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) == "--model-dir") {

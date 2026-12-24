@@ -113,6 +113,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Error: QWEN4_KV_RESIDENT expects an integer >= 0\n");
         return 1;
     }
+    // --expert-ram-mib: routed experts kept in pinned host RAM (model/expert_store.hpp).
+    int expert_ram_mib = 0;
+    if (const char* env = std::getenv("QWEN4_EXPERT_RAM_MIB");
+        env && *env && !parse_int_option(env, 0, kMaxKvOption, expert_ram_mib)) {
+        std::fprintf(stderr, "Error: QWEN4_EXPERT_RAM_MIB expects an integer >= 0\n");
+        return 1;
+    }
     bool no_vision = false;
     bool benchmark_only = false;
     bool multimodal_bench = false;
@@ -178,6 +185,13 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        else if (arg == "--expert-ram-mib") {
+            const std::string value = i + 1 < argc ? argv[++i] : "";
+            if (!parse_int_option(value, 0, kMaxKvOption, expert_ram_mib)) {
+                std::fprintf(stderr, "Error: --expert-ram-mib expects a size in MiB >= 0\n");
+                return 1;
+            }
+        }
         else if (arg == "--prefix-cache-slots" && i + 1 < argc) {
             prefix_cache_slots = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
         } else if (arg == "--no-prefix-cache") srv_cfg.use_prefix_cache = false;
@@ -201,6 +215,7 @@ int main(int argc, char** argv) {
     cfg.max_decode_batch = decode_batch;
     cfg.kv_host_layers = kv_host_layers;
     cfg.kv_resident_tokens = kv_resident_tokens;
+    cfg.expert_ram_mib = expert_ram_mib;
     if (kv_resident_tokens > 0 && kv_host_layers == 0) {
         std::fprintf(stderr, "[KV] --kv-resident has no effect without --kv-host-layers\n");
     }

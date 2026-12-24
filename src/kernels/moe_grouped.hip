@@ -74,15 +74,23 @@ __device__ __forceinline__ const uint32_t* readfirstlane_u32_ptr(const uint32_t*
     uintptr_t v = reinterpret_cast<uintptr_t>(p);
     uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v));
     uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v >> 32));
-    return reinterpret_cast<const uint32_t*>(
+    using GlobalU32 = const __attribute__((address_space(1))) uint32_t;
+    return (const uint32_t*)(GlobalU32*)(
         static_cast<uintptr_t>(lo) | (static_cast<uintptr_t>(hi) << 32));
+}
+
+// Trellis words of one expert from its table entry: in its projection slab, or in host RAM when offloaded.
+__device__ __forceinline__ const uint32_t* routed_trellis(const uint16_t* vram, const uint16_t* host, uint2 meta) {
+    const uint32_t flags = __builtin_amdgcn_readfirstlane(meta.y);
+    return reinterpret_cast<const uint32_t*>((flags & kExpertHostBit) ? host : vram) +
+           static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(meta.x));
 }
 
 // Mixed-bpw experts: run f.template operator()<B>() for the expert's bpw code. The code comes from a
 // per-expert table indexed by a workgroup-uniform expert id, so the branch is scalar (no divergence).
 template <bool WITH_5, typename F>
 __device__ __forceinline__ void moe_switch_bits(uint32_t bits, F&& f) {
-    switch (__builtin_amdgcn_readfirstlane(bits)) {
+    switch (__builtin_amdgcn_readfirstlane(bits) & kExpertBitsMask) {
         case 2:           f.template operator()<2>(); break;
         case kExl3Bpw2_5: f.template operator()<kExl3Bpw2_5>(); break;
         case 3:           f.template operator()<3>(); break;
@@ -742,9 +750,8 @@ void moe_routed_gate_up_sk2_512t_kernel(
     }
     };
     if constexpr (GU_BPW == kExl3BpwMixed) {
-        const uint2 meta = layer.gu_meta[eid];
-        const uint32_t* t_base = reinterpret_cast<const uint32_t*>(is_up ? layer.up_trellis : layer.gate_trellis) +
-                                 static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(meta.x));
+        const uint2 meta = (is_up ? layer.up_meta : layer.gu_meta)[eid];
+        const uint32_t* t_base = routed_trellis(is_up ? layer.up_trellis : layer.gate_trellis, layer.host_trellis, meta);
         moe_switch_bits<false>(meta.y, [&]<int B>() { project.template operator()<B>(t_base); });
     } else {
         const size_t routed_gu_u16_stride = static_cast<size_t>(K / 16) * (I / 16) * exl3_tile_u16(GU_BPW);
@@ -1046,8 +1053,7 @@ void moe_down_reduce_fused_kernel(
         };
         if constexpr (DOWN_BPW == kExl3BpwMixed) {
             const uint2 meta = layer.down_meta[eid];
-            const uint32_t* t_base = reinterpret_cast<const uint32_t*>(layer.down_trellis) +
-                                     static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(meta.x));
+            const uint32_t* t_base = routed_trellis(layer.down_trellis, layer.host_trellis, meta);
             moe_switch_bits<true>(meta.y, [&]<int B>() { project.template operator()<B>(t_base); });
         } else {
             constexpr size_t routed_down_u16_stride = static_cast<size_t>(tiles_k) * tiles_n * exl3_tile_u16(DOWN_BPW);
@@ -1277,9 +1283,8 @@ void moe_routed_gate_up_dedup_kernel(
         else project.template operator()<B, M_BATCH>(t_base);
     };
     if constexpr (GU_BPW == kExl3BpwMixed) {
-        const uint2 meta = layer.gu_meta[eid];
-        const uint32_t* t_base = reinterpret_cast<const uint32_t*>(is_up ? layer.up_trellis : layer.gate_trellis) +
-                                 static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(meta.x));
+        const uint2 meta = (is_up ? layer.up_meta : layer.gu_meta)[eid];
+        const uint32_t* t_base = routed_trellis(is_up ? layer.up_trellis : layer.gate_trellis, layer.host_trellis, meta);
         moe_switch_bits<false>(meta.y, [&]<int B>() { run.template operator()<B>(t_base); });
     } else {
         const size_t routed_gu_u16_stride = static_cast<size_t>(K / 16) * (I / 16) * exl3_tile_u16(GU_BPW);
@@ -1629,8 +1634,7 @@ void moe_down_reduce_dedup_kernel(
         };
         if constexpr (DOWN_BPW == kExl3BpwMixed) {
             const uint2 meta = layer.down_meta[eid];
-            const uint32_t* t_base = reinterpret_cast<const uint32_t*>(layer.down_trellis) +
-                                     static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(meta.x));
+            const uint32_t* t_base = routed_trellis(layer.down_trellis, layer.host_trellis, meta);
             moe_switch_bits<true>(meta.y, [&]<int B>() { run.template operator()<B>(t_base); });
         } else {
             constexpr size_t routed_down_u16_stride = static_cast<size_t>(tiles_k) * tiles_n * exl3_tile_u16(DOWN_BPW);
@@ -2382,7 +2386,9 @@ void moe_grouped_wmma_kernel(
     __half* __restrict__ y_rot_1,
     int K,
     int N,
-    const uint2* __restrict__ expert_meta)
+    const uint2* __restrict__ meta_0,
+    const uint2* __restrict__ meta_1,
+    const uint16_t* __restrict__ host_trellis)
 {
     const int tile_idx = blockIdx.y;
     if (tile_idx >= *d_num_tiles) return;
@@ -2485,9 +2491,8 @@ void moe_grouped_wmma_kernel(
     }
     };
     if constexpr (BITS == kExl3BpwMixed) {
-        const uint2 meta = expert_meta[eid];
-        const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis_base) +
-                                      static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(meta.x));
+        const uint2 meta = (use_1 ? meta_1 : meta_0)[eid];
+        const uint32_t* trellis_u32 = routed_trellis(trellis_base, host_trellis, meta);
         moe_switch_bits<!IS_GATE_UP>(meta.y, [&]<int B>() { project.template operator()<B>(trellis_u32); });
     } else {
         const size_t expert_u16_stride = static_cast<size_t>(tiles_k) * tiles_n * exl3_tile_u16(BITS);
@@ -2652,11 +2657,12 @@ void moe_decode_exl3_batch(
     const bool uniform_mul1 = !layer.mixed && layer.up_bpw == layer.gate_bpw &&
         ((layer.shared_bpw == 5 && layer.gate_bpw == kExl3Bpw2_5 && layer.down_bpw == kExl3Bpw2_5) ||
          (layer.shared_bpw == 5 && layer.gate_bpw == 3 && layer.down_bpw == 3) ||
-         (layer.shared_bpw == 4 && layer.gate_bpw == 4 && layer.down_bpw == 4));
+         (layer.shared_bpw == 4 && layer.gate_bpw == 4 && layer.down_bpw == 4) ||
+         (layer.shared_bpw == 4 && layer.gate_bpw == 2 && layer.down_bpw == 2));
     const bool use_meta = layer.codebook == Exl3Codebook::Mul1 && !uniform_mul1;
     if (use_meta) {
         check_routed_bpw(layer, "moe_decode_exl3_batch");
-        if (!layer.gu_meta || !layer.down_meta) {
+        if (!layer.gu_meta || !layer.up_meta || !layer.down_meta) {
             throw std::invalid_argument("moe_decode_exl3_batch: mixed/unsupported bpw layer has no per-expert table");
         }
         if (!valid_shared(layer.shared_bpw)) {
@@ -2721,6 +2727,9 @@ void moe_decode_exl3_batch(
                 if (use_meta) {
                     auto launch_meta = [&]<int SH_B>() {
                         launch_k1.template operator()<SH_B>();
+                        if (layer.cache) {
+                            expert_cache_resolve(*layer.cache, layer.cache_layer, scratch.topk_ids, MB * layer.top_k, stream);
+                        }
                         launch_k2.template operator()<kExl3BpwMixed>();
                         launch_k3.template operator()<kExl3BpwMixed, SH_B>();
                     };
@@ -2739,6 +2748,10 @@ void moe_decode_exl3_batch(
                     launch_k1.template operator()<4>();
                     launch_k2.template operator()<4>();
                     launch_k3.template operator()<4, 4>();
+                } else if (layer.shared_bpw == 4 && layer.gate_bpw == 2 && layer.down_bpw == 2) {
+                    launch_k1.template operator()<4>();
+                    launch_k2.template operator()<2>();
+                    launch_k3.template operator()<2, 4>();
                 } else {
                     throw std::invalid_argument("moe_decode_exl3_batch: unsupported mul1 (shared, gate, down) bpw combo");
                 }
@@ -2888,11 +2901,13 @@ void moe_prefill_wmma_exl3(
                 GateUp ? layer.gate_trellis : layer.down_trellis, GateUp ? layer.up_trellis : nullptr,
                 GateUp ? sorted_gate_in : sorted_inter_rot, GateUp ? sorted_up_in : nullptr,
                 GateUp ? scratch.sorted_gate_out : sorted_down_rot, GateUp ? scratch.sorted_up_out : nullptr,
-                k, n, meta);
+                k, n, meta, GateUp ? layer.up_meta : nullptr, layer.host_trellis);
         };
         if (layer.codebook == Exl3Codebook::Mul1) {
             if (layer.mixed || !(bpw == kExl3Bpw2_5 || bpw == 3 || bpw == 4)) {
-                if (!meta) throw std::invalid_argument("moe_prefill_wmma_exl3: unsupported mul1 bpw");
+                if (!meta || (GateUp && !layer.up_meta)) {
+                    throw std::invalid_argument("moe_prefill_wmma_exl3: per-expert tables missing");
+                }
                 project.template operator()<kExl3BpwMixed, 1>();
             }
             else if (bpw == kExl3Bpw2_5) project.template operator()<kExl3Bpw2_5, 1>();

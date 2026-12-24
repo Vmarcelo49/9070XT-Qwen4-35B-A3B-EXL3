@@ -213,6 +213,7 @@ void Qwen4DecodeEngine::free_all() {
     }
     owned_gpu_ptrs_.clear();
     kv_stream_.release();
+    expert_store_.release();
     layers_.clear();
     d_dn_states_.clear();
     d_conv_states_.clear();
@@ -1404,23 +1405,54 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     HIP_CHECK(hipHostMalloc(&buffer, chunk_words * sizeof(uint16_t), hipHostMallocDefault));
     auto release_buffer = [](uint16_t* ptr) { (void)hipHostFree(ptr); };
     std::unique_ptr<uint16_t, decltype(release_buffer)> staging(buffer, release_buffer);
-    auto upload_experts = [&](const std::string& layer, MoeLayerExl3Gpu& moe) {
+    auto expert_bits = [&](const std::string& layer, const char* suffix) {
+        std::vector<int> bits(E);
+        for (int e = 0; e < E; ++e) {
+            const auto name = layer + "mlp.experts." + std::to_string(e) + suffix;
+            Exl3TensorGroup g;
+            if (!repo.get_exl3_group(name, g)) throw std::runtime_error("Invalid expert: " + name);
+            bits[e] = g.bpw;
+        }
+        return bits;
+    };
+    // One bit width per expert: the kernels read it once for gate_proj and up_proj.
+    auto gate_up_bits = [&](const std::string& layer) {
+        std::vector<int> bits = expert_bits(layer, ".gate_proj");
+        if (bits != expert_bits(layer, ".up_proj")) throw std::runtime_error("Expert gate/up bpw differ in " + layer);
+        return bits;
+    };
+    auto trellis_words = [](int k, int n, int bpw) {
+        return static_cast<size_t>(k / 16) * (n / 16) * exl3_tile_u16(bpw);
+    };
+    if (cfg_.expert_ram_mib > 0) {
+        std::vector<ExpertShape> shapes;
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            const std::string layer = "model.language_model.layers." + std::to_string(l) + ".";
+            // Checked here because init() below allocates every expert.
+            Exl3TensorGroup first;
+            if (!repo.get_exl3_group(layer + "mlp.experts.0.gate_proj", first) || !first.has_mul1) {
+                throw std::runtime_error("--expert-ram-mib needs a checkpoint with the mul1 codebook");
+            }
+            const auto gate = gate_up_bits(layer);
+            const auto down = expert_bits(layer, ".down_proj");
+            for (int e = 0; e < E; ++e) {
+                shapes.push_back({static_cast<uint32_t>(trellis_words(D, I, gate[e]) / 2),
+                                  static_cast<uint32_t>(trellis_words(I, D, down[e]) / 2), gate[e], down[e]});
+            }
+        }
+        // The n-gram table is loaded after the layers.
+        const uint64_t pending = use_trellis_engram
+            ? TieredEngramStore::planned_trellis_ram_bytes(engram_total_rows, engram_cfg)
+            : std::min<uint64_t>(engram_total_rows * 256, engram_cfg.lru_cache_bytes);
+        expert_store_.init(cfg_.num_layers, E, std::move(shapes), static_cast<size_t>(cfg_.expert_ram_mib) << 20, pending);
+    }
+
+    // store_layer >= 0: the trellis data goes to expert_store_, which may keep it in host RAM.
+    auto upload_experts = [&](const std::string& layer, MoeLayerExl3Gpu& moe, int store_layer) {
         // Per-expert bit widths (EXL3-KFC mixes 2..5 bpw inside one projection). Experts are packed
         // in their original order; uniform layers keep the exact layout of a fixed-stride slab.
-        auto expert_bits = [&](const char* suffix, std::vector<int>& bits) {
-            bits.resize(E);
-            for (int e = 0; e < E; ++e) {
-                const auto name = layer + "mlp.experts." + std::to_string(e) + suffix;
-                Exl3TensorGroup g;
-                if (!repo.get_exl3_group(name, g)) throw std::runtime_error("Invalid expert: " + name);
-                bits[e] = g.bpw;
-            }
-        };
-        std::vector<int> gate_bits, up_bits, down_bits;
-        expert_bits(".gate_proj", gate_bits);
-        expert_bits(".up_proj", up_bits);
-        expert_bits(".down_proj", down_bits);
-        if (gate_bits != up_bits) throw std::runtime_error("Expert gate/up bpw differ in " + layer);
+        const std::vector<int> gate_bits = gate_up_bits(layer);
+        const std::vector<int> down_bits = expert_bits(layer, ".down_proj");
         bool mixed = false;
         for (int e = 0; e < E; ++e) {
             mixed |= gate_bits[e] != gate_bits[0] || down_bits[e] != down_bits[0];
@@ -1446,12 +1478,13 @@ void Qwen4DecodeEngine::load_from_checkpoint(
             meta.resize(E);
             size_t total = 0;
             for (int e = 0; e < E; ++e) {
-                const size_t words = static_cast<size_t>(k / 16) * (n / 16) * exl3_tile_u16(bits[e]);
+                const size_t words = trellis_words(k, n, bits[e]);
                 if (!words || words > chunk_words || (total >> 1) > 0xffffffffull)
                     throw std::runtime_error("Invalid EXL3 geometry");
                 meta[e] = make_uint2(static_cast<uint32_t>(total >> 1), static_cast<uint32_t>(bits[e]));
                 total += words;
             }
+            if (store_layer >= 0) total = 0;
             auto* base = gpu_alloc<uint16_t>(total + static_cast<size_t>(E) * (k + n));
             trellis = base;
             suh = reinterpret_cast<__half*>(base + total);
@@ -1459,36 +1492,57 @@ void Qwen4DecodeEngine::load_from_checkpoint(
             std::vector<uint16_t> scales(E * (k + n));
             size_t used = 0, sent = 0;
             auto flush = [&] {
+                if (used == 0) return;
                 HIP_CHECK(hipMemcpy(base + sent, buffer, used * sizeof(uint16_t), hipMemcpyHostToDevice));
                 sent += used;
                 used = 0;
             };
             for (int e = 0; e < E; ++e) {
                 const auto name = layer + "mlp.experts." + std::to_string(e) + suffix;
-                const size_t words = static_cast<size_t>(k / 16) * (n / 16) * exl3_tile_u16(bits[e]);
+                const size_t words = trellis_words(k, n, bits[e]);
                 Exl3TensorGroup g;
                 if (!repo.get_exl3_group(name, g) || g.K != k || g.N != n || g.bpw != bits[e] ||
                     g.trellis->nbytes != words * 2 || g.suh->nbytes != size_t(k) * 2 ||
                     g.svh->nbytes != size_t(n) * 2)
                     throw std::runtime_error("Invalid expert: " + name);
-                if (used + words > chunk_words) flush();
-                std::memcpy(buffer + used, repo.data_ptr(*g.trellis), words * 2);
-                used += words;
+                if (store_layer < 0) {
+                    if (used + words > chunk_words) flush();
+                    std::memcpy(buffer + used, repo.data_ptr(*g.trellis), words * 2);
+                    used += words;
+                }
                 std::memcpy(scales.data() + e * k, repo.data_ptr(*g.suh), k * 2);
                 std::memcpy(scales.data() + E * k + e * n, repo.data_ptr(*g.svh), n * 2);
             }
             flush();
             HIP_CHECK(hipMemcpy(base + sent, scales.data(), scales.size() * 2, hipMemcpyHostToDevice));
         };
+        if (store_layer >= 0) {
+            for (int e = 0; e < E; ++e) {
+                Exl3TensorGroup g[3];
+                const char* suffixes[3] = {".gate_proj", ".up_proj", ".down_proj"};
+                for (int p = 0; p < 3; ++p) {
+                    const auto name = layer + "mlp.experts." + std::to_string(e) + suffixes[p];
+                    const size_t bytes = 2 * (p < 2 ? trellis_words(D, I, gate_bits[e]) : trellis_words(I, D, down_bits[e]));
+                    if (!repo.get_exl3_group(name, g[p]) || g[p].trellis->nbytes != bytes)
+                        throw std::runtime_error("Invalid expert: " + name);
+                }
+                expert_store_.load(store_layer, e, repo.data_ptr(*g[0].trellis), repo.data_ptr(*g[1].trellis),
+                                   repo.data_ptr(*g[2].trellis));
+            }
+        }
         std::vector<uint2> gate_meta, up_meta, down_meta;
         projection(".gate_proj", D, I, gate_bits, moe.gate_trellis, moe.gate_suh, moe.gate_svh, gate_meta);
-        projection(".up_proj", D, I, up_bits, moe.up_trellis, moe.up_suh, moe.up_svh, up_meta);
+        projection(".up_proj", D, I, gate_bits, moe.up_trellis, moe.up_suh, moe.up_svh, up_meta);
         projection(".down_proj", I, D, down_bits, moe.down_trellis, moe.down_suh, moe.down_svh, down_meta);
-        auto* d_meta = gpu_alloc<uint2>(2 * E);
-        HIP_CHECK(hipMemcpy(d_meta, gate_meta.data(), E * sizeof(uint2), hipMemcpyHostToDevice));
-        HIP_CHECK(hipMemcpy(d_meta + E, down_meta.data(), E * sizeof(uint2), hipMemcpyHostToDevice));
-        moe.gu_meta = d_meta;
-        moe.down_meta = d_meta + E;
+        if (store_layer >= 0) {
+            expert_store_.attach(store_layer, moe);
+        } else {
+            auto* d_meta = gpu_alloc<uint2>(2 * E);
+            HIP_CHECK(hipMemcpy(d_meta, gate_meta.data(), E * sizeof(uint2), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_meta + E, down_meta.data(), E * sizeof(uint2), hipMemcpyHostToDevice));
+            moe.gu_meta = moe.up_meta = d_meta;
+            moe.down_meta = d_meta + E;
+        }
         if (mixed) {
             auto hist = [&](const std::vector<int>& b) {
                 std::string out;
@@ -1620,7 +1674,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         moe.router_weight      = upload_fp16_tensor(lp + "mlp.gate.weight", E * D);
         moe.shared_gate_weight = upload_fp16_tensor(lp + "mlp.shared_expert_gate.weight", D);
 
-        upload_experts(lp, moe);
+        upload_experts(lp, moe, expert_store_.enabled() ? l : -1);
 
         auto sg = upload_exl3(lp + "mlp.shared_expert.gate_proj");
         auto su = upload_exl3(lp + "mlp.shared_expert.up_proj");
@@ -1630,6 +1684,8 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         moe.shared_up_trellis   = su.trellis; moe.shared_up_suh   = su.suh; moe.shared_up_svh   = su.svh;
         moe.shared_down_trellis = sd.trellis; moe.shared_down_suh = sd.suh; moe.shared_down_svh = sd.svh;
     }
+
+    if (expert_store_.enabled()) expert_store_.finish();
 
     final_hc_mixer_.hc_norm        = upload_fp16_tensor("model.language_model.hyper_connection_mixer.hc_norm.weight", hc_dim);
     final_hc_mixer_.input_mix_down = upload_fp16_tensor("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", 256 * hc_dim);
@@ -1700,7 +1756,7 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         moe.router_weight      = upload_fp16_tensor(mp + "mlp.gate.weight", E * D);
         moe.shared_gate_weight = upload_fp16_tensor(mp + "mlp.shared_expert_gate.weight", D);
 
-        upload_experts(mp, moe);
+        upload_experts(mp, moe, -1);
 
         auto sg = upload_exl3(mp + "mlp.shared_expert.gate_proj");
         auto su = upload_exl3(mp + "mlp.shared_expert.up_proj");
@@ -2778,7 +2834,15 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
         env && *env && *env != '0') {
         kv_stream_.print_stats(compute_stream_);
     }
+    print_expert_stats();
     return res;
+}
+
+void Qwen4DecodeEngine::print_expert_stats() {
+    if (const char* env = std::getenv("QWEN4_EXPERT_STATS");
+        env && *env && *env != '0') {
+        expert_store_.print_stats(compute_stream_);
+    }
 }
 
 GenerateResult Qwen4DecodeEngine::generate_impl(
