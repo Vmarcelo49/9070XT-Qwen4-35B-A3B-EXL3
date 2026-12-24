@@ -124,7 +124,7 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `QWEN4_ROCJPEG` | `auto` | Hardware VCN baseline JPEG decode via `rocJPEG 1.13.0` (`auto`: large images >= 512×512 with >= 512 MiB free VRAM, `1` force, `0` CPU only) |
 | `QWEN4_ENGRAM_FORMAT` | `auto` | Engram table loader selection: `auto` (prefers `ngram_embedding.safetensors`), `trellis`, or `bf16` |
 | `QWEN4_ENGRAM_RAM` | `auto` | Trellis Engram residency: `auto` (async `O_DIRECT` RAM preload for tables up to 12 GiB when host RAM fits, else S3-FIFO), `async`, `sync` (block until loaded), or `s3fifo` (read rows from the NVMe drive and cache them in RAM). A table that does not fit in the available RAM is always read from the drive. |
-| `QWEN4_ENGRAM_CACHE_MB` | `8192` | RAM cache limit of the `s3fifo` mode |
+| `QWEN4_ENGRAM_CACHE_MB` | `8192` | RAM cache limit, in MiB, of the `s3fifo` mode. Use at least 256: in a smaller cache the rows read ahead for a 2048-token prefill chunk evict each other. |
 | `QWEN4_MTP_TARGET_K` | `auto` | Speculative draft depth: `auto` (adaptive EMA `1..3`) or fixed `1`, `2`, `3` |
 | `QWEN4_MTP_SHORTLIST` | `128` | Number of 128-token blocks to rescore per draft. Set to `0` for full-vocabulary drafts. The index is skipped with `--no-speculative`, unsupported heads or insufficient VRAM. |
 | `QWEN4_MTP_CASE1_RECOVERY` | `1` | Keep accepted rows after a rejection (`1`, about 4.4 MiB extra VRAM) or roll back and replay them (`0`) |
@@ -152,8 +152,9 @@ the expert kernels, the GPU resolver (`src/kernels/expert_cache.hip`, host side 
 `src/model/expert_store.cpp`) exchanges every absent expert with the least recently used
 one of the same size in any layer. Prefill reads host-resident experts over PCIe and leaves
 the cache alone, since one 2048-token chunk uses most experts of a layer. The kernels can
-read either place, so the setting changes speed and memory but not the output. Loading
-stops with an error when the experts and the n-gram table do not fit in the available RAM.
+read either place, so the setting changes speed and memory but not the output. The n-gram
+table stays in RAM only if it fits next to the experts. Loading stops with an error when
+the experts and the RAM cache of that table do not fit either.
 
 The n-gram table can be a 4-bit (9.83 GiB) or an 8-bit (19.37 GiB) `exl3_ngram_trellis`;
 the loader reads the width from the file. With `QWEN4_ENGRAM_RAM=s3fifo` only the cache

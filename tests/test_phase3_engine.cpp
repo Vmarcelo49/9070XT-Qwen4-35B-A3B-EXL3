@@ -212,6 +212,7 @@ bool test_trellis_formats(const std::string& tmp_file, int bits) {
     }
     {
         // Prefill reads the rows of the next chunk ahead. The chunk must then be served from the cache.
+        setenv("QWEN4_ENGRAM_RAM", "s3fifo", 1);
         cfg.lru_cache_bytes = 256ULL << 20;
         TieredEngramStore store;
         store.init_trellis(tmp_file, kHeader, reinterpret_cast<const __half*>(bias.data()), rows, cfg);
@@ -219,6 +220,10 @@ bool test_trellis_formats(const std::string& tmp_file, int bits) {
         for (auto& v : t) v = static_cast<int32_t>(rng() % 5000);
         const bool cold = !store.try_stage_cached_batch(t.data(), t.data() + 1, t.data() + 2, M, d_out, stream);
         store.prewarm_window_async(t.data(), t.data() + 1, t.data() + 2, M);
+        // A cancelled request reads the counters while the worker may still be running.
+        const uint64_t reads = store.stats().nvme_reads;
+        store.wait_prefetch_submitted();
+        const bool settled = reads > 0 && store.stats().nvme_reads == reads;
         const bool warm = store.try_stage_cached_batch(t.data(), t.data() + 1, t.data() + 2, M, d_out, stream);
         HIP_CHECK(hipStreamSynchronize(stream));
         std::vector<uint16_t> got(static_cast<size_t>(M) * H * D), want(got.size());
@@ -229,7 +234,8 @@ bool test_trellis_formats(const std::string& tmp_file, int bits) {
             same &= std::abs(fp16_bits_to_f32(got[i]) - fp16_bits_to_f32(want[i])) <= 1e-3f;
         }
         std::printf("[ENGRAM_FORMAT] K=%d read-ahead of a full chunk %s\n", bits, cold && warm && same ? "PASS" : "FAIL");
-        ok &= cold && warm && same;
+        std::printf("[ENGRAM_FORMAT] K=%d counters wait for the read-ahead %s\n", bits, settled ? "PASS" : "FAIL");
+        ok &= cold && warm && same && settled;
     }
     if (previous) setenv("QWEN4_ENGRAM_RAM", saved.c_str(), 1);
     else unsetenv("QWEN4_ENGRAM_RAM");
@@ -237,6 +243,39 @@ bool test_trellis_formats(const std::string& tmp_file, int bits) {
     HIP_CHECK(hipStreamDestroy(stream));
     HIP_CHECK(hipFree(d_out));
     std::filesystem::remove(tmp_file);
+    return ok;
+}
+
+// Experts in host RAM next to the n-gram table (--expert-ram-mib): a setup that loads with some amount of free
+// RAM must also load with more. The table goes to disk while it does not fit next to the experts.
+bool test_trellis_ram_plan() {
+    const char* previous = std::getenv("QWEN4_ENGRAM_RAM");
+    const std::string saved = previous ? previous : "";
+    constexpr uint64_t kGiB = 1ull << 30, kRows = 160003584, kExperts = 3000ull << 20;
+    bool ok = true;
+    for (const char* mode : {"auto", "async", "sync", "s3fifo", "0", ""}) {
+        setenv("QWEN4_ENGRAM_RAM", mode, 1);
+        for (int bits : {4, 8}) {
+            EngramConfig cfg;
+            cfg.trellis_bits = bits;
+            cfg.lru_cache_bytes = 2 * kGiB;
+            const uint64_t table = kRows * engram_trellis_row_words(bits) * 2;
+            bool fits = false, in_ram = false, monotonic = true;
+            for (uint64_t available = 4 * kGiB; available <= 40 * kGiB; available += kGiB / 8) {
+                const uint64_t planned = TieredEngramStore::planned_trellis_ram_bytes(kRows, cfg, kExperts, available);
+                const bool now = available >= kExperts + planned + kHostReserveBytes;
+                monotonic &= (now || !fits) && (planned == table || !in_ram);
+                fits |= now;
+                in_ram |= planned == table;
+            }
+            const bool asked = std::string(mode) == "sync" || std::string(mode) == "async";
+            const bool never = std::string(mode) != "auto" && !asked;
+            ok &= monotonic && fits && (!asked || in_ram) && (!never || !in_ram);
+        }
+    }
+    if (previous) setenv("QWEN4_ENGRAM_RAM", saved.c_str(), 1);
+    else unsetenv("QWEN4_ENGRAM_RAM");
+    std::printf("[ENGRAM_PLAN] n-gram table and experts in host RAM, 4-40 GiB free: %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -309,6 +348,7 @@ int main() {
     const std::string tmp_engram = "build/test_engram.bin";
     bool ok = test_engram_uring_and_lru(tmp_engram);
     ok &= test_trellis_preload(tmp_engram);
+    ok &= test_trellis_ram_plan();
     ok &= test_trellis_formats("build/test_engram_trellis.bin", 4);
     ok &= test_trellis_formats("build/test_engram_trellis.bin", 8);
 

@@ -102,7 +102,7 @@ void ExpertStore::init(int layers, int experts, std::vector<ExpertShape> shapes,
     if (available != 0 && available < host_u32_ * 4 + pending_host_bytes + kHostReserveBytes) {
         char msg[320];
         std::snprintf(msg, sizeof(msg), "--expert-ram-mib: %.2f GiB of experts do not fit in host RAM (%.2f GiB available, "
-                      "%.2f GiB still needed by the n-gram table, 2 GiB kept free). QWEN4_ENGRAM_RAM=s3fifo reads that table from disk instead",
+                      "%.2f GiB still needed by the n-gram table, 2 GiB kept free). A smaller QWEN4_ENGRAM_CACHE_MB needs less",
                       host_u32_ * 4 / kGiB, available / kGiB, pending_host_bytes / kGiB);
         release();
         throw std::runtime_error(msg);

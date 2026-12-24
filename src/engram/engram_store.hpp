@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/host_memory.hpp"
 #include "core/prefill.hpp"
 
 #include <hip/hip_runtime.h>
@@ -196,8 +197,10 @@ public:
                       uint64_t total_rows,
                       const EngramConfig& cfg = {});
 
-    // Host RAM a trellis table of total_rows will hold under the current QWEN4_ENGRAM_RAM mode.
-    static uint64_t planned_trellis_ram_bytes(uint64_t total_rows, const EngramConfig& cfg);
+    // Host RAM a trellis table of total_rows will hold under the current QWEN4_ENGRAM_RAM mode, when
+    // something else takes extra_host_bytes of the available RAM first.
+    static uint64_t planned_trellis_ram_bytes(uint64_t total_rows, const EngramConfig& cfg, uint64_t extra_host_bytes = 0,
+                                              uint64_t available = host_available_bytes());
 
     bool is_trellis_mode() const { return trellis_mode_; }
     bool is_full_ram_mode() const { return trellis_full_ram_; }
@@ -239,8 +242,9 @@ public:
     // Wait for the CPU worker to finish submitting the async DMA (before hipStreamWaitEvent).
     void wait_prefetch_submitted();
 
-    EngramStats stats() const { return stats_; }
-    void reset_stats() { stats_ = {}; }
+    // The worker updates the counters, so both wait for its current job (a cancelled prefill leaves one behind).
+    EngramStats stats() { wait_prefetch_submitted(); return stats_; }
+    void reset_stats() { wait_prefetch_submitted(); stats_ = {}; }
 
 private:
     struct TrellisRowLoc {

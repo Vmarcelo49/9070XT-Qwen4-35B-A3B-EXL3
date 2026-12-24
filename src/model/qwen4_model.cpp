@@ -1324,15 +1324,9 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     size_t engram_row_words = 0;
     std::vector<uint16_t> engram_head_bias_copy;
 
-    // QWEN4_ENGRAM_CACHE_MB: optional size of the streamed (non full-RAM) S3-FIFO cache; default 8 GiB.
-    size_t engram_cache_bytes = 8ULL << 30;
-    if (const char* cm = std::getenv("QWEN4_ENGRAM_CACHE_MB")) {
-        const long long mb = std::atoll(cm);
-        if (mb > 0) engram_cache_bytes = static_cast<size_t>(mb) << 20;
-    }
+    engram_cfg.lru_cache_bytes = static_cast<size_t>(cfg_.engram_cache_mib) << 20;
 
     if (use_trellis_engram) {
-        engram_cfg.lru_cache_bytes = engram_cache_bytes;
         auto load_i64_meta = [&](const char* a, const char* b, void* dst, size_t bytes) {
             if (const TensorMeta* m = repo.find(ple_emb + a)) {
                 std::memcpy(dst, repo.data_ptr(*m), bytes);
@@ -1372,7 +1366,6 @@ void Qwen4DecodeEngine::load_from_checkpoint(
             }
         }
     } else {
-        engram_cfg.lru_cache_bytes = engram_cache_bytes;
         engram_file_path = (fs::path(model_dir) / "engram.bin").string();
         const size_t entry_bytes = 128u * sizeof(uint16_t);
         if (!fs::exists(engram_file_path)) {
@@ -1452,11 +1445,13 @@ void Qwen4DecodeEngine::load_from_checkpoint(
                                   static_cast<uint32_t>(trellis_words(I, D, down[e]) / 2), gate[e], down[e]});
             }
         }
-        // The n-gram table is loaded after the layers.
+        // The n-gram table is loaded after the layers and stays in RAM only if it fits next to the experts.
+        // 256 MiB absorb the rounding of their budget and what other processes take between the two checks.
+        const size_t expert_bytes = static_cast<size_t>(cfg_.expert_ram_mib) << 20;
         const uint64_t pending = use_trellis_engram
-            ? TieredEngramStore::planned_trellis_ram_bytes(engram_total_rows, engram_cfg)
+            ? TieredEngramStore::planned_trellis_ram_bytes(engram_total_rows, engram_cfg, expert_bytes + (256u << 20))
             : std::min<uint64_t>(engram_total_rows * 256, engram_cfg.lru_cache_bytes);
-        expert_store_.init(cfg_.num_layers, E, std::move(shapes), static_cast<size_t>(cfg_.expert_ram_mib) << 20, pending);
+        expert_store_.init(cfg_.num_layers, E, std::move(shapes), expert_bytes, pending);
     }
 
     // store_layer >= 0: the trellis data goes to expert_store_, which may keep it in host RAM.
@@ -1871,9 +1866,10 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         } else {
             owned_engram_->init(engram_file_path, engram_total_rows, engram_cfg);
             engram_ = owned_engram_.get();
-            std::printf("[LOADER] Mounted TieredEngramStore (Qwen4 exact 16x128 concat): %llu rows (%.2f GB NVMe + 8 GiB S3-FIFO)\n",
+            std::printf("[LOADER] Mounted TieredEngramStore (Qwen4 exact 16x128 concat): %llu rows (%.2f GB NVMe + %.2f GiB S3-FIFO)\n",
                         static_cast<unsigned long long>(engram_total_rows),
-                        static_cast<double>(engram_total_rows * 128ULL * 2ULL) / 1e9);
+                        static_cast<double>(engram_total_rows * 128ULL * 2ULL) / 1e9,
+                        static_cast<double>(engram_cfg.lru_cache_bytes) / 1073741824.0);
         }
     }
 

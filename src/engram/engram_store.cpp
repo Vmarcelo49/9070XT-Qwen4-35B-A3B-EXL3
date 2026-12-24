@@ -421,10 +421,17 @@ void TieredEngramStore::init(
 
 namespace {
 
+struct TrellisRamPlan {
+    bool full = false;       // hold the whole table in RAM
+    bool wait_sync = false;  // and block until it is loaded
+    bool refused = false;    // QWEN4_ENGRAM_RAM asked for that, but the table does not fit
+};
+
 // Chooses between 100% RAM-resident direct mode (zero S3-FIFO / zero hash / 100% unified HIP Graph)
 // and bounded S3-FIFO mode (NVMe reads) based on QWEN4_ENGRAM_RAM and physical host RAM. A table that does
 // not fit in the available RAM is never made resident: filling it would push the whole machine into swap.
-bool want_full_trellis_ram(uint64_t total_trellis_bytes, bool& wait_sync) {
+// extra_host_bytes: host RAM something else is about to take. available: 0 when unknown.
+TrellisRamPlan plan_trellis_ram(uint64_t total_trellis_bytes, uint64_t extra_host_bytes, uint64_t available) {
     std::string ram_mode = "auto";
     if (const char* env_ram = std::getenv("QWEN4_ENGRAM_RAM")) {
         ram_mode = env_ram;
@@ -435,29 +442,20 @@ bool want_full_trellis_ram(uint64_t total_trellis_bytes, bool& wait_sync) {
         ? (static_cast<uint64_t>(phys_pages) * static_cast<uint64_t>(page_sz))
         : 0ULL;
 
-    bool want_full_ram = false;
-    wait_sync = false;
-    if (ram_mode == "sync") {
-        want_full_ram = true;
-        wait_sync = true;
-    } else if (ram_mode == "async" || ram_mode == "1" || ram_mode == "true") {
-        want_full_ram = true;
-    } else if (ram_mode == "auto") {
-        want_full_ram = (total_ram_bytes >= (18ULL << 30)) && (total_trellis_bytes <= (12ULL << 30));
-    }
-    const uint64_t available = host_available_bytes();
-    if (want_full_ram && available != 0 && available < total_trellis_bytes + kHostReserveBytes) {
-        want_full_ram = wait_sync = false;
-    }
-    return want_full_ram;
+    const bool sync = ram_mode == "sync";
+    const bool asked = sync || ram_mode == "async" || ram_mode == "1" || ram_mode == "true";
+    const bool wanted = asked || (ram_mode == "auto" && total_ram_bytes >= (18ULL << 30) &&
+                                  total_trellis_bytes <= (12ULL << 30));
+    const bool fits = available == 0 || available >= total_trellis_bytes + extra_host_bytes + kHostReserveBytes;
+    return {wanted && fits, sync && fits, asked && !fits};
 }
 
 }  // namespace
 
-uint64_t TieredEngramStore::planned_trellis_ram_bytes(uint64_t total_rows, const EngramConfig& cfg) {
+uint64_t TieredEngramStore::planned_trellis_ram_bytes(uint64_t total_rows, const EngramConfig& cfg,
+                                                      uint64_t extra_host_bytes, uint64_t available) {
     const uint64_t bytes = total_rows * engram_trellis_row_words(cfg.trellis_bits) * sizeof(uint16_t);
-    bool wait_sync = false;
-    return want_full_trellis_ram(bytes, wait_sync) ? bytes : std::min<uint64_t>(bytes, cfg.lru_cache_bytes);
+    return plan_trellis_ram(bytes, extra_host_bytes, available).full ? bytes : std::min<uint64_t>(bytes, cfg.lru_cache_bytes);
 }
 
 void TieredEngramStore::init_trellis(
@@ -502,8 +500,9 @@ void TieredEngramStore::init_trellis(
     HIP_CHECK(hipMalloc(&d_trellis_buf_, staging_words * sizeof(uint16_t)));
 
     const uint64_t total_trellis_bytes = total_rows_ * static_cast<uint64_t>(trellis_row_bytes_);
-    bool wait_sync = false;
-    if (want_full_trellis_ram(total_trellis_bytes, wait_sync)) {
+    const uint64_t available = host_available_bytes();
+    const TrellisRamPlan plan = plan_trellis_ram(total_trellis_bytes, 0, available);
+    if (plan.full) {
         trellis_full_ram_ = true;
         trellis_ram_pad_ = static_cast<size_t>(trellis_file_offset_ & 4095ULL);
         const uint64_t aligned_file_start = trellis_file_offset_ - trellis_ram_pad_;
@@ -590,7 +589,7 @@ void TieredEngramStore::init_trellis(
                 ::close(fd);
             });
         }
-        if (wait_sync) {
+        if (plan.wait_sync) {
             for (auto& th : preloaders_) {
                 if (th.joinable()) th.join();
             }
@@ -599,10 +598,10 @@ void TieredEngramStore::init_trellis(
         return;
     }
 
-    if (const char* mode = std::getenv("QWEN4_ENGRAM_RAM"); mode && std::string(mode) != "s3fifo" && std::string(mode) != "auto") {
+    if (plan.refused) {
         std::printf("[ENGRAM] QWEN4_ENGRAM_RAM=%s ignored: the %.2f GiB table does not fit in the available RAM (%.2f GiB). "
-                    "Reading it from disk.\n", mode, static_cast<double>(total_trellis_bytes) / 1073741824.0,
-                    static_cast<double>(host_available_bytes()) / 1073741824.0);
+                    "Reading it from disk.\n", std::getenv("QWEN4_ENGRAM_RAM"),
+                    static_cast<double>(total_trellis_bytes) / 1073741824.0, static_cast<double>(available) / 1073741824.0);
     }
     scratch_trellis_locs_.resize(static_cast<size_t>(kMaxBatchM) * kMaxHeads);
     init_s3fifo_and_worker();
@@ -1727,7 +1726,7 @@ void TieredEngramStore::worker_loop() {
             std::lock_guard<std::mutex> lk(mu_);
             job_done_ = true;
         }
-        cv_done_.notify_one();
+        cv_done_.notify_all();
     }
 }
 
