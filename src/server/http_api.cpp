@@ -121,6 +121,7 @@ const char* tier_to_str(PrefixMatchResult::Tier t) {
     switch (t) {
         case PrefixMatchResult::Tier::Tier0LiveGpu:  return "tier0_live_gpu";
         case PrefixMatchResult::Tier::Tier1Snapshot: return "tier1_snapshot";
+        case PrefixMatchResult::Tier::Tier2Disk:     return "tier2_disk";
         default:                                     return "miss";
     }
 }
@@ -2143,12 +2144,13 @@ void HttpApiServer::handle_connection(int cli) {
             std::snprintf(head_buf, sizeof(head_buf),
                           "{\"status\":\"ok\",\"gpu\":\"gfx1201\",\"tokenizer\":%s,"
                           "\"vision_enabled\":%s,\"vram_free_gib\":%.2f,\"vram_total_gib\":%.2f,"
-                          "\"prefix_cache_enabled\":%s,\"prefix_token_hit_rate_pct\":%.2f,"
+                          "\"prefix_cache_enabled\":%s,\"disk_cache_enabled\":%s,\"prefix_token_hit_rate_pct\":%.2f,"
                           "\"engram_hit_rate_pct\":%.2f",
                           tokenizer_.is_loaded() ? "true" : "false",
                           cfg_.vision_enabled ? "true" : "false",
                           free_b / 1073741824.0, total_b / 1073741824.0,
                           cfg_.use_prefix_cache ? "true" : "false",
+                          engine_.has_prefix_disk_cache() ? "true" : "false",
                           pcs.token_hit_rate(),
                           es.hit_rate());
             std::string body = head_buf;
@@ -2199,6 +2201,12 @@ void HttpApiServer::handle_connection(int cli) {
             const double avg_restore = pcs.tier1_snapshot_hits
                 ? (pcs.total_restore_ms / static_cast<double>(pcs.tier1_snapshot_hits))
                 : 0.0;
+            const double avg_disk_restore = pcs.tier2_disk_hits
+                ? (pcs.total_disk_restore_ms / static_cast<double>(pcs.tier2_disk_hits))
+                : 0.0;
+            const double avg_disk_save = pcs.disk_snapshots_saved
+                ? (pcs.total_disk_save_ms / static_cast<double>(pcs.disk_snapshots_saved))
+                : 0.0;
             const double avg_nvme_us = es.nvme_reads
                 ? (es.total_nvme_us / static_cast<double>(es.nvme_reads))
                 : 0.0;
@@ -2212,10 +2220,12 @@ void HttpApiServer::handle_connection(int cli) {
                 << "\"avg_decode_tok_s\":" << avg_tok_s << ","
                 << "\"prefix_cache\":{"
                 <<   "\"enabled\":" << (cfg_.use_prefix_cache ? "true" : "false") << ","
+                <<   "\"disk_cache_enabled\":" << (engine_.has_prefix_disk_cache() ? "true" : "false") << ","
                 <<   "\"total_requests\":" << pcs.total_requests << ","
                 <<   "\"prefix_hits\":" << pcs.prefix_hits << ","
                 <<   "\"tier0_live_hits\":" << pcs.tier0_live_hits << ","
                 <<   "\"tier1_snapshot_hits\":" << pcs.tier1_snapshot_hits << ","
+                <<   "\"tier2_disk_hits\":" << pcs.tier2_disk_hits << ","
                 <<   "\"exact_prompt_hits\":" << pcs.exact_prompt_hits << ","
                 <<   "\"effort_switch_hits\":" << pcs.effort_switch_hits << ","
                 <<   "\"continuation_replays\":" << pcs.continuation_replays << ","
@@ -2227,10 +2237,19 @@ void HttpApiServer::handle_connection(int cli) {
                 <<   "\"max_snapshots\":" << pcs.max_snapshots << ","
                 <<   "\"snapshots_saved\":" << pcs.snapshots_saved << ","
                 <<   "\"snapshots_evicted\":" << pcs.snapshots_evicted << ","
+                <<   "\"disk_snapshots_active\":" << pcs.disk_snapshots_active << ","
+                <<   "\"disk_snapshots_saved\":" << pcs.disk_snapshots_saved << ","
+                <<   "\"disk_snapshots_evicted\":" << pcs.disk_snapshots_evicted << ","
+                <<   "\"disk_superblocks_active\":" << pcs.disk_superblocks_active << ","
+                <<   "\"disk_bytes_used\":" << pcs.disk_bytes_used << ","
+                <<   "\"disk_bytes_max\":" << pcs.disk_bytes_max << ","
+                <<   "\"disk_corruption_fallbacks\":" << pcs.disk_corruption_fallbacks << ","
                 <<   "\"cow_page_copies\":" << pcs.cow_page_copies << ","
                 <<   "\"kv_pages_used\":" << pcs.kv_pages_used << ","
                 <<   "\"kv_pages_total\":" << pcs.kv_pages_total << ","
-                <<   "\"avg_restore_ms\":" << avg_restore
+                <<   "\"avg_restore_ms\":" << avg_restore << ","
+                <<   "\"avg_disk_restore_ms\":" << avg_disk_restore << ","
+                <<   "\"avg_disk_save_ms\":" << avg_disk_save
                 << "},"
                 << "\"engram_cache\":{"
                 <<   "\"enabled\":" << (snapshot.has_engram ? "true" : "false") << ","

@@ -697,12 +697,47 @@ void Qwen4DecodeEngine::restore_identity_page_table() {
     page_table_is_identity_ = true;
 }
 
+static std::string compute_model_fingerprint(const std::string& model_dir, const Qwen4ModelConfig& cfg) {
+    namespace fs = std::filesystem;
+    std::string id_part = "synthetic";
+    if (!model_dir.empty()) {
+        std::error_code ec;
+        fs::path canon = fs::weakly_canonical(model_dir, ec);
+        std::string dir_str = ec ? model_dir : canon.string();
+        uint64_t idx_size = 0;
+        int64_t idx_mtime = 0;
+        fs::path idx_path = fs::path(dir_str) / "model.safetensors.index.json";
+        if (fs::is_regular_file(idx_path, ec)) {
+            idx_size = static_cast<uint64_t>(fs::file_size(idx_path, ec));
+            auto mt = fs::last_write_time(idx_path, ec);
+            if (!ec) {
+                idx_mtime = static_cast<int64_t>(
+                    std::chrono::duration_cast<std::chrono::seconds>(mt.time_since_epoch()).count());
+            }
+        }
+        id_part = dir_str + "|idx=" + std::to_string(idx_size) + ":" + std::to_string(idx_mtime);
+    }
+    // Intentionally excludes runtime memory knobs (max_seq_len, kv_host_layers, kv_resident_tokens,
+    // expert_ram_mib, max_decode_batch) so checkpoints survive memory-mode reconfigurations.
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  "|L=%d|fa=%d|D=%d|V=%d|ple=%d|pt=%d|kvh=%d|hd=%d|ihd=%d|icr=%d|theta=%.6g|eps=%.6g",
+                  cfg.num_layers, cfg.full_attention_interval, cfg.hidden_size, cfg.vocab_size,
+                  cfg.ple_layer_id, cfg.qsa.page_tokens, cfg.qsa.num_kv_heads, cfg.qsa.head_dim,
+                  cfg.qsa.indexer_head_dim, cfg.qsa.indexer_compress_ratio,
+                  cfg.rope_theta, cfg.rms_eps);
+    return id_part + buf;
+}
+
 void Qwen4DecodeEngine::init_synthetic_40layer(
     const Qwen4ModelConfig& cfg,
     TieredEngramStore* engram_store)
 {
     free_all();
     cfg_ = cfg;
+    if (cfg_.prefix_cache.model_fingerprint.empty()) {
+        cfg_.prefix_cache.model_fingerprint = compute_model_fingerprint("", cfg_);
+    }
     engram_ = engram_store;
     allocate_runtime_buffers();
 
@@ -1183,6 +1218,9 @@ void Qwen4DecodeEngine::load_from_checkpoint(
 {
     free_all();
     cfg_ = cfg;
+    if (cfg_.prefix_cache.model_fingerprint.empty()) {
+        cfg_.prefix_cache.model_fingerprint = compute_model_fingerprint(model_dir, cfg_);
+    }
     owned_repo_ = std::make_unique<SafetensorsRepo>();
     owned_repo_->open(model_dir);
     const SafetensorsRepo& repo = *owned_repo_;
@@ -2969,11 +3007,11 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
         active_rope_delta_ = 0;
     }
 
-    const int max_total_tokens = static_cast<int>(exec_ids.size() + reserved);
+    int max_total_tokens = static_cast<int>(exec_ids.size() + reserved);
     if (lane) page_table_is_identity_ = false;
 
     // Step-0 </think> suppression guard ONLY when splicing onto a raw "off"-rooted cache entry
-    const int32_t step0_suppress_tok =
+    int32_t step0_suppress_tok =
         (reconciled.effort_spliced && reconciled.root_was_off && reconciled.target_effort_code > 0)
             ? 248069  // </think>
             : -1;
@@ -3022,7 +3060,25 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
         }
 
         match.replay_complete = false;
-        prefix_cache_.restore(match, prompt_ids.size(), d_recurrent_slab_, d_page_table_, compute_stream_);
+        const bool restored_ok =
+            prefix_cache_.restore(match, prompt_ids.size(), d_recurrent_slab_, d_page_table_, compute_stream_);
+        if (!restored_ok && reconciled.effort_spliced) {
+            // Tier-2 corruption fallback: revert spliced sequence back to unspliced original prompt
+            reconciled.effective_ids = *cache_prompt_ptr;
+            reconciled.effort_spliced = false;
+            reconciled.logical_cached_tokens = 0;
+            real_exec_buf = prompt_ids;
+            if (!opts.visual_spans.empty()) {
+                for (size_t s = 0; s < opts.visual_spans.size(); ++s) {
+                    exec_span_starts[s] = opts.visual_spans[s].start_pos;
+                }
+                compute_mrope_positions(exec_ids, opts.visual_spans,
+                                        active_pos_ids_3d_, active_rope_delta_, &exec_span_starts);
+            }
+            res.effort_spliced = false;
+            max_total_tokens = static_cast<int>(exec_ids.size() + reserved);
+            step0_suppress_tok = -1;
+        }
         start_pos = match.matched_tokens;
         res.cached_tokens = reconciled.effort_spliced
             ? std::min(prompt_ids.size(), reconciled.logical_cached_tokens)
@@ -3439,7 +3495,8 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                                         /*is_priority_boundary=*/false,
                                         /*has_next_tok=*/is_deterministic, next_tok,
                                         compute_stream_, is_deterministic,
-                                        d_recurrent_backup_, dma_stream_);
+                                        d_recurrent_backup_, dma_stream_,
+                                        /*allow_disk_persist=*/true);
         }
     }
 
@@ -4066,7 +4123,8 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                 prefix_cache_.save_snapshot(cache_live_seq.data(), cache_live_seq.size(), d_recurrent_slab_,
                                             /*is_priority_boundary=*/hit_stop_token,
                                             live_has_next, live_next, compute_stream_, is_deterministic,
-                                            d_recurrent_backup_, dma_stream_);
+                                            d_recurrent_backup_, dma_stream_,
+                                            /*allow_disk_persist=*/true);
             }
             prefix_cache_.set_live_state(std::move(cache_live_seq), live_has_next, live_next,
                                          is_deterministic, cache_exec_ids.size());

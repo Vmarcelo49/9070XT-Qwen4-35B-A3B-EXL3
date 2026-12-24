@@ -265,7 +265,13 @@ public:
     // Telemetry & cache controls
     PrefixCacheStats prefix_cache_stats() const { return prefix_cache_.stats(); }
     void reset_prefix_cache_stats() { prefix_cache_.reset_stats(); }
-    void clear_prefix_cache() { prefix_cache_.clear_all(); }
+    void clear_prefix_cache(bool clear_disk = false) { prefix_cache_.clear_all(clear_disk); }
+    void clear_prefix_cache_ram_only() { prefix_cache_.clear_ram_only(); }
+    void set_prefix_disk_scope(const std::string& scope, bool enabled, const std::string& base_dir = {}) {
+        prefix_cache_.set_disk_scope(scope, enabled, base_dir);
+    }
+    void wait_prefix_disk_idle() { prefix_cache_.wait_disk_idle(); }
+    bool has_prefix_disk_cache() const { return prefix_cache_.has_disk_store(); }
     EngramStats engram_stats() const { return engram_ ? engram_->stats() : EngramStats{}; }
     bool has_engram() const { return engram_ != nullptr; }
     uint64_t hip_graph_captures() const { return hip_graph_captures_; }

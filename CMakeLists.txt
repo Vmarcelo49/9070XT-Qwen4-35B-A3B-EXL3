@@ -35,6 +35,7 @@ add_library(qwen4_engine STATIC
     src/loader/checkpoint_loader.cpp
     src/tokenizer/bpe_tokenizer.cpp
     src/engram/engram_store.cpp
+    src/cache/disk_prefix_store.cpp
     src/cache/prefix_cache.cpp
     src/model/qwen4_model.cpp
     src/model/kv_stream.cpp
@@ -142,6 +143,11 @@ target_compile_options(test_tokenizer_and_loader PRIVATE -O3 -march=native -Wall
 add_executable(test_api_cache_perf tests/test_api_cache_perf.cpp)
 target_link_libraries(test_api_cache_perf PRIVATE qwen4_engine)
 target_compile_options(test_api_cache_perf PRIVATE -O3 -march=native -Wall -Wextra)
+
+# Tier-2 NVMe SSD Prefix & Recurrent Checkpoint Cache Gate Suite
+add_executable(test_disk_prefix_cache tests/test_disk_prefix_cache.cpp)
+target_link_libraries(test_disk_prefix_cache PRIVATE qwen4_engine)
+target_compile_options(test_disk_prefix_cache PRIVATE -O3 -march=native -Wall -Wextra)
 
 # Qwen4 Vision Multimodal & ViT Pipeline Suite
 add_executable(test_vision_multimodal tests/test_vision_multimodal.cpp)

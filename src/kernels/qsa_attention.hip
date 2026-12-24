@@ -2796,6 +2796,142 @@ void kv_copy_page_all_layers_kernel(
     }
 }
 
+__device__ __forceinline__ void copy_bytes_vec(uint8_t* dst, const uint8_t* src, size_t bytes, int tid, int stride) {
+    if (bytes == 0) return;
+    if (((bytes & 15u) == 0u) &&
+        (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u)) {
+        const size_t n_u4 = bytes >> 4;
+        uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
+        const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(src);
+        for (size_t i = static_cast<size_t>(tid); i < n_u4; i += static_cast<size_t>(stride)) {
+            d4[i] = s4[i];
+        }
+    } else if (((bytes & 1u) == 0u) &&
+               (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 1u) == 0u)) {
+        const size_t n_u2 = bytes >> 1;
+        uint16_t* __restrict__ d2 = reinterpret_cast<uint16_t*>(dst);
+        const uint16_t* __restrict__ s2 = reinterpret_cast<const uint16_t*>(src);
+        for (size_t i = static_cast<size_t>(tid); i < n_u2; i += static_cast<size_t>(stride)) {
+            d2[i] = s2[i];
+        }
+    } else {
+        for (size_t i = static_cast<size_t>(tid); i < bytes; i += static_cast<size_t>(stride)) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+__device__ __forceinline__ void zero_bytes_vec(uint8_t* dst, size_t bytes, int tid, int stride) {
+    if (bytes == 0) return;
+    if (((bytes & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
+        const size_t n_u4 = bytes >> 4;
+        uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        for (size_t i = static_cast<size_t>(tid); i < n_u4; i += static_cast<size_t>(stride)) {
+            d4[i] = z;
+        }
+    } else {
+        for (size_t i = static_cast<size_t>(tid); i < bytes; i += static_cast<size_t>(stride)) {
+            dst[i] = 0;
+        }
+    }
+}
+
+__global__ void kv_gather_pages_all_layers_kernel(
+    Int4Group32* const* __restrict__ d_k_ptrs,
+    Int4Group32* const* __restrict__ d_v_ptrs,
+    Int8Vec128* const* __restrict__ d_idx_ptrs,
+    const int32_t* __restrict__ d_phys_pages,
+    int num_pages,
+    int num_layers,
+    size_t kv_page_bytes,
+    int idx_blocks_per_page,
+    uint8_t* __restrict__ d_packed_out)
+{
+    const int p = blockIdx.x;
+    const int layer = blockIdx.y;
+    if (p >= num_pages || layer >= num_layers) return;
+    const int32_t phys = d_phys_pages[p];
+    if (phys < 0) return;
+
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+    const size_t idx_bytes = (d_idx_ptrs != nullptr && idx_blocks_per_page > 0)
+        ? (static_cast<size_t>(idx_blocks_per_page) * sizeof(Int8Vec128))
+        : 0u;
+    const size_t layer_page_stride = 2u * kv_page_bytes + idx_bytes;
+    uint8_t* slot_base = d_packed_out +
+        (static_cast<size_t>(p) * static_cast<size_t>(num_layers) + static_cast<size_t>(layer)) *
+        layer_page_stride;
+
+    const size_t page_off = static_cast<size_t>(phys) * kv_page_bytes;
+    if (kv_page_bytes > 0) {
+        const uint8_t* k_base = reinterpret_cast<const uint8_t*>(d_k_ptrs[layer]);
+        const uint8_t* v_base = reinterpret_cast<const uint8_t*>(d_v_ptrs[layer]);
+        if (k_base) copy_bytes_vec(slot_base, k_base + page_off, kv_page_bytes, tid, stride);
+        else zero_bytes_vec(slot_base, kv_page_bytes, tid, stride);
+        if (v_base) copy_bytes_vec(slot_base + kv_page_bytes, v_base + page_off, kv_page_bytes, tid, stride);
+        else zero_bytes_vec(slot_base + kv_page_bytes, kv_page_bytes, tid, stride);
+    }
+
+    if (idx_bytes > 0) {
+        uint8_t* idx_dst = slot_base + 2u * kv_page_bytes;
+        const Int8Vec128* idx_base = d_idx_ptrs[layer];
+        if (idx_base) {
+            const uint8_t* idx_src = reinterpret_cast<const uint8_t*>(
+                idx_base + static_cast<size_t>(phys) * static_cast<size_t>(idx_blocks_per_page));
+            copy_bytes_vec(idx_dst, idx_src, idx_bytes, tid, stride);
+        } else {
+            zero_bytes_vec(idx_dst, idx_bytes, tid, stride);
+        }
+    }
+}
+
+__global__ void kv_scatter_pages_all_layers_kernel(
+    Int4Group32* const* __restrict__ d_k_ptrs,
+    Int4Group32* const* __restrict__ d_v_ptrs,
+    Int8Vec128* const* __restrict__ d_idx_ptrs,
+    const int32_t* __restrict__ d_phys_pages,
+    int num_pages,
+    int num_layers,
+    size_t kv_page_bytes,
+    int idx_blocks_per_page,
+    const uint8_t* __restrict__ d_packed_in)
+{
+    const int p = blockIdx.x;
+    const int layer = blockIdx.y;
+    if (p >= num_pages || layer >= num_layers) return;
+    const int32_t phys = d_phys_pages[p];
+    if (phys < 0) return;
+
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+    const size_t idx_bytes = (d_idx_ptrs != nullptr && idx_blocks_per_page > 0)
+        ? (static_cast<size_t>(idx_blocks_per_page) * sizeof(Int8Vec128))
+        : 0u;
+    const size_t layer_page_stride = 2u * kv_page_bytes + idx_bytes;
+    const uint8_t* slot_base = d_packed_in +
+        (static_cast<size_t>(p) * static_cast<size_t>(num_layers) + static_cast<size_t>(layer)) *
+        layer_page_stride;
+
+    const size_t page_off = static_cast<size_t>(phys) * kv_page_bytes;
+    if (kv_page_bytes > 0) {
+        uint8_t* k_base = reinterpret_cast<uint8_t*>(d_k_ptrs[layer]);
+        uint8_t* v_base = reinterpret_cast<uint8_t*>(d_v_ptrs[layer]);
+        if (k_base) copy_bytes_vec(k_base + page_off, slot_base, kv_page_bytes, tid, stride);
+        if (v_base) copy_bytes_vec(v_base + page_off, slot_base + kv_page_bytes, kv_page_bytes, tid, stride);
+    }
+
+    if (idx_bytes > 0) {
+        Int8Vec128* idx_base = d_idx_ptrs[layer];
+        if (idx_base) {
+            uint8_t* idx_dst = reinterpret_cast<uint8_t*>(
+                idx_base + static_cast<size_t>(phys) * static_cast<size_t>(idx_blocks_per_page));
+            copy_bytes_vec(idx_dst, slot_base + 2u * kv_page_bytes, idx_bytes, tid, stride);
+        }
+    }
+}
+
 }  // namespace
 
 void kv_cache_append_int4(
@@ -3342,6 +3478,48 @@ void kv_copy_page_all_layers_gpu(
     kv_copy_page_all_layers_kernel<<<dim3(num_layers), dim3(256), 0, stream>>>(
         d_k_ptrs, d_v_ptrs, d_idx_ptrs, num_layers, src_phys, dst_phys,
         kv_page_bytes, idx_blocks_per_page);
+    HIP_CHECK(hipGetLastError());
+}
+
+void kv_gather_pages_all_layers_gpu(
+    Int4Group32* const* d_k_ptrs,
+    Int4Group32* const* d_v_ptrs,
+    Int8Vec128* const* d_idx_ptrs,
+    const int32_t* d_phys_pages,
+    int num_pages,
+    int num_layers,
+    size_t kv_page_bytes,
+    int idx_blocks_per_page,
+    uint8_t* d_packed_out,
+    hipStream_t stream)
+{
+    if (num_pages <= 0 || num_layers <= 0 || !d_k_ptrs || !d_v_ptrs || !d_phys_pages || !d_packed_out) {
+        return;
+    }
+    kv_gather_pages_all_layers_kernel<<<dim3(num_pages, num_layers), dim3(256), 0, stream>>>(
+        d_k_ptrs, d_v_ptrs, d_idx_ptrs, d_phys_pages, num_pages, num_layers,
+        kv_page_bytes, idx_blocks_per_page, d_packed_out);
+    HIP_CHECK(hipGetLastError());
+}
+
+void kv_scatter_pages_all_layers_gpu(
+    Int4Group32* const* d_k_ptrs,
+    Int4Group32* const* d_v_ptrs,
+    Int8Vec128* const* d_idx_ptrs,
+    const int32_t* d_phys_pages,
+    int num_pages,
+    int num_layers,
+    size_t kv_page_bytes,
+    int idx_blocks_per_page,
+    const uint8_t* d_packed_in,
+    hipStream_t stream)
+{
+    if (num_pages <= 0 || num_layers <= 0 || !d_k_ptrs || !d_v_ptrs || !d_phys_pages || !d_packed_in) {
+        return;
+    }
+    kv_scatter_pages_all_layers_kernel<<<dim3(num_pages, num_layers), dim3(256), 0, stream>>>(
+        d_k_ptrs, d_v_ptrs, d_idx_ptrs, d_phys_pages, num_pages, num_layers,
+        kv_page_bytes, idx_blocks_per_page, d_packed_in);
     HIP_CHECK(hipGetLastError());
 }
 

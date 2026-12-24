@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 #include <tuple>
 
@@ -103,8 +104,189 @@ void HybridPrefixCache::wait_pending_snapshot_dma() {
     }
 }
 
+void HybridPrefixCache::wait_disk_idle() {
+    if (disk_store_) {
+        disk_store_->wait_write_idle();
+    }
+}
+
+size_t HybridPrefixCache::pages_needed_for(size_t len) const {
+    if (page_tokens_ <= 0 || len == 0) return 0;
+    return (len + static_cast<size_t>(page_tokens_) - 1) / static_cast<size_t>(page_tokens_);
+}
+
+void HybridPrefixCache::mount_disk_store(const std::string& dir) {
+    unmount_disk_store();
+    if (dir.empty() || !cfg_.enabled || full_k_pages_.empty() ||
+        !d_k_layer_ptrs_ || !d_v_layer_ptrs_) {
+        return;
+    }
+    DiskStoreConfig dcfg;
+    dcfg.dir = dir;
+    dcfg.max_bytes = cfg_.disk_cache_max_bytes;
+    dcfg.model_fingerprint = cfg_.model_fingerprint;
+    dcfg.num_kv_layers = static_cast<int>(full_k_pages_.size());
+    dcfg.page_tokens = page_tokens_;
+    dcfg.recurrent_slab_bytes = recurrent_slab_bytes_;
+    dcfg.kv_page_bytes_per_layer = kv_page_bytes_per_layer_;
+    dcfg.idx_blocks_per_page = (d_idx_layer_ptrs_ != nullptr && page_tokens_ >= 4) ? (page_tokens_ / 4) : 0;
+    dcfg.d_k_layer_ptrs = d_k_layer_ptrs_;
+    dcfg.d_v_layer_ptrs = d_v_layer_ptrs_;
+    dcfg.d_idx_layer_ptrs = d_idx_layer_ptrs_;
+
+    auto store = std::make_unique<DiskPrefixStore>();
+    auto recs = store->init(dcfg);
+    if (!store->is_open()) {
+        return;
+    }
+
+    disk_snapshots_.clear();
+    disk_snapshots_.reserve(recs.size());
+    for (auto& r : recs) {
+        DiskSnapshotMeta m;
+        m.ckpt_id = r.ckpt_id;
+        m.canonical = build_canonical(r.tokens.data(), r.tokens.size());
+        m.token_hash = hash_tokens(r.tokens.data(), r.tokens.size());
+        m.tokens = std::move(r.tokens);
+        m.last_used_tick = r.last_used_tick;
+        m.hit_count = r.hit_count;
+        m.is_priority_boundary = r.is_priority_boundary;
+        m.has_next_tok = r.has_next_tok;
+        m.next_tok = r.next_tok;
+        m.is_deterministic = r.is_deterministic;
+        m.det_continuation = std::move(r.det_continuation);
+        m.det_hit_stop = r.det_hit_stop;
+        if (m.last_used_tick >= tick_) tick_ = m.last_used_tick + 1;
+        disk_snapshots_.push_back(std::move(m));
+    }
+    last_seen_disk_evicted_ = store->stats().snapshots_evicted;
+    disk_store_ = std::move(store);
+}
+
+void HybridPrefixCache::unmount_disk_store() {
+    if (disk_store_) {
+        disk_store_->reset();
+        disk_store_.reset();
+    }
+    disk_snapshots_.clear();
+    last_seen_disk_evicted_ = 0;
+}
+
+void HybridPrefixCache::set_disk_scope(const std::string& scope, bool enabled, const std::string& base_dir) {
+    wait_pending_snapshot_dma();
+    unmount_disk_store();
+    for (auto& s : snapshots_) s.persisted_to_disk = false;
+    cfg_.disk_scope = scope;
+    if (!base_dir.empty()) {
+        cfg_.disk_cache_dir = base_dir;
+    }
+    if (!enabled || cfg_.disk_cache_dir.empty()) {
+        return;
+    }
+    std::string target_dir = cfg_.disk_cache_dir;
+    if (!scope.empty()) {
+        target_dir = (std::filesystem::path(cfg_.disk_cache_dir) / "scopes" / scope).string();
+    }
+    mount_disk_store(target_dir);
+}
+
+HybridPrefixCache::DiskSnapshotMeta* HybridPrefixCache::find_disk_snapshot(
+    const int32_t* tokens, size_t len, uint64_t h) {
+    for (auto& d : disk_snapshots_) {
+        if (d.tokens.size() == len && d.token_hash == h &&
+            std::memcmp(d.tokens.data(), tokens, len * sizeof(int32_t)) == 0) {
+            return &d;
+        }
+    }
+    return nullptr;
+}
+
+const HybridPrefixCache::DiskSnapshotMeta* HybridPrefixCache::find_disk_snapshot(
+    const int32_t* tokens, size_t len, uint64_t h) const {
+    for (const auto& d : disk_snapshots_) {
+        if (d.tokens.size() == len && d.token_hash == h &&
+            std::memcmp(d.tokens.data(), tokens, len * sizeof(int32_t)) == 0) {
+            return &d;
+        }
+    }
+    return nullptr;
+}
+
+void HybridPrefixCache::prune_evicted_disk_snapshots() {
+    if (!disk_store_) return;
+    const uint64_t cur_evicted = disk_store_->stats().snapshots_evicted;
+    if (cur_evicted == last_seen_disk_evicted_) return;
+    last_seen_disk_evicted_ = cur_evicted;
+    std::erase_if(disk_snapshots_, [&](const DiskSnapshotMeta& m) {
+        return !disk_store_->has_checkpoint(m.ckpt_id);
+    });
+}
+
+void HybridPrefixCache::persist_snapshot_to_disk(Snapshot& snap, hipStream_t stream, bool sync_writer) {
+    if (!disk_store_ || !disk_store_->is_open() || snap.persisted_to_disk) return;
+    if (snap.tokens.size() < cfg_.min_disk_prefix_tokens || !snap.pinned_recurrent) return;
+    if (snap.phys_pages.size() < pages_needed_for(snap.tokens.size())) return;
+
+    // Ensure async D2H DMA into snap.pinned_recurrent has completed before reading it.
+    wait_pending_snapshot_dma();
+
+    if (auto* existing = find_disk_snapshot(snap.tokens.data(), snap.tokens.size(), snap.token_hash)) {
+        existing->last_used_tick = snap.last_used_tick;
+        existing->hit_count = std::max(existing->hit_count, snap.hit_count);
+        if (snap.is_priority_boundary) existing->is_priority_boundary = true;
+        if (snap.has_next_tok && snap.is_deterministic) {
+            existing->has_next_tok = true;
+            existing->next_tok = snap.next_tok;
+            existing->is_deterministic = true;
+        }
+        disk_store_->touch_checkpoint(existing->ckpt_id, existing->last_used_tick,
+                                      existing->hit_count, existing->is_priority_boundary,
+                                      existing->has_next_tok, existing->next_tok,
+                                      existing->is_deterministic);
+        if (snap.is_deterministic && !snap.det_continuation.empty() &&
+            snap.det_continuation.size() >= existing->det_continuation.size()) {
+            existing->det_continuation = snap.det_continuation;
+            existing->det_hit_stop = snap.det_hit_stop;
+            disk_store_->update_continuation(existing->ckpt_id,
+                                             existing->det_continuation,
+                                             existing->det_hit_stop);
+        }
+        snap.persisted_to_disk = true;
+        return;
+    }
+
+    const uint64_t cid = disk_store_->save_checkpoint(
+        snap.tokens.data(), snap.tokens.size(),
+        snap.phys_pages, snap.pinned_recurrent,
+        snap.last_used_tick, snap.hit_count,
+        snap.is_priority_boundary,
+        snap.has_next_tok, snap.next_tok,
+        snap.is_deterministic,
+        snap.det_continuation, snap.det_hit_stop,
+        stream, sync_writer);
+    if (cid == 0) return;
+
+    snap.persisted_to_disk = true;
+    DiskSnapshotMeta meta;
+    meta.ckpt_id = cid;
+    meta.tokens = snap.tokens;
+    meta.canonical = snap.canonical;
+    meta.token_hash = snap.token_hash;
+    meta.last_used_tick = snap.last_used_tick;
+    meta.hit_count = snap.hit_count;
+    meta.is_priority_boundary = snap.is_priority_boundary;
+    meta.has_next_tok = snap.has_next_tok;
+    meta.next_tok = snap.next_tok;
+    meta.is_deterministic = snap.is_deterministic;
+    meta.det_continuation = snap.det_continuation;
+    meta.det_hit_stop = snap.det_hit_stop;
+    disk_snapshots_.push_back(std::move(meta));
+    prune_evicted_disk_snapshots();
+}
+
 void HybridPrefixCache::reset() {
     wait_pending_snapshot_dma();
+    unmount_disk_store();
     if (snapshot_ready_ev_) {
         (void)hipEventDestroy(snapshot_ready_ev_);
         snapshot_ready_ev_ = nullptr;
@@ -212,6 +394,15 @@ void HybridPrefixCache::init(
     }
     stats_.max_snapshots = cfg_.max_snapshots;
     stats_.kv_pages_total = static_cast<size_t>(max_kv_pages_);
+    stats_.disk_bytes_max = cfg_.disk_cache_max_bytes;
+
+    if (cfg_.enabled && max_kv_pages_ > 0 && !cfg_.disk_cache_dir.empty()) {
+        std::string target_dir = cfg_.disk_cache_dir;
+        if (!cfg_.disk_scope.empty()) {
+            target_dir = (std::filesystem::path(cfg_.disk_cache_dir) / "scopes" / cfg_.disk_scope).string();
+        }
+        mount_disk_store(target_dir);
+    }
 }
 
 uint64_t HybridPrefixCache::hash_tokens(const int32_t* tokens, size_t len) {
@@ -383,9 +574,10 @@ void HybridPrefixCache::release_pages(const std::vector<int32_t>& pages) {
     for (int32_t p : pages) release_page(p);
 }
 
-bool HybridPrefixCache::evict_one_snapshot() {
+bool HybridPrefixCache::evict_one_snapshot(hipStream_t stream) {
     if (snapshots_.empty()) return false;
     wait_pending_snapshot_dma();
+    wait_disk_idle();
 
     // A fresh turn must survive long enough to be reused, even if earlier
     // turns have many hits. Each save or restore consumes a tick. A window
@@ -398,6 +590,15 @@ bool HybridPrefixCache::evict_one_snapshot() {
         return std::tuple{recent, tier, s.hit_count, s.last_used_tick};
     };
     auto victim = std::ranges::min_element(snapshots_, {}, priority);
+
+    // Invariant 3 Write-on-Evict: spill unpersisted priority/reused snapshots to Tier-2 SSD
+    // before releasing their physical KV pages and pinned recurrent slab.
+    if (disk_store_ && disk_store_->is_open() && !victim->persisted_to_disk &&
+        victim->tokens.size() >= cfg_.min_disk_prefix_tokens &&
+        (victim->is_priority_boundary || victim->hit_count > 0 || !victim->det_continuation.empty())) {
+        persist_snapshot_to_disk(*victim, stream, /*sync_writer=*/true);
+    }
+
     release_pages(victim->phys_pages);
     if (victim->pinned_recurrent) {
         free_pinned_bufs_.push_back(victim->pinned_recurrent);
@@ -407,9 +608,9 @@ bool HybridPrefixCache::evict_one_snapshot() {
     return true;
 }
 
-int32_t HybridPrefixCache::alloc_phys_page() {
+int32_t HybridPrefixCache::alloc_phys_page(hipStream_t stream) {
     while (free_pages_.empty()) {
-        if (!evict_one_snapshot()) {
+        if (!evict_one_snapshot(stream)) {
             throw std::runtime_error("HybridPrefixCache: out of physical KV cache pages");
         }
     }
@@ -430,10 +631,10 @@ bool HybridPrefixCache::unshare_tail(size_t tokens, hipStream_t stream) {
     // At the context limit every physical page can belong to the live
     // sequence. Evicting the last reference makes an extra copy unnecessary.
     while (page_refcount_[tail] > 1 && free_pages_.empty()) {
-        if (!evict_one_snapshot()) throw std::runtime_error("Unaccounted shared KV page");
+        if (!evict_one_snapshot(stream)) throw std::runtime_error("Unaccounted shared KV page");
     }
     if (page_refcount_[tail] == 1) return false;
-    const int32_t copy = alloc_phys_page();
+    const int32_t copy = alloc_phys_page(stream);
     copy_kv_page_gpu(tail, copy, stream);
     release_page(tail);
     active_pages_.back() = copy;
@@ -482,18 +683,26 @@ ReconciledPrompt HybridPrefixCache::reconcile_thinking_effort(
 
     const size_t P = prompt_ids.size();
 
-    // 1. Measure best literal prefix match length across Tier 0 and Tier 1
-    size_t best_literal = 0;
+    // 1. Measure best literal prefix match length across Tier 0, Tier 1, and Tier 2
+    size_t best_literal_ram = 0;
     if (!active_tokens_.empty()) {
         size_t lcp = common_prefix_len(active_tokens_.data(), active_tokens_.size(),
                                        prompt_ids.data(), P);
         if (lcp == active_tokens_.size() || (lcp == P && active_tokens_.size() >= P)) {
-            best_literal = std::max(best_literal, std::min(lcp, P));
+            best_literal_ram = std::max(best_literal_ram, std::min(lcp, P));
         }
     }
     for (const auto& s : snapshots_) {
         size_t lcp = common_prefix_len(s.tokens.data(), s.tokens.size(), prompt_ids.data(), P);
         if (lcp == s.tokens.size() || (lcp == P && s.tokens.size() >= P)) {
+            best_literal_ram = std::max(best_literal_ram, std::min(lcp, P));
+        }
+    }
+    size_t best_literal = best_literal_ram;
+    for (const auto& d : disk_snapshots_) {
+        if (pages_needed_for(d.tokens.size()) > static_cast<size_t>(max_kv_pages_)) continue;
+        size_t lcp = common_prefix_len(d.tokens.data(), d.tokens.size(), prompt_ids.data(), P);
+        if (lcp == d.tokens.size() || (lcp == P && d.tokens.size() >= P)) {
             best_literal = std::max(best_literal, std::min(lcp, P));
         }
     }
@@ -511,16 +720,18 @@ ReconciledPrompt HybridPrefixCache::reconcile_thinking_effort(
 
     const int target_effort = p_canon.last_effort_code;
 
-    // Evaluate a cached candidate (Tier 0 or Tier 1) for whole-candidate canonical prefix match
+    // Evaluate a cached candidate (Tier 0, Tier 1, or Tier 2) for whole-candidate canonical prefix match
     const std::vector<int32_t>* best_cand_tokens = nullptr;
     const CanonicalSeq* best_cand_canon = nullptr;
     size_t best_cand_kc = 0;
     bool best_is_exact_canon = false;
+    bool best_is_disk = false;
 
     auto try_candidate = [&](const std::vector<int32_t>& c_toks,
                              const CanonicalSeq& c_canon,
                              bool c_has_next,
-                             int32_t c_next_tok) {
+                             int32_t c_next_tok,
+                             bool is_disk) {
         if (c_toks.empty()) return;
         const size_t Kc = c_canon.canon.size();
         if (Kc == 0 || Kc > Kp) return;
@@ -536,6 +747,7 @@ ReconciledPrompt HybridPrefixCache::reconcile_thinking_effort(
                     best_cand_canon = &c_canon;
                     best_cand_kc = Kc;
                     best_is_exact_canon = true;
+                    best_is_disk = is_disk;
                 }
             }
             return;
@@ -559,13 +771,18 @@ ReconciledPrompt HybridPrefixCache::reconcile_thinking_effort(
             best_cand_tokens = &c_toks;
             best_cand_canon = &c_canon;
             best_cand_kc = Kc;
+            best_is_disk = is_disk;
         }
     };
 
-    // Prefer Tier 0 on ties by evaluating Tier 0 first with strict `>` update
-    try_candidate(active_tokens_, active_canonical_, active_has_next_tok_, active_next_tok_);
+    // Prefer Tier 0 > Tier 1 > Tier 2 on ties by evaluating in order with strict `>` update
+    try_candidate(active_tokens_, active_canonical_, active_has_next_tok_, active_next_tok_, false);
     for (const auto& s : snapshots_) {
-        try_candidate(s.tokens, s.canonical, s.has_next_tok, s.next_tok);
+        try_candidate(s.tokens, s.canonical, s.has_next_tok, s.next_tok, false);
+    }
+    for (const auto& d : disk_snapshots_) {
+        if (pages_needed_for(d.tokens.size()) > static_cast<size_t>(max_kv_pages_)) continue;
+        try_candidate(d.tokens, d.canonical, d.has_next_tok, d.next_tok, true);
     }
 
     if (!best_cand_tokens || !best_cand_canon) {
@@ -681,7 +898,12 @@ ReconciledPrompt HybridPrefixCache::reconcile_thinking_effort(
     const size_t logical_cached = (P > uncached_gpu_tokens) ? (P - uncached_gpu_tokens) : 0;
 
     // Only adopt splice if it caches strictly more logical prompt tokens than literal prefix match!
+    // Also apply cost-model hysteresis when a Tier-2 splice would displace a non-zero Tier 0/1 literal hit.
     if (logical_cached <= best_literal) {
+        return out;
+    }
+    if (best_is_disk && best_literal_ram > 0 &&
+        logical_cached < best_literal_ram + cfg_.disk_tier_hysteresis_tokens) {
         return out;
     }
 
@@ -765,6 +987,7 @@ PrefixMatchResult HybridPrefixCache::lookup(
             best.matched_tokens = s.tokens.size();
             best.logical_cached_tokens = best.matched_tokens;
             best.snapshot_index = i;
+            best.disk_ckpt_id = 0;
             best.has_next_tok = s.has_next_tok;
             best.next_tok = s.next_tok;
             if (can_replay) {
@@ -777,11 +1000,52 @@ PrefixMatchResult HybridPrefixCache::lookup(
         }
     }
 
+    // 3. Check Tier 2 (NVMe SSD checkpoints — cost-model tie-breaker: Tier 0 > Tier 1 > Tier 2;
+    //    Tier 2 overrides a non-zero RAM match only when it saves >= disk_tier_hysteresis_tokens
+    //    OR supplies a zero-GPU exact-match continuation replay that RAM lacks).
+    const size_t ram_matched = best.matched_tokens;
+    for (int i = 0; i < static_cast<int>(disk_snapshots_.size()); ++i) {
+        const auto& d = disk_snapshots_[static_cast<size_t>(i)];
+        if (pages_needed_for(d.tokens.size()) > static_cast<size_t>(max_kv_pages_)) continue;
+        const bool can_replay = allow_exact_match && allow_continuation_replay &&
+                                d.tokens.size() == P && d.is_deterministic &&
+                                !d.det_continuation.empty();
+        if (d.tokens.size() < best.matched_tokens) continue;
+        if (d.tokens.size() == best.matched_tokens && !(can_replay && best.replay_tokens.empty())) {
+            continue;
+        }
+        if (!is_prefix_match(d.tokens, d.has_next_tok && d.is_deterministic)) continue;
+
+        if (ram_matched > 0 && d.tokens.size() < ram_matched + cfg_.disk_tier_hysteresis_tokens) {
+            // Borrow exact-match zero-GPU continuation replay without switching tier off RAM!
+            if (can_replay && best.matched_tokens == P && best.replay_tokens.empty()) {
+                best.replay_tokens = d.det_continuation;
+                best.replay_complete = d.det_hit_stop;
+            }
+            continue;
+        }
+
+        best.tier = PrefixMatchResult::Tier::Tier2Disk;
+        best.matched_tokens = d.tokens.size();
+        best.logical_cached_tokens = best.matched_tokens;
+        best.snapshot_index = i;
+        best.disk_ckpt_id = d.ckpt_id;
+        best.has_next_tok = d.has_next_tok;
+        best.next_tok = d.next_tok;
+        if (can_replay) {
+            best.replay_tokens = d.det_continuation;
+            best.replay_complete = d.det_hit_stop;
+        } else {
+            best.replay_tokens.clear();
+            best.replay_complete = false;
+        }
+    }
+
     return best;
 }
 
-void HybridPrefixCache::restore(
-    const PrefixMatchResult& match,
+bool HybridPrefixCache::restore(
+    PrefixMatchResult& match,
     size_t logical_prompt_len,
     void* d_recurrent_slab,
     int32_t* d_page_table,
@@ -801,7 +1065,7 @@ void HybridPrefixCache::restore(
         ++stats_.prefix_hits;
         if (match.tier == PrefixMatchResult::Tier::Tier0LiveGpu) {
             ++stats_.tier0_live_hits;
-        } else {
+        } else if (match.tier == PrefixMatchResult::Tier::Tier1Snapshot) {
             ++stats_.tier1_snapshot_hits;
             if (match.snapshot_index >= 0 &&
                 static_cast<size_t>(match.snapshot_index) < snapshots_.size()) {
@@ -809,12 +1073,26 @@ void HybridPrefixCache::restore(
                 snap.last_used_tick = tick_;
                 ++snap.hit_count;
             }
+        } else if (match.tier == PrefixMatchResult::Tier::Tier2Disk) {
+            ++stats_.tier2_disk_hits;
+            for (auto& d : disk_snapshots_) {
+                if (d.ckpt_id == match.disk_ckpt_id) {
+                    d.last_used_tick = tick_;
+                    ++d.hit_count;
+                    if (disk_store_) {
+                        disk_store_->touch_checkpoint(d.ckpt_id, d.last_used_tick, d.hit_count,
+                                                      d.is_priority_boundary, d.has_next_tok,
+                                                      d.next_tok, d.is_deterministic);
+                    }
+                    break;
+                }
+            }
         }
         ++stats_.exact_prompt_hits;
         ++stats_.continuation_replays;
         if (match.effort_spliced) ++stats_.effort_switch_hits;
         stats_.total_cached_tokens += static_cast<uint64_t>(logical_prompt_len);
-        return;
+        return true;
     }
 
     if (match.tier == PrefixMatchResult::Tier::Tier0LiveGpu && match.matched_tokens > 0) {
@@ -827,7 +1105,7 @@ void HybridPrefixCache::restore(
         if (unshare_tail(match.matched_tokens, stream)) {
             upload_active_page_table(d_page_table, stream);
         }
-        return;
+        return true;
     }
 
     if (match.tier == PrefixMatchResult::Tier::Tier1Snapshot &&
@@ -867,7 +1145,95 @@ void HybridPrefixCache::restore(
         upload_active_page_table(d_page_table, stream);
         auto t1 = std::chrono::steady_clock::now();
         stats_.total_restore_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        return;
+        return true;
+    }
+
+    if (match.tier == PrefixMatchResult::Tier::Tier2Disk &&
+        disk_store_ && disk_store_->is_open() && match.disk_ckpt_id != 0)
+    {
+        wait_disk_idle();
+        auto meta_it = std::find_if(disk_snapshots_.begin(), disk_snapshots_.end(),
+                                    [&](const DiskSnapshotMeta& m) { return m.ckpt_id == match.disk_ckpt_id; });
+        if (meta_it != disk_snapshots_.end()) {
+            // Copy metadata locally before allocating/restoring (eviction/corruption may erase entry)
+            DiskSnapshotMeta local_meta = *meta_it;
+            const size_t needed_pages = pages_needed_for(local_meta.tokens.size());
+            if (needed_pages <= static_cast<size_t>(max_kv_pages_)) {
+                // Release old active pages FIRST to maximize free pool before allocating for Tier-2 restore
+                release_pages(active_pages_);
+                active_pages_.clear();
+                active_tokens_.clear();
+                active_canonical_ = {};
+                active_has_next_tok_ = false;
+                active_next_tok_ = -1;
+                active_is_deterministic_ = false;
+
+                struct ProtectGuard {
+                    DiskPrefixStore* store;
+                    explicit ProtectGuard(DiskPrefixStore* s, uint64_t id) : store(s) {
+                        store->set_protected_ckpt(id);
+                    }
+                    ~ProtectGuard() { store->set_protected_ckpt(0); }
+                } guard(disk_store_.get(), local_meta.ckpt_id);
+
+                std::vector<int32_t> new_pages;
+                new_pages.reserve(needed_pages);
+                for (size_t p = 0; p < needed_pages; ++p) {
+                    new_pages.push_back(alloc_phys_page(stream));
+                }
+
+                if (disk_store_->restore_checkpoint(local_meta.ckpt_id, new_pages, d_recurrent_slab, stream)) {
+                    active_pages_ = std::move(new_pages);
+                    active_tokens_ = std::move(local_meta.tokens);
+                    active_canonical_ = std::move(local_meta.canonical);
+                    active_has_next_tok_ = local_meta.has_next_tok;
+                    active_next_tok_ = local_meta.next_tok;
+                    active_is_deterministic_ = local_meta.is_deterministic;
+                    active_prompt_len_ = active_tokens_.size();
+
+                    // Touch metadata on disk & RAM
+                    for (auto& d : disk_snapshots_) {
+                        if (d.ckpt_id == local_meta.ckpt_id) {
+                            d.last_used_tick = tick_;
+                            ++d.hit_count;
+                            disk_store_->touch_checkpoint(d.ckpt_id, d.last_used_tick, d.hit_count,
+                                                          d.is_priority_boundary, d.has_next_tok,
+                                                          d.next_tok, d.is_deterministic);
+                            break;
+                        }
+                    }
+
+                    ++stats_.prefix_hits;
+                    ++stats_.tier2_disk_hits;
+                    if (match.effort_spliced) ++stats_.effort_switch_hits;
+                    stats_.total_cached_tokens += static_cast<uint64_t>(reported_cached);
+                    if (reported_cached == logical_prompt_len) ++stats_.exact_prompt_hits;
+
+                    unshare_tail(active_tokens_.size(), stream);
+                    upload_active_page_table(d_page_table, stream);
+                    return true;
+                }
+
+                // Corrupt/missing Tier-2 file: drop metadata, free pages, fall back cleanly to cold miss
+                // (DiskPrefixStore already incremented its corruption_fallbacks counter.)
+                release_pages(new_pages);
+                std::erase_if(disk_snapshots_, [&](const DiskSnapshotMeta& m) {
+                    return m.ckpt_id == local_meta.ckpt_id;
+                });
+                if (d_recurrent_slab && recurrent_slab_bytes_ > 0) {
+                    HIP_CHECK(hipMemsetAsync(d_recurrent_slab, 0, recurrent_slab_bytes_, stream));
+                }
+                match.tier = PrefixMatchResult::Tier::None;
+                match.matched_tokens = 0;
+                match.logical_cached_tokens = 0;
+                match.snapshot_index = -1;
+                match.disk_ckpt_id = 0;
+                match.has_next_tok = false;
+                match.next_tok = -1;
+                match.effort_spliced = false;
+                return false;
+            }
+        }
     }
 
     // Cold miss: release previous active pages, zero recurrent state slab cleanly!
@@ -882,6 +1248,7 @@ void HybridPrefixCache::restore(
     if (d_recurrent_slab && recurrent_slab_bytes_ > 0) {
         HIP_CHECK(hipMemsetAsync(d_recurrent_slab, 0, recurrent_slab_bytes_, stream));
     }
+    return true;
 }
 
 void HybridPrefixCache::ensure_active_pages(int needed_pages, int32_t* d_page_table, hipStream_t stream) {
@@ -900,7 +1267,7 @@ void HybridPrefixCache::grow_pages(std::vector<int32_t>& pages, int needed_pages
     if (needed_pages <= static_cast<int>(pages.size())) return;
     if (needed_pages > max_kv_pages_) throw std::runtime_error("KV page table capacity exceeded");
     while (static_cast<int>(pages.size()) < needed_pages) {
-        pages.push_back(alloc_phys_page());
+        pages.push_back(alloc_phys_page(stream));
     }
     if (d_page_table) {
         HIP_CHECK(hipMemcpyAsync(d_page_table, pages.data(), pages.size() * sizeof(int32_t),
@@ -918,13 +1285,17 @@ void HybridPrefixCache::save_snapshot(
     hipStream_t stream,
     bool is_deterministic,
     void* d_recurrent_backup,
-    hipStream_t dma_stream)
+    hipStream_t dma_stream,
+    bool allow_disk_persist)
 {
     if (!is_enabled() || cfg_.max_snapshots == 0 || !tokens || len < cfg_.min_prefix_tokens) {
         return;
     }
 
     const uint64_t h = hash_tokens(tokens, len);
+    const bool want_disk = disk_store_ && disk_store_->is_open() &&
+                           (is_priority_boundary || allow_disk_persist) &&
+                           (len >= cfg_.min_disk_prefix_tokens);
 
     // Check if an identical prefix snapshot already exists
     for (auto& s : snapshots_) {
@@ -937,6 +1308,9 @@ void HybridPrefixCache::save_snapshot(
                 s.next_tok = next_tok;
                 s.is_deterministic = true;
             }
+            if (want_disk && !s.persisted_to_disk) {
+                persist_snapshot_to_disk(s, stream, /*sync_writer=*/false);
+            }
             return;
         }
     }
@@ -946,7 +1320,7 @@ void HybridPrefixCache::save_snapshot(
 
     // Ensure capacity (evict cold leaf snapshots before hot shared system prompts / conversation turns)
     while (snapshots_.size() >= cfg_.max_snapshots) {
-        if (!evict_one_snapshot()) return;
+        if (!evict_one_snapshot(stream)) return;
     }
 
     void* pinned_buf = alloc_pinned_recurrent_buf();
@@ -971,8 +1345,7 @@ void HybridPrefixCache::save_snapshot(
     auto t1 = std::chrono::steady_clock::now();
     stats_.total_save_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-    const size_t needed_pages =
-        (len + static_cast<size_t>(page_tokens_) - 1) / static_cast<size_t>(page_tokens_);
+    const size_t needed_pages = pages_needed_for(len);
     Snapshot snap;
     snap.tokens.assign(tokens, tokens + len);
     snap.canonical = build_canonical(tokens, len);
@@ -991,6 +1364,10 @@ void HybridPrefixCache::save_snapshot(
 
     snapshots_.push_back(std::move(snap));
     ++stats_.snapshots_saved;
+
+    if (want_disk) {
+        persist_snapshot_to_disk(snapshots_.back(), stream, /*sync_writer=*/false);
+    }
 }
 
 void HybridPrefixCache::record_deterministic_continuation(
@@ -1009,7 +1386,17 @@ void HybridPrefixCache::record_deterministic_continuation(
                 s.det_continuation = generated_tokens;
                 s.det_hit_stop = hit_stop_token;
             }
-            return;
+            break;
+        }
+    }
+    if (disk_store_ && disk_store_->is_open()) {
+        if (auto* d = find_disk_snapshot(prompt_tokens, prompt_len, h)) {
+            if (generated_tokens.size() >= d->det_continuation.size() || hit_stop_token) {
+                d->is_deterministic = true;
+                d->det_continuation = generated_tokens;
+                d->det_hit_stop = hit_stop_token;
+                disk_store_->update_continuation(d->ckpt_id, d->det_continuation, d->det_hit_stop);
+            }
         }
     }
 }
@@ -1046,8 +1433,9 @@ void HybridPrefixCache::invalidate_live_state() {
     active_is_deterministic_ = false;
 }
 
-void HybridPrefixCache::clear_all() {
+void HybridPrefixCache::clear_ram_only() {
     wait_pending_snapshot_dma();
+    wait_disk_idle();
     invalidate_live_state();
     for (auto& s : snapshots_) {
         release_pages(s.phys_pages);
@@ -1059,12 +1447,35 @@ void HybridPrefixCache::clear_all() {
     snapshots_.clear();
 }
 
+void HybridPrefixCache::clear_all(bool clear_disk) {
+    clear_ram_only();
+    if (clear_disk && disk_store_ && disk_store_->is_open()) {
+        disk_store_->clear_all();
+        disk_snapshots_.clear();
+        last_seen_disk_evicted_ = disk_store_->stats().snapshots_evicted;
+    }
+}
+
 PrefixCacheStats HybridPrefixCache::stats() const {
     PrefixCacheStats s = stats_;
     s.active_snapshots = snapshots_.size();
     s.max_snapshots = cfg_.max_snapshots;
     s.kv_pages_total = static_cast<size_t>(max_kv_pages_);
     s.kv_pages_used = static_cast<size_t>(max_kv_pages_) - free_pages_.size();
+    if (disk_store_ && disk_store_->is_open()) {
+        const DiskStoreStats ds = disk_store_->stats();
+        s.disk_snapshots_saved = ds.snapshots_saved;
+        s.disk_snapshots_evicted = ds.snapshots_evicted;
+        s.disk_corruption_fallbacks = ds.corruption_fallbacks;
+        s.disk_snapshots_active = ds.active_snapshots;
+        s.disk_superblocks_active = ds.active_superblocks;
+        s.disk_bytes_used = ds.bytes_used;
+        s.disk_bytes_max = ds.bytes_max;
+        s.total_disk_restore_ms = ds.total_restore_ms;
+        s.total_disk_save_ms = ds.total_save_ms;
+    } else {
+        s.disk_bytes_max = cfg_.disk_cache_max_bytes;
+    }
     return s;
 }
 
@@ -1072,6 +1483,11 @@ void HybridPrefixCache::reset_stats() {
     stats_ = {};
     stats_.max_snapshots = cfg_.max_snapshots;
     stats_.kv_pages_total = static_cast<size_t>(max_kv_pages_);
+    stats_.disk_bytes_max = cfg_.disk_cache_max_bytes;
+    if (disk_store_ && disk_store_->is_open()) {
+        disk_store_->reset_stats();
+        last_seen_disk_evicted_ = 0;
+    }
 }
 
 }  // namespace qwen4

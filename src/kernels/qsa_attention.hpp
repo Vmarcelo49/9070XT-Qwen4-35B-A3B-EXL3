@@ -85,6 +85,34 @@ void kv_copy_page_all_layers_gpu(
     int idx_blocks_per_page,
     hipStream_t stream = nullptr);
 
+// Batched gather/scatter of physical KV pages (K, V, and compressed indexer blocks) across
+// all full-attention (+ MTP) layers into/from a contiguous staging buffer:
+//   slot_base = buf + (p * num_layers + layer) * (2 * kv_page_bytes + idx_bytes)
+//   [K: kv_page_bytes | V: kv_page_bytes | idx_k: idx_bytes]
+void kv_gather_pages_all_layers_gpu(
+    Int4Group32* const* d_k_ptrs,     // [num_layers] device pointer array
+    Int4Group32* const* d_v_ptrs,     // [num_layers] device pointer array
+    Int8Vec128* const* d_idx_ptrs,    // [num_layers] device pointer array (nullable)
+    const int32_t* d_phys_pages,      // [num_pages] device/mapped array of physical page IDs
+    int num_pages,
+    int num_layers,
+    size_t kv_page_bytes,
+    int idx_blocks_per_page,
+    uint8_t* d_packed_out,
+    hipStream_t stream = nullptr);
+
+void kv_scatter_pages_all_layers_gpu(
+    Int4Group32* const* d_k_ptrs,     // [num_layers] device pointer array
+    Int4Group32* const* d_v_ptrs,     // [num_layers] device pointer array
+    Int8Vec128* const* d_idx_ptrs,    // [num_layers] device pointer array (nullable)
+    const int32_t* d_phys_pages,      // [num_pages] device/mapped array of physical page IDs
+    int num_pages,
+    int num_layers,
+    size_t kv_page_bytes,
+    int idx_blocks_per_page,
+    const uint8_t* d_packed_in,
+    hipStream_t stream = nullptr);
+
 // Stage 1: Score all compressed indexer blocks [0..num_compressed-1] against idx_q [4, 128]
 // and select top-K (K = min(num_compressed, indexer_budget)) block indices.
 void qsa_indexer_score_and_select(

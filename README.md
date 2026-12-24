@@ -15,6 +15,8 @@ Measured on an **AMD Radeon RX 9070 XT 16 GB** (`ROCm 10.2`, Core Ultra 5 230F, 
 | 128K shared-repo new question TTFT (warm prefix cache) | 27.9 s | **0.55–0.59 s** | **47–51× faster** |
 | Concurrent serving, 4 short streams (`--continuous-batch 4`) | 226.7 tok/s · 1,680 ms TTFT | **322.5 tok/s · 72.9 ms TTFT** | **+42.3% · 23× TTFT** |
 | Interleaved agent branches, alternating turns | 831.9 ms TTFT | **40.4 ms TTFT** | **21× faster** |
+| 32K / 128K cross-restart TTFT (Tier-2 NVMe prefix cache) | 5.72 s / 26.21 s | **141 ms / 441 ms** | **40.5× / 59.5× faster** |
+| Interleaved 22K sessions in 32K pool (Tier-2 NVMe) | 3,918 ms (0% hits) | **121.5 ms (100% Tier-2)** | **32.3× faster** |
 | Vision ViT `256×256` / `2048×1536` Baseline JPEG decode | 44.69 ms / 120.21 ms | **31.84 ms / 5.31 ms** | **1.40× / 22.6×** |
 | Free VRAM at 320K (`Vision`, `batch=1` / `batch=4`) | 1.42 GiB / — | **1.28 GiB / 1.03 GiB** | fits 16 GiB |
 
@@ -36,7 +38,7 @@ See [DESIGN.md](DESIGN.md) for the full architectural deep dive.
 - **Fused HIP-Graph MTP Speculative Decoding:** Native `mtp.layers.0` drafting (`K=1..3` / adaptive `auto` via mapped pinned `embed_tokens`), 2-stage multi-block parallel sampling & verification (`[DEVMETA_SPEC] TVD=0.0116`), and partial commits that keep verified tokens on a rejection.
   - The MTP draft head uses a 60.6 MiB sign index to rank vocabulary blocks, then computes the original EXL3 logits on 128 selected blocks. Sampling uses the draft distribution actually proposed. The target still checks every vocabulary entry. Draft choices and generated text can change, including with a fixed seed. Set `QWEN4_MTP_SHORTLIST=0` to use the full draft head.
 - **100% RAM-Resident GPU-Decoded Trellis Engram:** Loads the compact `9.83 GiB` `ngram_embedding.safetensors` (`160M` rows, `4.2×` smaller than `40.96 GB` BF16 `engram.bin`) into host RAM in `~1.8 s` (`5.7–6.0 GB/s`) via 2-thread 4 MiB `O_DIRECT` preload after releasing uploaded GPU shard pages (`MADV_DONTNEED`), then decodes rows bit-exactly on GPU (`2.26 µs` RDNA 4 kernel, `max_abs=0.000000`) for `100.0%` hit rate and `0` runtime NVMe reads (with automatic `QD=256` `io_uring` + S3-FIFO fallback on smaller-RAM hosts and legacy `engram.bin` support).
-- **Effort-Invariant Prefix Cache:** `32`-slot pre-pooled pinned-RAM snapshot cache supporting mid-conversation thinking-level switches (`off`/`low`/`high`/`xhigh`) without invalidating prior turn KV/recurrent state.
+- **Effort-Invariant 3-Tier Prefix Cache (GPU / RAM / NVMe):** Tier 0 live GPU sequence, Tier 1 pre-pooled pinned-RAM snapshots (`32` default, or `8` automatically with Tier 2 enabled), and optional Tier 2 NVMe SSD persistence (`--disk-cache-dir`) using 4K-aligned `O_DIRECT` + `POSIX_FADV_DONTNEED`, fixed `24 MiB` HIP-mapped staging (`0 B` permanent VRAM), hardware CRC32C verification with automatic cold-prefill fallback, content-addressed 16-page (`256`-token) superblocks honoring MTP 1-token lag, and priority-boundary + Write-on-Evict persistence. Mid-conversation thinking-level switches (`off`/`low`/`high`/`xhigh`) and greedy continuation replays work seamlessly across all three tiers, including server restarts.
 - **Layer-Streamed Qwen4-VL Vision:** Offloads the `0.83 GiB` BF16 Vision tower (`model.visual.*`) to pinned host RAM and streams weights layer-by-layer (`58.52 MiB` transient VRAM vs. `851.77 MiB` whole-tower, bit-exact parity) via direct `hipBLASLt 1.5.0` fused Bias/GELU/Residual GEMMs with PNG, JPEG (including optional `rocJPEG 1.13.0` VCN hardware decode), WebP, BMP, PPM, and GIF decoding.
 - **Multi-Model Auto-Discovery & Hot-Swap:** Point `--model-dir` at a root folder containing multiple EXL3 checkpoints (e.g. `Qwen4-35B-A3B-EXL3-v3-16GB` and `Cyber-Frost-35B-EXL3-v2-16GB`) to discover them automatically and hot-swap dynamically via HTTP `"model"` parameter.
 
@@ -115,7 +117,11 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `--kv-host-layers <N>` | `0` | Keep the K/V pools of the first N QSA (full-attention) layers in pinned, coherent host RAM; any negative value offloads every QSA layer. Frees about 0.18 GiB per layer at 320K and trades PCIe reads for VRAM. |
 | `--kv-resident <tokens>` | `0` | Optional VRAM page ring per host-backed QSA layer. Before decode attention the GPU resolver copies the selected pages from the pinned host pool into the ring. Requires `--kv-host-layers` and `--continuous-batch 1`; `0` disables it. Use e.g. `40960` or `81920`. |
 | `--expert-ram-mib <MiB>` | `0` | Keep this much of the routed experts in pinned host RAM instead of VRAM. The GPU swaps in the experts decode needs. Needs a `mul1` checkpoint. |
-| `--prefix-cache-slots <N>` | `32` | Number of Tier 1 pinned-RAM prefix snapshots |
+| `--prefix-cache-slots <N>` | `32` | Number of Tier 1 pinned-RAM prefix snapshots (defaults to `8` automatically when `--disk-cache-dir` is enabled without an explicit override) |
+| `--disk-cache-dir <PATH>` | — | Enable persistent Tier-2 NVMe SSD prefix & recurrent checkpoint cache at `<PATH>` |
+| `--disk-cache-gb <N>` | `32` | Tier-2 NVMe cache quota in GiB (weighted LRU eviction with reference-counted superblock GC) |
+| `--disk-cache-min-tokens <N>` | `256` | Minimum prefix length (tokens) eligible for Tier-2 NVMe persistence |
+| `--no-disk-cache` | off | Disable Tier-2 NVMe persistence even if `QWEN4_DISK_CACHE_DIR` is set |
 | `--continuous-batch <N>` | `1` | Allow 2–4 concurrent text decoders on one model with HIP graphs. Each enabled row costs about 62 MiB of additional VRAM. |
 | `--extra-model <id=dir>` | — | Register extra checkpoint(s) for HTTP hot-swap |
 | `--no-prefix-cache` / `--no-hip-graph` / `--no-batched-prefill` / `--no-speculative` | enabled | Disable individual runtime subsystems for ablation/debugging |
@@ -132,6 +138,8 @@ QWEN4_ENGRAM_RAM=sync ./build/qwen4_server --load-weights --model-dir /path/to/m
 | `QWEN4_KV_HOST_LAYERS` | `0` | Default for `--kv-host-layers` when the flag is not passed. |
 | `QWEN4_KV_RESIDENT` | `0` | Default for `--kv-resident` when the flag is not passed. |
 | `QWEN4_EXPERT_RAM_MIB` | `0` | Default for `--expert-ram-mib` when the flag is not passed. |
+| `QWEN4_DISK_CACHE_DIR` | — | Default for `--disk-cache-dir` when the flag is not passed. |
+| `QWEN4_DISK_CACHE_GB` | `32` | Default for `--disk-cache-gb` when the flag is not passed. |
 | `QWEN4_EXPERT_STATS` | off | Set to `1` to print expert cache counters (hits, misses, swaps) to stdout after each request. With `--continuous-batch` they cover a whole batch and are printed when it empties. |
 | `QWEN4_KV_RING_STATS` | off | Set to `1` to print per-request resident-page-ring counters (hits, misses, evictions, unresolved pages, resolve calls) to stdout. `unresolved` must stay `0`. |
 
@@ -161,6 +169,18 @@ the loader reads the width from the file. With `QWEN4_ENGRAM_RAM=s3fifo` only th
 takes host RAM. Each token needs 16 rows. Prefill reads the rows of the next chunk while the
 GPU runs the current one, so mostly the first chunk of a prompt waits for the drive.
 
+`--disk-cache-dir` enables the Tier-2 NVMe SSD prefix cache using a fixed `24 MiB`
+4K-aligned HIP-mapped staging pool (`0 B` permanent VRAM) and `O_DIRECT` I/O (falling back
+to `pread`/`pwrite` + `POSIX_FADV_DONTNEED` on filesystems such as `tmpfs`). When enabled
+without an explicit `--prefix-cache-slots`, Tier-1 RAM slots shrink automatically from `32`
+to `8` (reclaiming `~1.44 GiB` of pinned host RAM). Checkpoints persist across server
+restarts and remain reusable across runtime memory-mode changes (`--ctx`,
+`--kv-host-layers`, `--kv-resident`, `--expert-ram-mib`, and `--continuous-batch`), as
+long as the sequence fits within the active context window. Status and counters are exposed
+via `GET /health` (`disk_cache_enabled`) and `GET /v1/metrics` (`prefix_cache.tier2_disk_hits`,
+`disk_snapshots_*`, `disk_superblocks_active`, `disk_bytes_used`/`max`,
+`disk_corruption_fallbacks`, and `avg_disk_restore_ms`/`save_ms`).
+
 For standalone servers handling overlapping text requests, try `--continuous-batch 4`.
 The server admits requests in arrival order when their combined input and output budgets
 fit the paged KV pool. Prompt processing stays serial. A lone request uses speculative
@@ -180,7 +200,7 @@ the HTTP adapters, late arrivals and disconnects on a checkpoint.
 
 For external orchestrators that manage a resident worker process, `qwen4_server` supports an optional private socketpair protocol (`QWEN4_LEASE_FD`). By default, a 64-byte lease key opens an isolated HTTP listener on loopback; sending `!` closes it, joins active handlers, clears all caches, and responds `OK\n`.
 
-Setting `QWEN4_LEASE_SCOPED=1` appends a 64-character lowercase hexadecimal cache scope to each lease key. Consecutive leases with the same nonzero scope reuse prefix snapshots, tokenizer entries, and draft state; an all-zero scope or scope change clears all caches before opening the next listener. Each lease still receives a fresh bearer key, conversation store, and vision cache.
+Setting `QWEN4_LEASE_SCOPED=1` appends a 64-character lowercase hexadecimal cache scope to each lease key. Consecutive leases with the same nonzero scope reuse prefix snapshots, tokenizer entries, and draft state; an all-zero scope or scope change clears all caches before opening the next listener. Each lease still receives a fresh bearer key, conversation store, and vision cache. When `--disk-cache-dir` is configured under `QWEN4_LEASE_FD`, Tier-2 disk lookup and persistence are completely disabled for unscoped and anonymous (`0000...`) leases, and isolated strictly under `<disk-cache-dir>/scopes/<scope>/` for nonzero scoped leases.
 
 Run `python3 tests/test_lease_cache.py --model-dir "$MODEL_DIR"` to verify both modes (omit `--model-dir` for synthetic weights with `build/tokenizer.json`).
 
@@ -210,7 +230,7 @@ shorter reasoning, or `off` / `none` to disable thinking.
 
 ## Verification & Test Suites
 
-Ten C++ test/benchmark binaries are built alongside `qwen4_server`:
+Eleven C++ test/benchmark binaries are built alongside `qwen4_server`:
 
 ```bash
 # Core kernel, EXL3 mul1/mcg, INT8 HC, GPU trellis Engram, WMMA, MTP, and QSA parity suites
@@ -220,11 +240,12 @@ Ten C++ test/benchmark binaries are built alongside `qwen4_server`:
 ./build/test_phase4_wmma_mtp
 ./build/bench_gfx1201
 
-# Tokenizer, prefix cache, API compatibility, and multimodal Vision suites
+# Tokenizer, prefix cache (Tier 1 & Tier 2 NVMe), API compatibility, and multimodal Vision suites
 ./build/test_tokenizer_and_loader --tokenizer /path/to/Qwen4-35B-A3B-EXL3-v3-16GB/tokenizer.json
 ./build/test_api_core_components
 # test_api_cache_perf reads the checkpoint tokenizer at build/tokenizer.json
 ./build/test_api_cache_perf
+./build/test_disk_prefix_cache
 ./build/test_api_compatibility
 ./build/test_vision_multimodal --model-dir /path/to/Qwen4-35B-A3B-EXL3-v3-16GB
 ```
@@ -232,6 +253,7 @@ Ten C++ test/benchmark binaries are built alongside `qwen4_server`:
 Python evaluation and integration scripts live in [scripts/](scripts/):
 - [scripts/bench_agent_latency.py](scripts/bench_agent_latency.py) — Interleaved coding prompts, long histories and snapshot counts
 - [scripts/bench_agent_context.py](scripts/bench_agent_context.py) — Branch from a shared report near the context limit and measure page eviction
+- [scripts/bench_disk_prefix_cache.py](scripts/bench_disk_prefix_cache.py) — Real-weights Tier-2 NVMe restore, parity, interleaved 22K switching, and optional 128K benchmark
 - [scripts/bench_omp_tool_paths.py](scripts/bench_omp_tool_paths.py) — Seeded file path accuracy and tool-call latency with an isolated OMP request
 - [scripts/bench_prefix_cache.py](scripts/bench_prefix_cache.py) — Cold prefill and Tier 1 prefix-cache TTFT sweep
 - [scripts/eval_competition_suites.py](scripts/eval_competition_suites.py) — AIME 2025, GPQA Diamond, and LiveCodeBench v6 runner
@@ -255,7 +277,7 @@ Python evaluation and integration scripts live in [scripts/](scripts/):
 │   └── figures/             # Unified report charts rendered by scripts/plot_benchmarks.py
 ├── scripts/                 # Evaluation runners, OMP integration suite, and chart generator
 ├── src/
-│   ├── cache/               # Effort-invariant Tier 0/Tier 1 prefix & CoW KV page cache
+│   ├── cache/               # Effort-invariant Tier 0/Tier 1/Tier 2 (NVMe O_DIRECT) prefix & CoW KV cache
 │   ├── core/                # HIP utilities and persistent HIP graph wrappers
 │   ├── engram/              # 100% RAM-resident O_DIRECT trellis & io_uring/S3-FIFO Engram store
 │   ├── kernels/             # EXL3 mul1/mcg GEMV/WMMA, INT8 HC, GPU trellis, DeltaNet, MoE, QSA

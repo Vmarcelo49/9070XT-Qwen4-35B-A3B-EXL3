@@ -136,6 +136,22 @@ int main(int argc, char** argv) {
     std::string prompt_text;
     std::string effort = "high";
     size_t prefix_cache_slots = 32;
+    bool explicit_prefix_cache_slots = false;
+    std::string disk_cache_dir;
+    uint64_t disk_cache_gb = 32;
+    size_t disk_cache_min_tokens = 256;
+    bool no_disk_cache = false;
+    if (const char* env = std::getenv("QWEN4_DISK_CACHE_DIR"); env && *env) {
+        disk_cache_dir = env;
+    }
+    if (const char* env = std::getenv("QWEN4_DISK_CACHE_GB"); env && *env) {
+        int gb = 0;
+        if (!parse_int_option(env, 1, 1024 * 1024, gb)) {
+            std::fprintf(stderr, "Error: QWEN4_DISK_CACHE_GB expects an integer >= 1\n");
+            return 1;
+        }
+        disk_cache_gb = static_cast<uint64_t>(gb);
+    }
     std::string model_dir;
     bool explicit_model_name = false;
     std::vector<ModelSpec> extra_models;
@@ -200,6 +216,25 @@ int main(int argc, char** argv) {
         }
         else if (arg == "--prefix-cache-slots" && i + 1 < argc) {
             prefix_cache_slots = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
+            explicit_prefix_cache_slots = true;
+        } else if (arg == "--disk-cache-dir" && i + 1 < argc) {
+            disk_cache_dir = argv[++i];
+        } else if (arg == "--disk-cache-gb" && i + 1 < argc) {
+            int gb = 0;
+            if (!parse_int_option(argv[++i], 1, 1024 * 1024, gb)) {
+                std::fprintf(stderr, "Error: --disk-cache-gb expects an integer >= 1\n");
+                return 1;
+            }
+            disk_cache_gb = static_cast<uint64_t>(gb);
+        } else if (arg == "--disk-cache-min-tokens" && i + 1 < argc) {
+            int mt = 0;
+            if (!parse_int_option(argv[++i], 1, 1 << 20, mt)) {
+                std::fprintf(stderr, "Error: --disk-cache-min-tokens expects an integer >= 1\n");
+                return 1;
+            }
+            disk_cache_min_tokens = static_cast<size_t>(mt);
+        } else if (arg == "--no-disk-cache") {
+            no_disk_cache = true;
         } else if (arg == "--no-prefix-cache") srv_cfg.use_prefix_cache = false;
         else if (arg == "--no-hip-graph") srv_cfg.use_hip_graph = false;
         else if (arg == "--no-batched-prefill") srv_cfg.use_batched_prefill = false;
@@ -226,9 +261,21 @@ int main(int argc, char** argv) {
     if (kv_resident_tokens > 0 && kv_host_layers == 0) {
         std::fprintf(stderr, "[KV] --kv-resident has no effect without --kv-host-layers\n");
     }
+    const bool disk_cache_requested = srv_cfg.use_prefix_cache && !no_disk_cache && !disk_cache_dir.empty();
+    if (disk_cache_requested && !explicit_prefix_cache_slots) {
+        // Reclaim ~1.44 GiB pinned Host RAM when Tier-2 NVMe persistence backs multi-session caching.
+        prefix_cache_slots = 8;
+    }
+    const bool lease_mode = (std::getenv("QWEN4_LEASE_FD") != nullptr);
+    const std::string lease_disk_base_dir = disk_cache_requested ? disk_cache_dir : std::string{};
+
     cfg.enable_mtp_shortlist = srv_cfg.use_speculative_decode;
     cfg.prefix_cache.enabled = srv_cfg.use_prefix_cache;
     cfg.prefix_cache.max_snapshots = prefix_cache_slots;
+    cfg.prefix_cache.disk_cache_max_bytes = disk_cache_gb * (1ULL << 30);
+    cfg.prefix_cache.min_disk_prefix_tokens = disk_cache_min_tokens;
+    // In --lease-fd mode, defer mounting until the trusted supervisor supplies a non-anonymous scope.
+    cfg.prefix_cache.disk_cache_dir = (disk_cache_requested && !lease_mode) ? disk_cache_dir : std::string{};
 
     srv_cfg.max_context_tokens = ctx_len;
     srv_cfg.max_output_tokens = std::min(max_output_tokens, ctx_len);
@@ -612,8 +659,10 @@ int main(int argc, char** argv) {
         const char* mode = std::getenv("QWEN4_LEASE_SCOPED");
         const bool scoped = mode && std::string_view(mode) == "1";
         std::string retained_scope;
+        engine.set_prefix_disk_scope("", false);
         auto clear_caches = [&] {
             engine.clear_prefix_cache();
+            engine.set_prefix_disk_scope("", false);
             engine.reset_prefix_cache_stats();
             engine.reset_ngram_draft_cache();
             tokenizer.clear_cache();
@@ -635,6 +684,13 @@ int main(int argc, char** argv) {
                 if (scope.find_first_not_of('0') == std::string::npos) scope.clear();
             }
             if (!retained_scope.empty() && scope != retained_scope) clear_caches();
+            if (scoped && !scope.empty() && !lease_disk_base_dir.empty()) {
+                if (retained_scope != scope) {
+                    engine.set_prefix_disk_scope(scope, true, lease_disk_base_dir);
+                }
+            } else {
+                engine.set_prefix_disk_scope("", false);
+            }
             {
                 HttpApiServer lease(engine, tokenizer, srv_cfg,
                                     srv_cfg.vision_enabled ? &vision_encoder : nullptr);
@@ -688,8 +744,12 @@ int main(int argc, char** argv) {
                 srv_cfg.vision_enabled ? "ON" : "OFF",
                 vision_encoder.has_real_weights() ? "RealViT-LayerStream" : "Synthetic",
                 load_weights ? "RealWeights" : "Synthetic");
-    std::printf("Features: PrefixCache=%s (%zu slots, EffortInvariant) | HIPGraph=%s | WMMA+SpecDecode=%s/%s | KeepAlive+Chunked+SSE\n",
+    std::printf("Features: PrefixCache=%s (%zu slots, EffortInvariant) | DiskCache=%s (%s, %llu GiB, min=%zu tok) | HIPGraph=%s | WMMA+SpecDecode=%s/%s | KeepAlive+Chunked+SSE\n",
                 srv_cfg.use_prefix_cache ? "ON" : "OFF", prefix_cache_slots,
+                disk_cache_requested ? "ON" : "OFF",
+                disk_cache_requested ? disk_cache_dir.c_str() : "-",
+                static_cast<unsigned long long>(disk_cache_gb),
+                disk_cache_min_tokens,
                 srv_cfg.use_hip_graph ? "ON" : "OFF",
                 srv_cfg.use_batched_prefill ? "ON" : "OFF",
                 srv_cfg.use_speculative_decode ? "ON" : "OFF");

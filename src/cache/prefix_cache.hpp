@@ -1,10 +1,13 @@
 #pragma once
 
+#include "cache/disk_prefix_store.hpp"
 #include "core/hip_utils.hpp"
 #include "kernels/qsa_attention.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <string>
 #include <vector>
 
 namespace qwen4 {
@@ -15,6 +18,14 @@ struct PrefixCacheConfig {
     size_t checkpoint_interval = 512;   // Periodic checkpoint spacing during long prefills (tokens)
     size_t min_prefix_tokens = 6;       // Minimum prefix length worth snapshotting
     bool preallocate_pinned = false;    // Lazily allocate & pool pinned buffers on demand
+
+    // Tier-2 NVMe SSD persistent prefix & recurrent checkpoint cache
+    std::string disk_cache_dir;
+    uint64_t disk_cache_max_bytes = 32ULL << 30;  // 32 GiB default quota
+    size_t min_disk_prefix_tokens = 256;          // Minimum prefix length worth persisting to SSD
+    size_t disk_tier_hysteresis_tokens = 256;     // Min extra tokens required for Tier-2 to beat RAM hit
+    std::string disk_scope;                       // Optional supervisor lease scope subdir
+    std::string model_fingerprint;                // Compatibility key (excludes runtime ctx/kv-stream knobs)
 };
 
 struct PrefixCacheStats {
@@ -22,6 +33,7 @@ struct PrefixCacheStats {
     uint64_t prefix_hits = 0;
     uint64_t tier0_live_hits = 0;
     uint64_t tier1_snapshot_hits = 0;
+    uint64_t tier2_disk_hits = 0;
     uint64_t exact_prompt_hits = 0;
     uint64_t continuation_replays = 0;
     uint64_t effort_switch_hits = 0;    // Mid-conversation thinking-level switches that hit cache!
@@ -30,10 +42,19 @@ struct PrefixCacheStats {
     uint64_t snapshots_saved = 0;
     uint64_t snapshots_evicted = 0;
     uint64_t cow_page_copies = 0;
+    uint64_t disk_snapshots_saved = 0;
+    uint64_t disk_snapshots_evicted = 0;
+    uint64_t disk_corruption_fallbacks = 0;
     double total_restore_ms = 0.0;
     double total_save_ms = 0.0;
+    double total_disk_restore_ms = 0.0;
+    double total_disk_save_ms = 0.0;
     size_t active_snapshots = 0;
     size_t max_snapshots = 0;
+    size_t disk_snapshots_active = 0;
+    size_t disk_superblocks_active = 0;
+    uint64_t disk_bytes_used = 0;
+    uint64_t disk_bytes_max = 0;
     size_t kv_pages_used = 0;
     size_t kv_pages_total = 0;
 
@@ -46,11 +67,12 @@ struct PrefixCacheStats {
 };
 
 struct PrefixMatchResult {
-    enum class Tier { None, Tier0LiveGpu, Tier1Snapshot };
+    enum class Tier { None, Tier0LiveGpu, Tier1Snapshot, Tier2Disk };
     Tier tier = Tier::None;
     size_t matched_tokens = 0;          // Matched tokens in effective (possibly spliced) prompt
     size_t logical_cached_tokens = 0;   // Matched tokens reported against caller's logical prompt
     int snapshot_index = -1;
+    uint64_t disk_ckpt_id = 0;
     bool has_next_tok = false;
     int32_t next_tok = -1;
     bool effort_spliced = false;
@@ -116,7 +138,8 @@ public:
                              bool allow_continuation_replay = false) const;
 
     // Prepare GPU state + active page table for a new request starting from `match`.
-    void restore(const PrefixMatchResult& match,
+    // Returns false if a Tier-2 disk checkpoint was corrupt/missing and fell back to cold miss.
+    bool restore(PrefixMatchResult& match,
                  size_t logical_prompt_len,
                  void* d_recurrent_slab,
                  int32_t* d_page_table,
@@ -145,10 +168,12 @@ public:
                        hipStream_t stream,
                        bool is_deterministic = false,
                        void* d_recurrent_backup = nullptr,
-                       hipStream_t dma_stream = nullptr);
+                       hipStream_t dma_stream = nullptr,
+                       bool allow_disk_persist = false);
 
     // Wait for any in-flight async snapshot D2H DMA on dma_stream to finish before reusing d_recurrent_backup.
     void wait_pending_snapshot_dma();
+    void wait_disk_idle();
 
     // Record lossless deterministic greedy continuation tokens for a prompt prefix.
     void record_deterministic_continuation(const int32_t* prompt_tokens,
@@ -166,8 +191,17 @@ public:
     // Invalidate Tier 0 live state.
     void invalidate_live_state();
 
+    // Clear Tier 0 + Tier 1 RAM state while keeping Tier-2 NVMe checkpoints intact.
+    void clear_ram_only();
+
     // Clear all cached snapshots and reset live state (frees all KV pages back to pool).
-    void clear_all();
+    // When clear_disk is true, also wipes persistent Tier-2 NVMe checkpoints.
+    void clear_all(bool clear_disk = false);
+
+    // Mount/unmount Tier-2 NVMe storage for a supervisor lease scope.
+    // Empty base_dir keeps cfg_.disk_cache_dir. Passing enabled=false unmounts cleanly.
+    void set_disk_scope(const std::string& scope, bool enabled, const std::string& base_dir = {});
+    bool has_disk_store() const { return disk_store_ != nullptr && disk_store_->is_open(); }
 
     PrefixCacheStats stats() const;
     void reset_stats();
@@ -195,20 +229,44 @@ private:
         bool is_deterministic = false;
         std::vector<int32_t> det_continuation;
         bool det_hit_stop = false;
+        bool persisted_to_disk = false;
+    };
+
+    struct DiskSnapshotMeta {
+        uint64_t ckpt_id = 0;
+        std::vector<int32_t> tokens;
+        CanonicalSeq canonical;
+        uint64_t token_hash = 0;
+        uint64_t last_used_tick = 0;
+        uint64_t hit_count = 0;
+        bool is_priority_boundary = false;
+        bool has_next_tok = false;
+        int32_t next_tok = -1;
+        bool is_deterministic = false;
+        std::vector<int32_t> det_continuation;
+        bool det_hit_stop = false;
     };
 
     static CanonicalSeq build_canonical(const int32_t* tokens, size_t len);
     static void append_effort_directive_tokens(int effort_code, std::vector<int32_t>& out);
     static uint64_t hash_tokens(const int32_t* tokens, size_t len);
 
-    int32_t alloc_phys_page();
+    int32_t alloc_phys_page(hipStream_t stream = nullptr);
     void* alloc_pinned_recurrent_buf();
     void retain_pages(const std::vector<int32_t>& pages);
     void release_page(int32_t page);
-    bool evict_one_snapshot();
+    bool evict_one_snapshot(hipStream_t stream = nullptr);
     bool unshare_tail(size_t tokens, hipStream_t stream);
     void copy_kv_page_gpu(int32_t src_phys, int32_t dst_phys, hipStream_t stream);
     void upload_active_page_table(int32_t* d_page_table, hipStream_t stream);
+
+    void mount_disk_store(const std::string& dir);
+    void unmount_disk_store();
+    DiskSnapshotMeta* find_disk_snapshot(const int32_t* tokens, size_t len, uint64_t h);
+    const DiskSnapshotMeta* find_disk_snapshot(const int32_t* tokens, size_t len, uint64_t h) const;
+    void prune_evicted_disk_snapshots();
+    void persist_snapshot_to_disk(Snapshot& snap, hipStream_t stream, bool sync_writer);
+    size_t pages_needed_for(size_t len) const;
 
     PrefixCacheConfig cfg_{};
     int max_kv_pages_ = 0;
@@ -243,6 +301,11 @@ private:
     std::vector<Snapshot> snapshots_;
     std::vector<void*> free_pinned_bufs_;
     uint64_t tick_ = 0;
+
+    // Tier 2: NVMe SSD persistent checkpoint store + in-RAM searchable metadata
+    std::unique_ptr<DiskPrefixStore> disk_store_;
+    std::vector<DiskSnapshotMeta> disk_snapshots_;
+    uint64_t last_seen_disk_evicted_ = 0;
 
     mutable PrefixCacheStats stats_{};
 };

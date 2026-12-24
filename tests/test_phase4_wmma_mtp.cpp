@@ -775,7 +775,8 @@ bool test_prefix_cache_cow_idx_and_async_save() {
     pc.save_snapshot(full.data(), full.size(), d_slab, true, false, -1, comp_s);
     pc.set_live_state(full, false, -1, false, full.size());
     full.push_back(8);
-    pc.restore(pc.lookup(full), full.size(), d_slab, d_pt, comp_s);
+    auto full_match = pc.lookup(full);
+    pc.restore(full_match, full.size(), d_slab, d_pt, comp_s);
     replay_ok &= pc.stats().kv_pages_used == max_pages && pc.stats().active_snapshots == 0;
     std::printf("[PREFIX_REPLAY] sampled, trimmed tail and shorter-prompt checks %s\n",
                 replay_ok ? "PASS" : "FAIL");
