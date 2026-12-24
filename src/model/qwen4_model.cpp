@@ -1321,10 +1321,12 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     std::string engram_file_path;
     uint64_t engram_trellis_offset = 0;
     uint64_t engram_total_rows = 0;
+    size_t engram_row_words = 0;
     std::vector<uint16_t> engram_head_bias_copy;
 
+    engram_cfg.lru_cache_bytes = static_cast<size_t>(cfg_.engram_cache_mib) << 20;
+
     if (use_trellis_engram) {
-        engram_cfg.lru_cache_bytes = 8ULL << 30;
         auto load_i64_meta = [&](const char* a, const char* b, void* dst, size_t bytes) {
             if (const TensorMeta* m = repo.find(ple_emb + a)) {
                 std::memcpy(dst, repo.data_ptr(*m), bytes);
@@ -1341,11 +1343,15 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         for (int s = 0; s < 128; ++s) {
             const TensorMeta* m = repo.find(ng_pfx + "shard_" + std::to_string(s) + ".trellis");
             if (!m) break;
-            if (m->shape.size() != 2 || m->shape[1] != 33) {
+            if (s == 0 && m->shape.size() == 2) {
+                engram_cfg.trellis_bits = static_cast<size_t>(m->shape[1]) == engram_trellis_row_words(8) ? 8 : 4;
+                engram_row_words = engram_trellis_row_words(engram_cfg.trellis_bits);
+            }
+            if (m->shape.size() != 2 || static_cast<size_t>(m->shape[1]) != engram_row_words) {
                 throw std::runtime_error("Unsupported ngram trellis shard shape: " + m->name);
             }
             const uint16_t* ptr = static_cast<const uint16_t*>(repo.data_ptr(*m));
-            if (m->shard_idx != sh0->shard_idx || ptr != base_ptr + engram_total_rows * 33ULL) {
+            if (m->shard_idx != sh0->shard_idx || ptr != base_ptr + engram_total_rows * engram_row_words) {
                 throw std::runtime_error("Non-contiguous ngram trellis shard: " + m->name);
             }
             engram_total_rows += static_cast<uint64_t>(m->shape[0]);
@@ -1360,7 +1366,6 @@ void Qwen4DecodeEngine::load_from_checkpoint(
             }
         }
     } else {
-        engram_cfg.lru_cache_bytes = 8ULL << 30;
         engram_file_path = (fs::path(model_dir) / "engram.bin").string();
         const size_t entry_bytes = 128u * sizeof(uint16_t);
         if (!fs::exists(engram_file_path)) {
@@ -1440,11 +1445,13 @@ void Qwen4DecodeEngine::load_from_checkpoint(
                                   static_cast<uint32_t>(trellis_words(I, D, down[e]) / 2), gate[e], down[e]});
             }
         }
-        // The n-gram table is loaded after the layers.
+        // The n-gram table is loaded after the layers and stays in RAM only if it fits next to the experts.
+        // 256 MiB absorb the rounding of their budget and what other processes take between the two checks.
+        const size_t expert_bytes = static_cast<size_t>(cfg_.expert_ram_mib) << 20;
         const uint64_t pending = use_trellis_engram
-            ? TieredEngramStore::planned_trellis_ram_bytes(engram_total_rows, engram_cfg)
+            ? TieredEngramStore::planned_trellis_ram_bytes(engram_total_rows, engram_cfg, expert_bytes + (256u << 20))
             : std::min<uint64_t>(engram_total_rows * 256, engram_cfg.lru_cache_bytes);
-        expert_store_.init(cfg_.num_layers, E, std::move(shapes), static_cast<size_t>(cfg_.expert_ram_mib) << 20, pending);
+        expert_store_.init(cfg_.num_layers, E, std::move(shapes), expert_bytes, pending);
     }
 
     // store_layer >= 0: the trellis data goes to expert_store_, which may keep it in host RAM.
@@ -1851,16 +1858,18 @@ void Qwen4DecodeEngine::load_from_checkpoint(
             owned_engram_->init_trellis(engram_file_path, engram_trellis_offset,
                                         hb, engram_total_rows, engram_cfg);
             engram_ = owned_engram_.get();
-            std::printf("[LOADER] Mounted Native GPU-Decoded Trellis Engram (K=4 mul1): %llu rows (%.2f GiB %s)\n",
+            std::printf("[LOADER] Mounted Native GPU-Decoded Trellis Engram (K=%d mul1): %llu rows (%.2f GiB %s)\n",
+                        engram_cfg.trellis_bits,
                         static_cast<unsigned long long>(engram_total_rows),
-                        static_cast<double>(engram_total_rows * 33ULL * 2ULL) / 1073741824.0,
-                        owned_engram_->is_full_ram_mode() ? "100% RAM-resident O_DIRECT preload" : "NVMe io_uring + 8 GiB S3-FIFO");
+                        static_cast<double>(engram_total_rows * engram_row_words * 2ULL) / 1073741824.0,
+                        owned_engram_->is_full_ram_mode() ? "100% RAM-resident O_DIRECT preload" : "NVMe io_uring + S3-FIFO RAM cache");
         } else {
             owned_engram_->init(engram_file_path, engram_total_rows, engram_cfg);
             engram_ = owned_engram_.get();
-            std::printf("[LOADER] Mounted TieredEngramStore (Qwen4 exact 16x128 concat): %llu rows (%.2f GB NVMe + 8 GiB S3-FIFO)\n",
+            std::printf("[LOADER] Mounted TieredEngramStore (Qwen4 exact 16x128 concat): %llu rows (%.2f GB NVMe + %.2f GiB S3-FIFO)\n",
                         static_cast<unsigned long long>(engram_total_rows),
-                        static_cast<double>(engram_total_rows * 128ULL * 2ULL) / 1e9);
+                        static_cast<double>(engram_total_rows * 128ULL * 2ULL) / 1e9,
+                        static_cast<double>(engram_cfg.lru_cache_bytes) / 1073741824.0);
         }
     }
 
@@ -3249,6 +3258,14 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
         int32_t chunk_t2[kMaxPrefillM];
         int32_t chunk_t1[kMaxPrefillM];
         int32_t chunk_t0[kMaxPrefillM];
+        auto fill_chunk_windows = [&](size_t begin, int count) {
+            for (int m = 0; m < count; ++m) {
+                const size_t idx = begin + static_cast<size_t>(m);
+                chunk_t2[m] = (idx >= 2) ? exec_ids[idx - 2] : cfg_.eos_token_id;
+                chunk_t1[m] = (idx >= 1) ? exec_ids[idx - 1] : cfg_.eos_token_id;
+                chunk_t0[m] = exec_ids[idx];
+            }
+        };
 
         if (!opts.use_batched_prefill) {
             // Classic unbatched reference prefill
@@ -3325,12 +3342,7 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                     const size_t rem = seg_end - i;
                     const int chunk_m = static_cast<int>(std::min<size_t>(kMaxPrefillM, rem));
 
-                    for (int m = 0; m < chunk_m; ++m) {
-                        const size_t idx = i + static_cast<size_t>(m);
-                        chunk_t2[m] = (idx >= 2) ? exec_ids[idx - 2] : cfg_.eos_token_id;
-                        chunk_t1[m] = (idx >= 1) ? exec_ids[idx - 1] : cfg_.eos_token_id;
-                        chunk_t0[m] = exec_ids[idx];
-                    }
+                    fill_chunk_windows(i, chunk_m);
                     load_prefill_embed_rows_to_pinned(chunk_t0, i, chunk_m, opts.visual_spans, exec_span_starts, prefill_slot);
                     prefill_chunk_wmma(chunk_t2, chunk_t1, chunk_t0, pos, chunk_m, opts.use_hip_graph, prefill_slot);
                     mtp_sync_after_main(pos, chunk_m, compute_stream_, prefill_slot);
@@ -3338,6 +3350,12 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                     pos += chunk_m;
                     i += static_cast<size_t>(chunk_m);
                     last_batch_m = chunk_m;
+                    if (engram_ != nullptr && i < full_len) {
+                        // Read the next chunk's n-gram rows from disk while the GPU runs this one.
+                        const int next_m = static_cast<int>(std::min<size_t>(kMaxPrefillM, full_len - i));
+                        fill_chunk_windows(i, next_m);
+                        engram_->prewarm_window_async(chunk_t2, chunk_t1, chunk_t0, next_m);
+                    }
                 }
 
                 while (seg_end - i >= 2) {
@@ -3346,12 +3364,7 @@ GenerateResult Qwen4DecodeEngine::generate_impl(
                         return res;
                     }
                     const int step_m = static_cast<int>(std::min<size_t>(4, seg_end - i));
-                    for (int m = 0; m < step_m; ++m) {
-                        const size_t idx = i + static_cast<size_t>(m);
-                        chunk_t2[m] = (idx >= 2) ? exec_ids[idx - 2] : cfg_.eos_token_id;
-                        chunk_t1[m] = (idx >= 1) ? exec_ids[idx - 1] : cfg_.eos_token_id;
-                        chunk_t0[m] = exec_ids[idx];
-                    }
+                    fill_chunk_windows(i, step_m);
                     load_prefill_embed_rows_to_pinned(chunk_t0, i, step_m, opts.visual_spans, exec_span_starts);
                     const bool fuse_final_head =
                         !hit_cp && (i + static_cast<size_t>(step_m) == full_len) &&

@@ -57,6 +57,7 @@ struct Qwen4ModelConfig {
     // Expert RAM offload (model/expert_store.hpp): MiB of routed experts kept in pinned host RAM
     // instead of VRAM. The GPU swaps in the ones decode needs. 0 = all in VRAM.
     int expert_ram_mib = 0;
+    int engram_cache_mib = 8192;  // RAM cache of an n-gram table read from disk
 };
 
 struct LinearAttnWeightsGpu {

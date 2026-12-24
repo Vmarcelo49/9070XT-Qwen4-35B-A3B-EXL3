@@ -1,11 +1,11 @@
 #include "model/expert_store.hpp"
 
 #include "core/hip_utils.hpp"
+#include "core/host_memory.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <map>
 #include <numeric>
 #include <stdexcept>
@@ -16,19 +16,7 @@ namespace qwen4 {
 namespace {
 
 constexpr size_t kStagingBytes = 64u << 20;
-constexpr size_t kHostReserveBytes = 2048u << 20;  // left for the vision tower and the rest of the system
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-
-size_t host_available_bytes() {
-    std::ifstream f("/proc/meminfo");
-    std::string key;
-    size_t kib = 0;
-    while (f >> key >> kib) {
-        if (key == "MemAvailable:") return kib * 1024;
-        f.ignore(256, '\n');
-    }
-    return 0;
-}
 
 }  // namespace
 
@@ -112,9 +100,9 @@ void ExpertStore::init(int layers, int experts, std::vector<ExpertShape> shapes,
     // Pinned pages cannot be reclaimed: running out would stall the whole machine, not just this process.
     const size_t available = host_available_bytes();
     if (available != 0 && available < host_u32_ * 4 + pending_host_bytes + kHostReserveBytes) {
-        char msg[256];
+        char msg[320];
         std::snprintf(msg, sizeof(msg), "--expert-ram-mib: %.2f GiB of experts do not fit in host RAM (%.2f GiB available, "
-                      "%.2f GiB still needed by the n-gram table, 2 GiB kept free)",
+                      "%.2f GiB still needed by the n-gram table, 2 GiB kept free). A smaller QWEN4_ENGRAM_CACHE_MB needs less",
                       host_u32_ * 4 / kGiB, available / kGiB, pending_host_bytes / kGiB);
         release();
         throw std::runtime_error(msg);

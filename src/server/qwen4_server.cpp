@@ -120,6 +120,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Error: QWEN4_EXPERT_RAM_MIB expects an integer >= 0\n");
         return 1;
     }
+    int engram_cache_mib = 8192;
+    if (const char* env = std::getenv("QWEN4_ENGRAM_CACHE_MB");
+        env && *env && !parse_int_option(env, 1, 1 << 20, engram_cache_mib)) {
+        std::fprintf(stderr, "Error: QWEN4_ENGRAM_CACHE_MB expects a size in MiB from 1 to 1048576\n");
+        return 1;
+    }
     bool no_vision = false;
     bool benchmark_only = false;
     bool multimodal_bench = false;
@@ -216,6 +222,7 @@ int main(int argc, char** argv) {
     cfg.kv_host_layers = kv_host_layers;
     cfg.kv_resident_tokens = kv_resident_tokens;
     cfg.expert_ram_mib = expert_ram_mib;
+    cfg.engram_cache_mib = engram_cache_mib;
     if (kv_resident_tokens > 0 && kv_host_layers == 0) {
         std::fprintf(stderr, "[KV] --kv-resident has no effect without --kv-host-layers\n");
     }

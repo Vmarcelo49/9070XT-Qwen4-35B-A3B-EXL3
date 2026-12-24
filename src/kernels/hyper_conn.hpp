@@ -335,11 +335,12 @@ void ple_qwen4_fuse_fp16(
     float eps = 1e-6f,
     hipStream_t stream = nullptr);
 
-// Native RDNA 4 GPU decoder for ExLlamaV3 exl3_ngram_trellis (K=4, mul1, dim=128):
-// Decodes M * num_heads packed rows (each 33 uint16: word[0]=fp16 scale, words[1..32]=512-bit ring)
+// Native RDNA 4 GPU decoder for ExLlamaV3 exl3_ngram_trellis (K = 4 or 8 bits, mul1, dim=128):
+// Decodes M * num_heads packed rows (each 1 + 8 * bits uint16: word[0]=fp16 scale, then the 128-symbol ring)
 // directly into [M, num_heads * 128] FP16 with optional per-head FP16 bias.
-void engram_decode_mul1_k4_fp16(
-    const uint16_t* d_packed_rows, // [M * num_heads, 33] uint16_t
+void engram_decode_mul1_fp16(
+    const uint16_t* d_packed_rows, // [M * num_heads, 1 + 8 * bits] uint16_t
+    int bits,                      // 4 or 8
     const __half* d_head_bias,     // [num_heads, 128] FP16 (or nullptr)
     __half* d_out_fp16,            // [M, num_heads * 128] FP16
     int M,

@@ -1634,19 +1634,21 @@ bool test_hc_int8_parity() {
     return ok;
 }
 
-bool test_engram_trellis_decode_parity() {
+bool test_engram_trellis_decode_parity(int bits) {
     constexpr int M = 4;
     constexpr int H = 16;
     constexpr int D = 128;
+    const size_t row_words = 1 + 8 * bits;
+    const int per_word = 16 / bits;
     std::mt19937 rng(202605);
     std::uniform_int_distribution<uint32_t> u16_dist(0, 65535);
     std::normal_distribution<float> f_dist(0.0f, 0.1f);
 
-    std::vector<uint16_t> h_packed(static_cast<size_t>(M * H) * 33u);
+    std::vector<uint16_t> h_packed(static_cast<size_t>(M * H) * row_words);
     for (int r = 0; r < M * H; ++r) {
-        h_packed[r * 33u + 0] = f32_to_fp16_bits(0.15f + 0.2f * static_cast<float>(r & 7) / 7.0f);
-        for (int w = 1; w < 33; ++w) {
-            h_packed[r * 33u + w] = static_cast<uint16_t>(u16_dist(rng));
+        h_packed[r * row_words + 0] = f32_to_fp16_bits(0.15f + 0.2f * static_cast<float>(r & 7) / 7.0f);
+        for (int w = 1; w < static_cast<int>(row_words); ++w) {
+            h_packed[r * row_words + w] = static_cast<uint16_t>(u16_dist(rng));
         }
     }
     std::vector<uint16_t> h_bias(H * D);
@@ -1656,17 +1658,15 @@ bool test_engram_trellis_decode_parity() {
     std::vector<uint16_t> h_ref(M * H * D);
     for (int r = 0; r < M * H; ++r) {
         const int head = r % H;
-        const float scale = fp16_bits_to_f32(h_packed[r * 33u]);
-        const uint16_t* stream = h_packed.data() + r * 33u + 1;
+        const float scale = fp16_bits_to_f32(h_packed[r * row_words]);
+        const uint16_t* stream = h_packed.data() + r * row_words + 1;
         uint8_t syms[128];
         for (int i = 0; i < 128; ++i) {
-            syms[i] = static_cast<uint8_t>((stream[i >> 2] >> ((i & 3) * 4)) & 0xFu);
+            syms[i] = static_cast<uint8_t>((stream[i / per_word] >> ((i % per_word) * bits)) & ((1 << bits) - 1));
         }
         for (int i = 0; i < 128; ++i) {
-            const uint32_t st = static_cast<uint32_t>(syms[i]) |
-                                (static_cast<uint32_t>(syms[(i - 1) & 127]) << 4) |
-                                (static_cast<uint32_t>(syms[(i - 2) & 127]) << 8) |
-                                (static_cast<uint32_t>(syms[(i - 3) & 127]) << 12);
+            uint32_t st = 0;
+            for (int k = 0; k < per_word; ++k) st |= static_cast<uint32_t>(syms[(i - k) & 127]) << (k * bits);
             const float v = fp16_bits_to_f32(decode_mul1_u16_host(st));
             const float b = fp16_bits_to_f32(h_bias[head * D + i]);
             h_ref[r * D + i] = f32_to_fp16_bits(v * scale + b);
@@ -1681,7 +1681,7 @@ bool test_engram_trellis_decode_parity() {
     HIP_CHECK(hipMemcpy(d_packed, h_packed.data(), h_packed.size() * 2, hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(d_bias,   h_bias.data(),   h_bias.size() * 2,   hipMemcpyHostToDevice));
 
-    engram_decode_mul1_k4_fp16(d_packed, d_bias, d_out, M, H);
+    engram_decode_mul1_fp16(d_packed, bits, d_bias, d_out, M, H);
     HIP_CHECK(hipDeviceSynchronize());
 
     std::vector<uint16_t> h_gpu(h_ref.size());
@@ -1698,8 +1698,8 @@ bool test_engram_trellis_decode_parity() {
     }
     double rel_l2 = std::sqrt(se / std::max(sr, 1e-12));
     bool ok = std::isfinite(rel_l2) && max_abs <= 1e-3 && rel_l2 < 1e-3;
-    std::printf("[ENGRAM_TRELLIS_GPU] M=%d H=%d max_abs=%.6f rel_l2=%.6f %s\n",
-                M, H, max_abs, rel_l2, ok ? "PASS" : "FAIL");
+    std::printf("[ENGRAM_TRELLIS_GPU] K=%d M=%d H=%d max_abs=%.6f rel_l2=%.6f %s\n",
+                bits, M, H, max_abs, rel_l2, ok ? "PASS" : "FAIL");
 
     HIP_CHECK(hipFree(d_packed));
     HIP_CHECK(hipFree(d_bias));
@@ -1724,7 +1724,8 @@ int main() {
     ok &= test_qwen4_exact_ops();
     ok &= test_dense_gemv_mtp_rows();
     ok &= test_hc_int8_parity();
-    ok &= test_engram_trellis_decode_parity();
+    ok &= test_engram_trellis_decode_parity(4);
+    ok &= test_engram_trellis_decode_parity(8);
     std::printf("--------------------------------------------------------------------------------\n");
     std::printf("PHASE 2 SUITE: %s\n", ok ? "ALL PASSED" : "FAILED");
     return ok ? 0 : 1;
