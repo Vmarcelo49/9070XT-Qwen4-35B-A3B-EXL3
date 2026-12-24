@@ -308,7 +308,7 @@ void SafetensorsRepo::map_shard(const std::string& file_path) {
 
     uint64_t header_len = 0;
     std::memcpy(&header_len, addr, sizeof(uint64_t));
-    if (8 + header_len > file_size) {
+    if (header_len > file_size - 8) {
         throw std::runtime_error("Corrupt safetensors header length in: " + file_path);
     }
     const size_t data_base = 8 + static_cast<size_t>(header_len);
@@ -351,6 +351,9 @@ void SafetensorsRepo::map_shard(const std::string& file_path) {
                 }
             }
             parser.expect('}');
+            if (meta.data_offset > file_size || meta.nbytes > file_size - meta.data_offset) {
+                throw std::runtime_error("Tensor " + key + " ends after the file: " + file_path);
+            }
             tensors_.emplace(std::move(key), std::move(meta));
         }
 
