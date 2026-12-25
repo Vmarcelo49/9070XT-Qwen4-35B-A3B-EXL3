@@ -389,7 +389,13 @@ private:
     // d_idx_qk_ = index_qk_proj(d_x_norm_) for M rows from FP16 weights (EXL3-KFC MTP indexer).
     void project_indexer_fp16(const FullAttnWeightsGpu& fa, int M, hipStream_t stream);
     void run_final_hc_mixer(const FinalHyperConnMixerGpu& mixer, int M, hipStream_t stream);
-    void load_lora(const SafetensorsRepo* repo);
+    struct LoraAdapter {
+        HeadLora head;
+        std::vector<LayerEdits> edits;
+    };
+    // Reads and checks cfg_.lora_path without changing the engine. repo is null for the synthetic model.
+    LoraAdapter read_lora(const SafetensorsRepo* repo);
+    void upload_lora(const LoraAdapter& adapter);
     std::vector<LayerEdits> read_layer_edits(const SafetensorsRepo& repo);
     // lm_head and its LoRA on d_x_norm_: the best token of each row, or d_logits_ when greedy_tokens is null.
     void run_lm_head(int M, int32_t* greedy_tokens, hipStream_t stream);

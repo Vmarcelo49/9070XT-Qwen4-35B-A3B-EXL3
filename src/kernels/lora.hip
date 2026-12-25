@@ -67,13 +67,15 @@ __global__ void output_edit_kernel(const float* __restrict__ c, const float* __r
 }  // namespace
 
 void output_edit(const OutputEditGpu& e, __half* d_y, int M, hipStream_t stream) {
-    if (e.rank == 0) return;
-    if (e.rank > 4) throw std::invalid_argument("output_edit: the rank must be at most 4");
+    if (e.rank < 0 || e.rank > 4) throw std::invalid_argument("output_edit: the rank must be in [0..4]");
+    if (e.rank == 0 || M <= 0) return;
     output_edit_kernel<<<dim3(M), dim3(256), 0, stream>>>(e.c, e.v, d_y, e.rank, e.N);
     HIP_CHECK(hipGetLastError());
 }
 
 void lora_add(const LoraGpu& w, const __half* d_x, float* d_proj, __half* d_y, int M, hipStream_t stream) {
+    if (w.rank < 0) throw std::invalid_argument("lora_add: the rank must not be negative");
+    if (w.rank == 0) return;
     if (M < 1 || M > 4) throw std::invalid_argument("lora_add: M must be in [1..4]");
     lora_down_kernel<<<dim3(w.rank, M), dim3(256), 0, stream>>>(w.a, d_x, d_proj, w.rank, w.K);
     const dim3 grid((w.N + 255) / 256), block(256);

@@ -1,11 +1,16 @@
 #pragma once
 
+#include "loader/safetensors.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
 
 namespace qwen4 {
+
+// The values of an F32, F16 or BF16 tensor. Throws for another type, a wrong size or a value that is not finite.
+std::vector<float> read_floats(const SafetensorsRepo& repo, const TensorMeta& meta);
 
 // A PEFT adapter of the output layer (lm_head), ready to upload.
 struct HeadLora {

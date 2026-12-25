@@ -105,6 +105,7 @@ bool test_loader() {
     ok &= refused(config(",\"alpha_pattern\":{\"lm_head\":3}"), head, "alpha_pattern");
     ok &= refused("{\"peft_type\":\"LORA\"}", head, "lora_alpha");
     ok &= refused("not json", head, "cannot read");
+    ok &= refused(R"({"peft_type":123,"lora_alpha":6})", head, "not a LoRA adapter");
     ok &= refused(config(",\"init_lora_weights\":\"pissa\""), head, "pissa");
     ok &= refused(config(",\"alora_invocation_tokens\":[1,2]"), head, "alora_invocation_tokens");
     auto broken = head;
@@ -122,6 +123,22 @@ bool test_loader() {
         ok = false;
     } catch (const std::runtime_error& e) {
         ok &= std::string(e.what()).find("ends after the file") != std::string::npos;
+    }
+    // Negative offsets would point into the header.
+    {
+        std::string text = R"({"x":{"dtype":"F32","shape":[1],"data_offsets":[-8,-4]}})";
+        const uint64_t size = text.size();
+        std::ofstream out(kDir + "/negative.safetensors", std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&size), 8);
+        out << text << std::string(16, '\0');
+    }
+    try {
+        SafetensorsRepo repo;
+        repo.open(kDir + "/negative.safetensors");
+        std::printf("[LORA_LOADER] should refuse negative offsets\n");
+        ok = false;
+    } catch (const std::runtime_error& e) {
+        ok &= std::string(e.what()).find("Invalid data_offsets") != std::string::npos;
     }
     std::printf("[LORA_LOADER] types, scale and refused adapters %s\n", ok ? "PASS" : "FAIL");
     return ok;
@@ -195,14 +212,14 @@ struct GgufTensorData {
 };
 
 std::string write_gguf(const std::vector<GgufTensorData>& tensors, const std::string& type = "lora", float alpha = 4.0f,
-                       uint32_t alignment = 32) {
+                       uint32_t alignment = 32, uint32_t version = 3) {
     std::string out = "GGUF";
     auto put = [&](auto v) { out.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
     auto put_string = [&](const std::string& s) {
         put(uint64_t{s.size()});
         out += s;
     };
-    put(uint32_t{3});
+    put(version);
     put(uint64_t{tensors.size()});
     put(uint64_t{4});
     put_string("general.alignment");
@@ -391,6 +408,19 @@ bool test_output_edits() {
     refusals &= refused(changed(1, [](auto& t) { t.shape = {R, N / 2}; }), "unexpected shape");
     refusals &= refused(good, "not a LoRA adapter", "control");
     refusals &= refused({{"blk.1.attn_output.weight.lora_a", {H, 8}, random(8, H)}, {"blk.1.attn_output.weight.lora_b", {8, N}, random(8, N)}}, "has rank 8");
+    refusals &= refused({{"blk.0.ssm_out.weight.lora_a", {I, R}, random(R, I)}, {"blk.0.ssm_out.weight.lora_b", {R, N}, lb}}, "unexpected shape");
+    // 2^71 bytes, which is 0 in 64 bits.
+    refusals &= refused({{"blk.0.ssm_out.weight.lora_a", {1 << 20, 1 << 20, 1 << 20, 1 << 10}, {}}}, "not a complete");
+    auto refused_file = [&](const std::string& file, const char* reason) {
+        try {
+            (void)load_output_edits(file, 1.0f, 2, E, N, project);
+        } catch (const std::runtime_error& e) {
+            return std::string(e.what()).find(reason) != std::string::npos;
+        }
+        return false;
+    };
+    refusals &= refused_file(write_gguf(good, "lora", 4.0f, 32, 1), "GGUF version 1");
+    refusals &= refused_file(kDir + "/missing.gguf", "cannot read");
     const std::string path = write_gguf(good);
     std::filesystem::resize_file(path, std::filesystem::file_size(path) - 100);
     try {
@@ -419,6 +449,8 @@ bool test_edit_kernel() {
     HIP_CHECK(hipMemcpy(d_y, y.data(), y.size() * 2, hipMemcpyHostToDevice));
     output_edit({d_cv, d_cv + R * N, R, N}, d_y, M - 1);
     output_edit({}, d_y, M);
+    output_edit({d_cv, d_cv + R * N, R, N}, d_y, 0);
+    lora_add({}, d_y, d_cv, d_y, 1);
     HIP_CHECK(hipDeviceSynchronize());
     HIP_CHECK(hipMemcpy(got.data(), d_y, got.size() * 2, hipMemcpyDeviceToHost));
     HIP_CHECK(hipFree(d_cv));
@@ -652,6 +684,62 @@ bool test_engine_layer_edits() {
     return ok;
 }
 
+// A wrong --lora must fail before the engine opens the Tier-2 cache, which wipes the checkpoints of other adapters.
+bool test_bad_adapter_keeps_disk_cache() {
+    const std::string dir = "build/test_lora_disk_cache";
+    std::filesystem::remove_all(dir);
+    Qwen4ModelConfig cfg;
+    cfg.max_seq_len = 2048;
+    cfg.num_layers = 8;
+    cfg.prefix_cache.enabled = true;
+    cfg.prefix_cache.max_snapshots = 4;
+    cfg.prefix_cache.disk_cache_dir = dir;
+    cfg.prefix_cache.min_disk_prefix_tokens = 256;
+    cfg.prefix_cache.disk_tier_hysteresis_tokens = 128;
+    {
+        std::vector<int32_t> prompt;
+        for (int i = 0; i < 600; ++i) prompt.push_back(100 + 13 * i);
+        GenerateOptions opts;
+        opts.max_new_tokens = 4;
+        opts.eos_id = opts.im_end_id = -1;
+        Qwen4DecodeEngine engine;
+        engine.init_synthetic_40layer(cfg, nullptr);
+        (void)engine.generate_with_stats(prompt, opts);
+        engine.wait_prefix_disk_idle();
+    }
+    bool refused = true;
+    for (const char* path : {"build/no_such_adapter", "build/no_such_adapter.gguf"}) {
+        Qwen4ModelConfig bad = cfg;
+        bad.lora_path = path;
+        Qwen4DecodeEngine engine;
+        try {
+            engine.init_synthetic_40layer(bad, nullptr);
+            refused = false;
+        } catch (const std::runtime_error&) {
+        }
+    }
+    Qwen4DecodeEngine engine;
+    engine.init_synthetic_40layer(cfg, nullptr);
+    const bool ok = refused && engine.prefix_cache_stats().disk_snapshots_active >= 1;
+    std::printf("[LORA_ENGINE] a wrong adapter keeps the Tier-2 cache %s\n", ok ? "PASS" : "FAIL");
+
+    // Edits of a wrong size are refused before anything is uploaded.
+    bool checked = true;
+    const std::vector<float> row(cfg.hidden_size);
+    for (const OutputEdit& edit : {OutputEdit{-1, row, row}, OutputEdit{5, row, row}, OutputEdit{1, row, {}}, OutputEdit{2, row, row}}) {
+        std::vector<LayerEdits> edits(cfg.num_layers);
+        edits[3].moe = edit;
+        try {
+            (void)engine.set_layer_edits(edits);
+            checked = false;
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    std::printf("[LORA_ENGINE] set_layer_edits refuses wrong sizes %s\n", checked ? "PASS" : "FAIL");
+    std::filesystem::remove_all(dir);
+    return ok && checked;
+}
+
 }  // namespace
 
 int main() {
@@ -662,6 +750,7 @@ int main() {
     ok &= test_fused_edit();
     ok &= test_engine();
     ok &= test_engine_layer_edits();
+    ok &= test_bad_adapter_keeps_disk_cache();
     std::filesystem::remove_all(kDir);
     std::printf("LORA SUITE: %s\n", ok ? "ALL PASSED" : "FAILED");
     return ok ? 0 : 1;

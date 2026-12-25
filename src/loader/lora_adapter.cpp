@@ -1,6 +1,5 @@
 #include "loader/lora_adapter.hpp"
 
-#include "loader/safetensors.hpp"
 #include "server/json_utils.hpp"
 
 #include <immintrin.h>
@@ -16,7 +15,6 @@
 #include <stdexcept>
 
 namespace qwen4 {
-namespace {
 
 std::vector<float> read_floats(const SafetensorsRepo& repo, const TensorMeta& meta) {
     size_t count = 1;
@@ -38,8 +36,6 @@ std::vector<float> read_floats(const SafetensorsRepo& repo, const TensorMeta& me
     return out;
 }
 
-}  // namespace
-
 HeadLora load_head_lora(const std::string& dir, float scale, int K, int N) {
     std::ifstream file(dir + "/adapter_config.json");
     const std::string text{std::istreambuf_iterator<char>(file), {}};
@@ -56,7 +52,8 @@ HeadLora load_head_lora(const std::string& dir, float scale, int K, int N) {
         return v.is_null() || (v.is_bool() && !v.as_bool()) || ((v.is_object() || v.is_array()) && v.empty()) ||
                (v.is_string() && v.as_string() == "none");
     };
-    if (option("peft_type").as_string_or("LORA") != "LORA") throw std::runtime_error("LoRA: " + dir + " is not a LoRA adapter");
+    const JsonValue type = option("peft_type");
+    if (!type.is_null() && (!type.is_string() || type.as_string() != "LORA")) throw std::runtime_error("LoRA: " + dir + " is not a LoRA adapter");
     for (const char* key : {"use_dora", "fan_in_fan_out", "bias", "lora_bias", "alpha_pattern", "modules_to_save",
                             "layer_replication", "alora_invocation_tokens"}) {
         if (!unused(key)) throw std::runtime_error("LoRA: the option " + std::string(key) + " of " + dir + " is not supported");
@@ -114,6 +111,7 @@ struct GgufLora {
 GgufLora read_gguf_lora(const std::string& path) {
     GgufLora out;
     std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("LoRA: cannot read " + path);
     out.file.assign(std::istreambuf_iterator<char>(in), {});
     size_t pos = 0;
     auto take = [&](size_t n) {
@@ -137,7 +135,10 @@ GgufLora read_gguf_lora(const std::string& path) {
         return kSizes[type];
     };
     if (std::memcmp(take(4), "GGUF", 4) != 0) throw std::runtime_error("LoRA: " + path + " is not a GGUF file");
-    (void)read(uint32_t{});  // version
+    // Version 1 has 32-bit counts.
+    if (const uint32_t version = read(uint32_t{}); version != 2 && version != 3) {
+        throw std::runtime_error("LoRA: GGUF version " + std::to_string(version) + " of " + path + " is not supported");
+    }
     const uint64_t num_tensors = read(uint64_t{}), num_values = read(uint64_t{});
     std::string adapter_type;
     size_t alignment = 32;
@@ -179,6 +180,7 @@ GgufLora read_gguf_lora(const std::string& path) {
         size_t bytes = 2;
         for (int64_t d : t->shape) {
             if (d < 1 || d > (1 << 20)) throw std::runtime_error("LoRA: bad tensor shape in " + path);
+            if (static_cast<size_t>(d) > out.file.size() / bytes) throw std::runtime_error("LoRA: " + path + " is not a complete GGUF file");
             bytes *= static_cast<size_t>(d);
         }
         pos = 0;
@@ -302,6 +304,8 @@ std::vector<LayerEdits> load_output_edits(const std::string& path, float scale, 
     auto fit = [&](int layer, LayerWriter writer, int expert, const std::string& name, const uint16_t* a, const uint16_t* b,
                    int K, const std::vector<double>& v, double max_error) {
         const int rank = static_cast<int>(v.size() / N);
+        // The reorder below is for 32 heads of 128.
+        if (writer == LayerWriter::LinearAttn && K != 4096) throw std::runtime_error("LoRA: unexpected shape of " + name + " in " + path);
         const std::vector<double> in_v = coordinates(b, v, rank, N, name);
         const std::vector<float> q = project(layer, writer, expert, {v.begin(), v.end()}, rank);
         if (q.size() != static_cast<size_t>(rank) * K) throw std::runtime_error("LoRA: unexpected shape of " + name + " in " + path);

@@ -338,7 +338,7 @@ void SafetensorsRepo::map_shard(const std::string& file_path) {
                         meta.shape = parser.parse_int_array();
                     } else if (field == "data_offsets") {
                         auto offs = parser.parse_int_array();
-                        if (offs.size() != 2 || offs[1] < offs[0]) {
+                        if (offs.size() != 2 || offs[0] < 0 || offs[1] < offs[0]) {
                             throw std::runtime_error("Invalid data_offsets for tensor: " + key);
                         }
                         meta.data_offset = data_base + static_cast<size_t>(offs[0]);
